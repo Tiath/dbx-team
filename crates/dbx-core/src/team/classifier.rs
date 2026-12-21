@@ -468,17 +468,18 @@ pub fn classify_mongo_run_command(command_json: &str) -> ClassifiedOperation {
     ClassifiedOperation::new(OperationPerm::Admin, "MONGO:RUN_COMMAND_ADMIN")
 }
 
-/// Redact passwords, tokens, and secrets embedded inside SQL, Redis, or MongoDB statements
+/// Redact passwords, tokens, and secrets embedded inside SQL, Redis, MongoDB, or JSON/KV statements
 /// before persisting them to `audit.db`.
 pub fn redact_sensitive_statement(statement: &str) -> String {
     static SQL_SECRET_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static REDIS_AUTH_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static REDIS_CONFIG_PASS_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static MONGO_PWD_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static JSON_SECRET_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static KV_SECRET_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
 
     let sql_re = SQL_SECRET_RE.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)\b(IDENTIFIED\s+BY(?:\s+PASSWORD)?\s+|PASSWORD\s*=?\s*|SECRET_ACCESS_KEY\s*=?\s*|AWS_SECRET_KEY\s*=?\s*|ACCESS_KEY_SECRET\s*=?\s*)('(?:''|[^'])*'|"(?:""|[^"])*")"#
+            r#"(?i)\b(IDENTIFIED\s+BY(?:\s+PASSWORD)?\s+|PASSWORD\s*=?\s*|SECRET_ACCESS_KEY\s*=?\s*|AWS_SECRET_KEY\s*=?\s*|ACCESS_KEY_SECRET\s*=?\s*)('(?:''|[^'])*'|"(?:""|[^"])*")"#,
         )
         .expect("valid sql secret regex")
     });
@@ -488,15 +489,24 @@ pub fn redact_sensitive_statement(statement: &str) -> String {
         regex::Regex::new(r#"(?i)\b(CONFIG\s+SET\s+(?:requirepass|masterauth)\s+)(\S+|"[^"]*"|'[^']*')"#)
             .expect("valid redis config pass regex")
     });
-    let mongo_pwd_re = MONGO_PWD_RE.get_or_init(|| {
-        regex::Regex::new(r#"(?i)("pwd"\s*:\s*|"password"\s*:\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"#)
-            .expect("valid mongo pwd regex")
+    let json_secret_re = JSON_SECRET_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)("(?:pwd|password|newPassword|oldPassword|secret|secretKey|accessKeySecret|token|accessToken|apiKey)"\s*:\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"#,
+        )
+        .expect("valid json secret regex")
+    });
+    let kv_secret_re = KV_SECRET_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)\b((?:password|new_password|secret_key|access_token|api_key|acl_token)\s*=\s*)([^\s,;)]+)"#,
+        )
+        .expect("valid kv secret regex")
     });
 
     let out = sql_re.replace_all(statement, "${1}'***'");
     let out = redis_auth_re.replace_all(&out, "${1} ***");
     let out = redis_cfg_re.replace_all(&out, "${1}***");
-    let out = mongo_pwd_re.replace_all(&out, "${1}\"***\"");
+    let out = json_secret_re.replace_all(&out, "${1}\"***\"");
+    let out = kv_secret_re.replace_all(&out, "${1}***");
     out.into_owned()
 }
 

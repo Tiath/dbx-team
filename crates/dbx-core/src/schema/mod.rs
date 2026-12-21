@@ -1276,33 +1276,67 @@ pub async fn get_vector_collection_detail_core(
     database: &str,
     collection: &str,
 ) -> Result<db::vector_driver::CollectionInfo, String> {
-    let pool_key = state
-        .get_or_create_metadata_pool_for_session(
-            connection_id,
-            if database.is_empty() { None } else { Some(database) },
-            None,
-        )
-        .await?;
-    let client = {
-        let pool_handle = state.pool_handle(&pool_key).await;
-        match pool_handle.as_ref() {
-            Some(PoolKind::VectorDb(client)) => client.clone(),
-            _ => return Err("Not a vector database connection".to_string()),
-        }
-    };
-    db::vector_driver::get_collection_detail(&client, database, collection).await
+    let db_opt = (!database.trim().is_empty()).then_some(database);
+    let stmt = format!("vector.collectionDetail(db='{database}', collection='{collection}')");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        db_opt,
+        Some(if database.trim().is_empty() { collection } else { database }),
+        crate::team::OperationPerm::Query,
+        "VECTOR:COLLECTION_DETAIL",
+        &stmt,
+        "vector",
+        "system_metadata",
+        |_| (None, Some(1)),
+        async {
+            let pool_key = state
+                .get_or_create_metadata_pool_for_session(
+                    connection_id,
+                    if database.is_empty() { None } else { Some(database) },
+                    None,
+                )
+                .await?;
+            let client = {
+                let pool_handle = state.pool_handle(&pool_key).await;
+                match pool_handle.as_ref() {
+                    Some(PoolKind::VectorDb(client)) => client.clone(),
+                    _ => return Err("Not a vector database connection".to_string()),
+                }
+            };
+            db::vector_driver::get_collection_detail(&client, database, collection).await
+        },
+    )
+    .await
 }
 
 pub async fn drop_vector_database_core(state: &AppState, connection_id: &str, database: &str) -> Result<(), String> {
-    let pool_key = state.get_or_create_metadata_pool_for_session(connection_id, Some(database), None).await?;
-    let client = {
-        let pool_handle = state.pool_handle(&pool_key).await;
-        match pool_handle.as_ref() {
-            Some(PoolKind::VectorDb(client)) => client.clone(),
-            _ => return Err("Not a vector database connection".to_string()),
-        }
-    };
-    db::vector_driver::drop_database(&client, database).await
+    let db_opt = (!database.trim().is_empty()).then_some(database);
+    let stmt = format!("vector.dropDatabase('{database}')");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        db_opt,
+        db_opt,
+        crate::team::OperationPerm::Ddl,
+        "VECTOR:DROP_DATABASE",
+        &stmt,
+        "vector",
+        "user",
+        |_| (Some(1), None),
+        async {
+            let pool_key = state.get_or_create_metadata_pool_for_session(connection_id, Some(database), None).await?;
+            let client = {
+                let pool_handle = state.pool_handle(&pool_key).await;
+                match pool_handle.as_ref() {
+                    Some(PoolKind::VectorDb(client)) => client.clone(),
+                    _ => return Err("Not a vector database connection".to_string()),
+                }
+            };
+            db::vector_driver::drop_database(&client, database).await
+        },
+    )
+    .await
 }
 
 pub async fn drop_vector_collection_core(
@@ -1311,15 +1345,32 @@ pub async fn drop_vector_collection_core(
     database: &str,
     collection: &str,
 ) -> Result<(), String> {
-    let pool_key = state.get_or_create_metadata_pool_for_session(connection_id, Some(database), None).await?;
-    let client = {
-        let pool_handle = state.pool_handle(&pool_key).await;
-        match pool_handle.as_ref() {
-            Some(PoolKind::VectorDb(client)) => client.clone(),
-            _ => return Err("Not a vector database connection".to_string()),
-        }
-    };
-    db::vector_driver::drop_collection(&client, database, collection).await
+    let db_opt = (!database.trim().is_empty()).then_some(database);
+    let stmt = format!("vector.dropCollection(db='{database}', collection='{collection}')");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        db_opt,
+        Some(if database.trim().is_empty() { collection } else { database }),
+        crate::team::OperationPerm::Ddl,
+        "VECTOR:DROP_COLLECTION",
+        &stmt,
+        "vector",
+        "user",
+        |_| (Some(1), None),
+        async {
+            let pool_key = state.get_or_create_metadata_pool_for_session(connection_id, Some(database), None).await?;
+            let client = {
+                let pool_handle = state.pool_handle(&pool_key).await;
+                match pool_handle.as_ref() {
+                    Some(PoolKind::VectorDb(client)) => client.clone(),
+                    _ => return Err("Not a vector database connection".to_string()),
+                }
+            };
+            db::vector_driver::drop_collection(&client, database, collection).await
+        },
+    )
+    .await
 }
 
 pub async fn rename_vector_collection_core(
@@ -1329,15 +1380,32 @@ pub async fn rename_vector_collection_core(
     collection: &str,
     new_name: &str,
 ) -> Result<(), String> {
-    let pool_key = state.get_or_create_metadata_pool_for_session(connection_id, Some(database), None).await?;
-    let client = {
-        let pool_handle = state.pool_handle(&pool_key).await;
-        match pool_handle.as_ref() {
-            Some(PoolKind::VectorDb(client)) => client.clone(),
-            _ => return Err("Not a vector database connection".to_string()),
-        }
-    };
-    db::vector_driver::rename_collection(&client, database, collection, new_name).await
+    let db_opt = (!database.trim().is_empty()).then_some(database);
+    let stmt = format!("vector.renameCollection(db='{database}', from='{collection}', to='{new_name}')");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        db_opt,
+        Some(if database.trim().is_empty() { collection } else { database }),
+        crate::team::OperationPerm::Ddl,
+        "VECTOR:RENAME_COLLECTION",
+        &stmt,
+        "vector",
+        "user",
+        |_| (Some(1), None),
+        async {
+            let pool_key = state.get_or_create_metadata_pool_for_session(connection_id, Some(database), None).await?;
+            let client = {
+                let pool_handle = state.pool_handle(&pool_key).await;
+                match pool_handle.as_ref() {
+                    Some(PoolKind::VectorDb(client)) => client.clone(),
+                    _ => return Err("Not a vector database connection".to_string()),
+                }
+            };
+            db::vector_driver::rename_collection(&client, database, collection, new_name).await
+        },
+    )
+    .await
 }
 
 pub async fn get_table_comment_core(

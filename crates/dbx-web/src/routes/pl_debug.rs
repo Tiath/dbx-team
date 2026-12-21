@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 //! HTTP boundary for the same Core debugger used by desktop commands.
 
 use std::sync::Arc;
@@ -102,6 +103,19 @@ async fn inspect(
     Json(request): Json<PlDebugInspect>,
 ) -> Result<Json<Value>, AppError> {
     let owner = access(&state, &headers).await?;
+    let db_opt = (!request.database.trim().is_empty()).then_some(request.database.as_str());
+    let ticket = dbx_core::team::team_begin_operation(
+        &state.app,
+        &request.connection_id,
+        db_opt,
+        db_opt,
+        dbx_core::team::ClassifiedOperation::new(dbx_core::team::OperationPerm::Query, "PL_DEBUG:INSPECT"),
+        "plDebug.inspect()",
+        "pl_debug",
+        "system_metadata",
+    )
+    .await
+    .map_err(AppError::forbidden)?;
     let result = match pl_debug::pl_debug_prepare_inspection_core(&state.app, &request).await? {
         Some(admission) => {
             let sessions = state.sessions.read().await;
@@ -112,6 +126,7 @@ async fn inspect(
         }
         None => pl_debug::pl_debug_inspect_core(&state.app, &owner, request).await,
     };
+    dbx_core::team::team_finish_result(&state.app, ticket, &result, false, |_| (None, None));
     access(&state, &headers).await?;
     Ok(Json(result?))
 }
@@ -121,14 +136,28 @@ async fn start(
     headers: HeaderMap,
     Json(request): Json<PlDebugStart>,
 ) -> Result<Json<PlDebugReceipt>, AppError> {
+    let db_opt = (!request.database.trim().is_empty()).then_some(request.database.as_str());
+    let stmt = format!("plDebug.start(target={})", request.target);
+    let ticket = dbx_core::team::team_begin_operation(
+        &state.app,
+        &request.connection_id,
+        db_opt,
+        db_opt,
+        dbx_core::team::ClassifiedOperation::new(dbx_core::team::OperationPerm::Dml, "PL_DEBUG:START"),
+        &stmt,
+        "pl_debug",
+        "user",
+    )
+    .await
+    .map_err(AppError::forbidden)?;
     // Registration and revocation share this short boundary. No RPC is awaited
     // while holding the auth lock, and logout cannot miss a just-accepted start.
     let sessions = state.sessions.read().await;
     let owner = validated_access(&sessions, &headers)?;
-    Ok(Json(
-        pl_debug::pl_debug_start_submission_core(&state.app, &owner, request)
-            .map_err(|error| AppError::from(error.into_backend_error()))?,
-    ))
+    let res = pl_debug::pl_debug_start_submission_core(&state.app, &owner, request)
+        .map_err(|error| AppError::from(error.into_backend_error()));
+    dbx_core::team::team_finish_result(&state.app, ticket, &res, false, |_| (None, None));
+    Ok(Json(res?))
 }
 
 async fn compile(
@@ -136,11 +165,35 @@ async fn compile(
     headers: HeaderMap,
     Json(request): Json<PlDebugCompile>,
 ) -> Result<Json<Value>, AppError> {
+    let db_opt = (!request.database.trim().is_empty()).then_some(request.database.as_str());
+    let target_desc = request
+        .target
+        .as_ref()
+        .map(|t| format!("{}.{}:{}", t.schema, t.object_name, t.object_type))
+        .unwrap_or_default();
+    let stmt = format!("plDebug.compile(target='{target_desc}')");
+    let ticket = dbx_core::team::team_begin_operation(
+        &state.app,
+        &request.connection_id,
+        db_opt,
+        db_opt,
+        dbx_core::team::ClassifiedOperation::new(dbx_core::team::OperationPerm::Ddl, "PL_DEBUG:COMPILE"),
+        &stmt,
+        "pl_debug",
+        "user",
+    )
+    .await
+    .map_err(AppError::forbidden)?;
     let owner = access(&state, &headers).await?;
-    let admission = pl_debug::pl_debug_prepare_compile_core(&state.app, &owner, request)
-        .await
-        .map_err(|error| AppError::from(error.into_backend_error()))?;
-    submit_prepared_compilation(&state, &headers, admission).await
+    let res = async {
+        let admission = pl_debug::pl_debug_prepare_compile_core(&state.app, &owner, request)
+            .await
+            .map_err(|error| AppError::from(error.into_backend_error()))?;
+        submit_prepared_compilation(&state, &headers, admission).await
+    }
+    .await;
+    dbx_core::team::team_finish_result(&state.app, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 async fn submit_prepared_compilation(

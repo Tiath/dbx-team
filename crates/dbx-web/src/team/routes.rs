@@ -7,9 +7,10 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use dbx_core::team::{
-    current_principal, AuditCategory, AuditChainVerifyResult, AuditDecision, AuditQueryFilter, AuditQueryPage,
-    AuditStatus, ConnectionGrant, CreateTeamUserInput, EffectiveConnectionAccess, SaveConnectionGrantInput,
-    SaveTeamGroupInput, TeamGroup, TeamRole, TeamSessionInfo, TeamUser, UpdateTeamUserInput,
+    canonical_team_db_type, current_principal, AuditCategory, AuditChainVerifyResult, AuditDecision,
+    AuditFacetsResponse, AuditQueryFilter, AuditQueryPage, AuditStatus, ConnectionGrant, CreateTeamUserInput,
+    EffectiveConnectionAccess, SaveConnectionGrantInput, SaveTeamGroupInput, TeamGroup, TeamRole, TeamSessionInfo,
+    TeamUser, UpdateTeamUserInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -92,16 +93,27 @@ pub async fn list_connections_summary(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<Vec<AdminConnectionSummary>>, AppError> {
     let configs = state.app.storage.load_connections().await.map_err(AppError::from)?;
+    let allowed_ids = if let Some(team) = state.app.team_runtime() {
+        let principal = team.require_principal().map_err(AppError::unauthorized)?;
+        if principal.role.can_view_all_audit() {
+            None
+        } else {
+            let map = team.iam.effective_access_map(&principal.user_id, principal.role).map_err(AppError::internal)?;
+            Some(
+                map.into_iter()
+                    .filter_map(|(cid, access)| access.allowed.then_some(cid))
+                    .collect::<std::collections::HashSet<String>>(),
+            )
+        }
+    } else {
+        None
+    };
+
     let out = configs
         .into_iter()
+        .filter(|cfg| allowed_ids.as_ref().is_none_or(|ids| ids.contains(&cfg.id)))
         .map(|cfg| {
-            let db_type = if cfg.is_starrocks() {
-                "starrocks".to_string()
-            } else if let Ok(serde_json::Value::String(s)) = serde_json::to_value(cfg.db_type) {
-                s
-            } else {
-                "unknown".to_string()
-            };
+            let db_type = canonical_team_db_type(&cfg);
             AdminConnectionSummary { id: cfg.id, name: cfg.name, db_type, database: cfg.database }
         })
         .collect();
@@ -459,6 +471,14 @@ pub async fn query_audit_events(
     }
     let page = team.audit.query_events(&filter).map_err(AppError::internal)?;
     Ok(Json(page))
+}
+
+pub async fn get_audit_facets(State(state): State<Arc<WebState>>) -> Result<Json<AuditFacetsResponse>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    let user_scope = (!actor.role.can_view_all_audit()).then_some(actor.user_id.as_str());
+    let facets = team.audit.query_facets(user_scope).map_err(AppError::internal)?;
+    Ok(Json(facets))
 }
 
 pub async fn verify_audit_chain(State(state): State<Arc<WebState>>) -> Result<Json<AuditChainVerifyResult>, AppError> {

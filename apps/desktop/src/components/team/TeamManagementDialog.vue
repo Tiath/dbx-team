@@ -3,11 +3,14 @@
 // SPDX-License-Identifier: Apache-2.0
 import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { CheckCircle2, Database, Download, KeyRound, Loader2, Pencil, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Trash2, UserCheck, Users } from "@lucide/vue";
+import { CheckCircle2, Database, Download, History, KeyRound, Loader2, Pencil, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Trash2, UserCheck, Users } from "@lucide/vue";
+import DatabaseIcon from "@/components/icons/DatabaseIcon.vue";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import PasswordInput from "@/components/ui/PasswordInput.vue";
+import { SearchableSelect } from "@/components/ui/searchable-select";
 import type { AuthenticatedTeamUser, TeamRole } from "@/lib/startup/startupAuthentication";
+import { buildAuditConnectionOptions, buildAuditEngineOptions, normalizeAuditDbType, resolveAuditEngineLabel, type AuditConnectionOption, type AuditEngineOption } from "@/lib/team/auditFilterOptions";
 import {
   changeOwnPassword,
   createTeamGroup,
@@ -16,6 +19,7 @@ import {
   deleteTeamGroup,
   deleteTeamUser,
   exportAuditCsv,
+  fetchAuditFacets,
   fetchConnectionDatabases,
   fetchConnectionGrants,
   fetchConnectionsSummary,
@@ -33,6 +37,7 @@ import {
   type AdminConnectionSummary,
   type AuditChainVerifyResult,
   type AuditEvent,
+  type AuditFacetsResponse,
   type AuditQueryFilter,
   type ConnectionGrant,
   type EffectiveConnectionAccess,
@@ -140,12 +145,24 @@ const auditOffset = ref(0);
 const auditLimit = 50;
 const selectedAuditEvent = ref<AuditEvent | null>(null);
 const verifyResult = ref<AuditChainVerifyResult | null>(null);
+const auditFacets = ref<AuditFacetsResponse>({ dbTypes: [], connections: [] });
 const auditFilterUsername = ref("");
+const auditFilterCategory = ref("");
 const auditFilterDbType = ref("");
+const auditFilterConnectionId = ref("");
 const auditFilterPerm = ref("");
 const auditFilterDecision = ref("");
 const auditFilterStatus = ref("");
 const auditFilterKeyword = ref("");
+
+const auditEngineOptions = computed<AuditEngineOption[]>(() => buildAuditEngineOptions(connections.value, auditFacets.value));
+const auditEngineMap = computed(() => new Map(auditEngineOptions.value.map((item) => [item.dbType, item])));
+const auditEngineSelectValues = computed<string[]>(() => ["", ...auditEngineOptions.value.map((item) => item.dbType)]);
+
+const auditConnectionOptions = computed<AuditConnectionOption[]>(() => buildAuditConnectionOptions(connections.value, auditFacets.value, auditFilterDbType.value));
+const allAuditConnectionMap = computed(() => new Map(buildAuditConnectionOptions(connections.value, auditFacets.value, "").map((item) => [item.id, item])));
+const auditConnectionSelectValues = computed<string[]>(() => ["", ...auditConnectionOptions.value.map((item) => item.id)]);
+const isNonDbAuditCategory = computed(() => auditFilterCategory.value === "auth" || auditFilterCategory.value === "management");
 
 // Profile self password change
 const oldPassword = ref("");
@@ -199,9 +216,80 @@ function formatTimeMs(unixMs: number): string {
   return new Date(unixMs).toLocaleString();
 }
 
+function engineLabel(dbType?: string | null): string {
+  return resolveAuditEngineLabel(dbType);
+}
+
+function categoryLabel(category: string): string {
+  if (category === "auth") return isZh.value ? "登录认证" : "Auth";
+  if (category === "management") return isZh.value ? "权限管理" : "IAM";
+  if (category === "export") return isZh.value ? "数据导出" : "Export";
+  if (category === "execution") return isZh.value ? "数据库执行" : "Execution";
+  return category;
+}
+
+function isHistoricalConnection(connectionId?: string | null): boolean {
+  if (!connectionId) return false;
+  return allAuditConnectionMap.value.get(connectionId)?.isHistorical ?? false;
+}
+
+function auditEngineOptionText(value: string): string {
+  if (!value) return isZh.value ? "全部引擎" : "All Engines";
+  const opt = auditEngineMap.value.get(value);
+  if (!opt) return engineLabel(value);
+  if (opt.isHistorical) {
+    return `${opt.label} (${isZh.value ? "历史" : "Historical"})`;
+  }
+  return `${opt.label} (${opt.activeConnectionCount})`;
+}
+
+function auditConnectionOptionText(value: string): string {
+  if (!value) return isZh.value ? "全部连接" : "All Connections";
+  const opt = allAuditConnectionMap.value.get(value);
+  if (!opt) return value;
+  const suffix = opt.isHistorical ? ` · ${isZh.value ? "历史" : "Historical"}` : "";
+  return opt.engineLabel ? `${opt.name} [${opt.engineLabel}${suffix}]` : `${opt.name}${suffix}`;
+}
+
+function handleAuditEngineChange(nextDbType: string) {
+  auditFilterDbType.value = nextDbType;
+  if (nextDbType && isNonDbAuditCategory.value) {
+    auditFilterCategory.value = "";
+  }
+  if (nextDbType && auditFilterConnectionId.value) {
+    const selectedConn = allAuditConnectionMap.value.get(auditFilterConnectionId.value);
+    if (selectedConn && selectedConn.dbType && selectedConn.dbType !== normalizeAuditDbType(nextDbType)) {
+      auditFilterConnectionId.value = "";
+    }
+  }
+  void loadAuditPage(true);
+}
+
+function handleAuditConnectionChange(nextConnectionId: string) {
+  auditFilterConnectionId.value = nextConnectionId;
+  if (nextConnectionId && isNonDbAuditCategory.value) {
+    auditFilterCategory.value = "";
+  }
+  void loadAuditPage(true);
+}
+
+function handleAuditCategoryChange() {
+  if (isNonDbAuditCategory.value) {
+    auditFilterDbType.value = "";
+    auditFilterConnectionId.value = "";
+  }
+  void loadAuditPage(true);
+}
+
 function connectionLabel(connectionId: string): string {
   const found = connections.value.find((c) => c.id === connectionId);
-  return found ? `${found.name} (${found.dbType})` : connectionId;
+  if (found) return `${found.name} (${engineLabel(found.dbType)})`;
+  const historical = allAuditConnectionMap.value.get(connectionId);
+  if (historical) {
+    const tag = isZh.value ? "历史" : "Historical";
+    return historical.engineLabel ? `${historical.name} (${historical.engineLabel} · ${tag})` : `${historical.name} (${tag})`;
+  }
+  return connectionId;
 }
 
 function shortConnectionName(connectionId: string): string {
@@ -358,7 +446,9 @@ watch([userGrantConnectionId, userGrantAllDatabases, managingPermsUserId], ([cid
 function buildAuditFilter(): AuditQueryFilter {
   return {
     username: canViewGlobalAudit.value && auditFilterUsername.value.trim() ? auditFilterUsername.value.trim() : undefined,
+    category: auditFilterCategory.value || undefined,
     dbType: auditFilterDbType.value || undefined,
+    connectionId: auditFilterConnectionId.value || undefined,
     operationPerm: auditFilterPerm.value || undefined,
     decision: auditFilterDecision.value || undefined,
     status: auditFilterStatus.value || undefined,
@@ -366,6 +456,15 @@ function buildAuditFilter(): AuditQueryFilter {
     limit: auditLimit,
     offset: auditOffset.value,
   };
+}
+
+async function loadAuditFilterContext() {
+  const [loadedConns, loadedFacets] = await Promise.all([fetchConnectionsSummary().catch(() => [] as AdminConnectionSummary[]), fetchAuditFacets().catch(() => ({ dbTypes: [], connections: [] }) as AuditFacetsResponse)]);
+  connections.value = loadedConns;
+  auditFacets.value = loadedFacets;
+  if (isAdmin.value && !grantConnectionId.value && loadedConns.length > 0) {
+    grantConnectionId.value = loadedConns[0]!.id;
+  }
 }
 
 async function loadAuditPage(resetOffset = false) {
@@ -455,7 +554,7 @@ watch(
     } else if (!availableTabs.value.some((tab) => tab.id === activeTab.value)) {
       activeTab.value = "audit";
     }
-    await Promise.all([loadAuditPage(true), loadProfileGrants(), isAdmin.value ? loadAdminData() : Promise.resolve()]);
+    await Promise.all([loadAuditFilterContext(), loadAuditPage(true), loadProfileGrants(), isAdmin.value ? loadAdminData() : Promise.resolve()]);
     initializedOnce.value = true;
   },
   { immediate: true },
@@ -466,7 +565,7 @@ watch(
   async (active) => {
     if (!active || !props.open || !initializedOnce.value) return;
     try {
-      const page = await queryAuditEvents(buildAuditFilter());
+      const [, page] = await Promise.all([loadAuditFilterContext(), queryAuditEvents(buildAuditFilter())]);
       auditItems.value = page.items;
       auditTotal.value = page.total;
       if (selectedAuditEvent.value) {
@@ -507,7 +606,9 @@ async function handleExportAuditCsv() {
 
 function resetAuditFilters() {
   auditFilterUsername.value = "";
+  auditFilterCategory.value = "";
   auditFilterDbType.value = "";
+  auditFilterConnectionId.value = "";
   auditFilterPerm.value = "";
   auditFilterDecision.value = "";
   auditFilterStatus.value = "";
@@ -945,14 +1046,113 @@ async function handleChangeOwnPassword() {
           <!-- TAB 1: UNIFIED AUDIT GATEWAY -->
           <div v-if="activeTab === 'audit'" class="flex-1 min-h-0 flex flex-col gap-3 overflow-hidden">
             <div class="flex flex-wrap items-center gap-2 shrink-0">
-              <Input v-if="canViewGlobalAudit" v-model="auditFilterUsername" :placeholder="isZh ? '按用户名过滤' : 'Username'" class="h-8 w-36 text-xs" @keydown.enter="loadAuditPage(true)" />
-              <select v-model="auditFilterDbType" class="h-8 rounded-md border border-input bg-background px-2 text-xs" @change="loadAuditPage(true)">
-                <option value="">{{ isZh ? "全部引擎" : "All Engines" }}</option>
-                <option value="starrocks">StarRocks</option>
-                <option value="mysql">MySQL</option>
-                <option value="postgres">PostgreSQL</option>
-                <option value="redis">Redis</option>
-                <option value="mongodb">MongoDB</option>
+              <Input v-if="canViewGlobalAudit" v-model="auditFilterUsername" :placeholder="isZh ? '按用户名过滤' : 'Username'" class="h-8 w-32 text-xs" @keydown.enter="loadAuditPage(true)" />
+              <div class="w-44 shrink-0">
+                <SearchableSelect
+                  :model-value="auditFilterDbType"
+                  :options="auditEngineSelectValues"
+                  :placeholder="isZh ? '全部引擎' : 'All Engines'"
+                  :search-placeholder="isZh ? '搜索已创建连接的引擎...' : 'Search configured engines...'"
+                  :empty-text="isZh ? '暂无匹配的已配置引擎' : 'No configured engines'"
+                  :display-name="auditEngineOptionText"
+                  :disabled="isNonDbAuditCategory || auditEngineOptions.length === 0"
+                  clearable
+                  clear-selected-option
+                  trigger-class="h-8 text-xs"
+                  list-class="w-60"
+                  item-class="text-xs"
+                  @update:model-value="handleAuditEngineChange"
+                >
+                  <template #trigger-label="{ value }">
+                    <span v-if="!value" class="truncate text-left flex-1">
+                      {{ auditEngineOptions.length === 0 ? (isZh ? "全部引擎 (暂无连接)" : "All Engines (None)") : isZh ? "全部引擎" : "All Engines" }}
+                    </span>
+                    <span v-else class="flex items-center gap-1.5 min-w-0 flex-1">
+                      <span class="flex h-3.5 w-3.5 shrink-0 items-center justify-center overflow-hidden">
+                        <DatabaseIcon :dbType="value" class="h-3.5 w-3.5" />
+                      </span>
+                      <span class="truncate">{{ auditEngineMap.get(value)?.label || engineLabel(value) }}</span>
+                      <span v-if="auditEngineMap.get(value)?.isHistorical" class="rounded bg-amber-500/15 px-1 py-0.5 text-[10px] leading-none text-amber-600 dark:text-amber-400 shrink-0">
+                        {{ isZh ? "历史" : "Hist" }}
+                      </span>
+                    </span>
+                  </template>
+                  <template #option-label="{ option }">
+                    <span v-if="!option" class="block truncate font-medium">{{ isZh ? "全部引擎" : "All Engines" }}</span>
+                    <span v-else class="flex items-center justify-between gap-2 min-w-0">
+                      <span class="flex items-center gap-1.5 min-w-0">
+                        <span class="flex h-3.5 w-3.5 shrink-0 items-center justify-center overflow-hidden">
+                          <DatabaseIcon :dbType="option" class="h-3.5 w-3.5" :class="{ 'opacity-70': auditEngineMap.get(option)?.isHistorical }" />
+                        </span>
+                        <span class="truncate">{{ auditEngineMap.get(option)?.label || engineLabel(option) }}</span>
+                      </span>
+                      <span v-if="auditEngineMap.get(option)?.isHistorical" class="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] leading-none text-amber-600 dark:text-amber-400 shrink-0">
+                        <History class="h-2.5 w-2.5" />
+                        {{ isZh ? "历史" : "Historical" }}
+                      </span>
+                      <span v-else class="rounded bg-muted px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground shrink-0">
+                        {{ auditEngineMap.get(option)?.activeConnectionCount ?? 0 }}
+                      </span>
+                    </span>
+                  </template>
+                </SearchableSelect>
+              </div>
+              <div class="w-48 shrink-0">
+                <SearchableSelect
+                  :model-value="auditFilterConnectionId"
+                  :options="auditConnectionSelectValues"
+                  :placeholder="isZh ? '全部连接' : 'All Connections'"
+                  :search-placeholder="isZh ? '搜索数据库连接...' : 'Search connections...'"
+                  :empty-text="isZh ? '暂无匹配的数据库连接' : 'No matching connections'"
+                  :display-name="auditConnectionOptionText"
+                  :disabled="isNonDbAuditCategory || auditConnectionOptions.length === 0"
+                  clearable
+                  clear-selected-option
+                  trigger-class="h-8 text-xs"
+                  list-class="w-72"
+                  item-class="text-xs"
+                  @update:model-value="handleAuditConnectionChange"
+                >
+                  <template #trigger-label="{ value }">
+                    <span v-if="!value" class="truncate text-left flex-1">{{ isZh ? "全部连接" : "All Connections" }}</span>
+                    <span v-else class="flex items-center gap-1.5 min-w-0 flex-1">
+                      <span v-if="allAuditConnectionMap.get(value)?.dbType" class="flex h-3.5 w-3.5 shrink-0 items-center justify-center overflow-hidden">
+                        <DatabaseIcon :dbType="allAuditConnectionMap.get(value)?.dbType" class="h-3.5 w-3.5" />
+                      </span>
+                      <span class="truncate">{{ allAuditConnectionMap.get(value)?.name || value }}</span>
+                      <span v-if="allAuditConnectionMap.get(value)?.isHistorical" class="rounded bg-amber-500/15 px-1 py-0.5 text-[10px] leading-none text-amber-600 dark:text-amber-400 shrink-0">
+                        {{ isZh ? "历史" : "Hist" }}
+                      </span>
+                    </span>
+                  </template>
+                  <template #option-label="{ option }">
+                    <span v-if="!option" class="block truncate font-medium">{{ isZh ? "全部连接" : "All Connections" }}</span>
+                    <span v-else class="flex items-center justify-between gap-2 min-w-0">
+                      <span class="flex items-center gap-1.5 min-w-0">
+                        <span v-if="allAuditConnectionMap.get(option)?.dbType" class="flex h-3.5 w-3.5 shrink-0 items-center justify-center overflow-hidden">
+                          <DatabaseIcon :dbType="allAuditConnectionMap.get(option)?.dbType" class="h-3.5 w-3.5" :class="{ 'opacity-70': allAuditConnectionMap.get(option)?.isHistorical }" />
+                        </span>
+                        <span class="truncate">{{ allAuditConnectionMap.get(option)?.name || option }}</span>
+                      </span>
+                      <span class="flex items-center gap-1 shrink-0">
+                        <span v-if="!auditFilterDbType && allAuditConnectionMap.get(option)?.engineLabel" class="rounded bg-muted px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground">
+                          {{ allAuditConnectionMap.get(option)?.engineLabel }}
+                        </span>
+                        <span v-if="allAuditConnectionMap.get(option)?.isHistorical" class="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] leading-none text-amber-600 dark:text-amber-400">
+                          <History class="h-2.5 w-2.5" />
+                          {{ isZh ? "历史" : "Historical" }}
+                        </span>
+                      </span>
+                    </span>
+                  </template>
+                </SearchableSelect>
+              </div>
+              <select v-model="auditFilterCategory" class="h-8 rounded-md border border-input bg-background px-2 text-xs" @change="handleAuditCategoryChange">
+                <option value="">{{ isZh ? "全部事件类别" : "All Categories" }}</option>
+                <option value="execution">{{ isZh ? "数据库执行" : "DB Execution" }}</option>
+                <option value="export">{{ isZh ? "数据导出" : "Data Export" }}</option>
+                <option value="auth">{{ isZh ? "登录认证" : "Auth" }}</option>
+                <option value="management">{{ isZh ? "权限管理" : "IAM Admin" }}</option>
               </select>
               <select v-model="auditFilterPerm" class="h-8 rounded-md border border-input bg-background px-2 text-xs" @change="loadAuditPage(true)">
                 <option value="">{{ isZh ? "全部操作类型" : "All Actions" }}</option>
@@ -1023,8 +1223,19 @@ async function handleChangeOwnPassword() {
                         <td class="px-2.5 py-2 whitespace-nowrap">{{ formatTimeMs(ev.tsStartMs) }}</td>
                         <td class="px-2.5 py-2 font-medium">{{ ev.username }}</td>
                         <td class="px-2.5 py-2 whitespace-nowrap">
-                          <span class="font-medium">{{ ev.dbType || ev.category }}</span>
-                          <span v-if="ev.databaseName" class="text-muted-foreground"> / {{ ev.databaseName }}</span>
+                          <span v-if="ev.dbType" class="inline-flex items-center gap-1.5">
+                            <span class="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center overflow-hidden">
+                              <DatabaseIcon :dbType="ev.dbType" class="h-3.5 w-3.5" />
+                            </span>
+                            <span class="font-medium">{{ engineLabel(ev.dbType) }}</span>
+                            <span v-if="ev.databaseName" class="text-muted-foreground">/ {{ ev.databaseName }}</span>
+                            <span v-if="isHistoricalConnection(ev.connectionId)" class="rounded bg-amber-500/15 px-1 py-0.5 text-[10px] leading-none text-amber-600 dark:text-amber-400">
+                              {{ isZh ? "历史" : "Hist" }}
+                            </span>
+                          </span>
+                          <span v-else class="rounded bg-muted/70 px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                            {{ categoryLabel(ev.category) }}
+                          </span>
                         </td>
                         <td class="px-2.5 py-2 whitespace-nowrap">
                           <span class="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{{ ev.operationPerm }}</span>
@@ -1091,10 +1302,13 @@ async function handleChangeOwnPassword() {
                     <div>
                       <span class="text-muted-foreground">{{ isZh ? "目标连接：" : "Connection: " }}</span
                       ><span class="font-medium">{{ selectedAuditEvent.connectionName || selectedAuditEvent.connectionId || "-" }}</span>
+                      <span v-if="isHistoricalConnection(selectedAuditEvent.connectionId)" class="ml-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-600 dark:text-amber-400">
+                        {{ isZh ? "历史" : "Historical" }}
+                      </span>
                     </div>
                     <div>
                       <span class="text-muted-foreground">{{ isZh ? "引擎 / 库：" : "Engine / DB: " }}</span
-                      ><span>{{ selectedAuditEvent.dbType || "-" }} / {{ selectedAuditEvent.databaseName || "*" }}</span>
+                      ><span>{{ selectedAuditEvent.dbType ? engineLabel(selectedAuditEvent.dbType) : categoryLabel(selectedAuditEvent.category) }} / {{ selectedAuditEvent.databaseName || "*" }}</span>
                     </div>
                     <div>
                       <span class="text-muted-foreground">{{ isZh ? "操作类型：" : "Operation: " }}</span
@@ -1166,7 +1380,7 @@ async function handleChangeOwnPassword() {
                 <label class="text-xs font-medium text-muted-foreground">{{ isZh ? "2. 选择管理员已配置的数据库连接" : "2. Select Admin-Configured Connection" }}</label>
                 <select v-model="grantConnectionId" class="h-8 w-full rounded-md border border-input bg-background px-2.5 text-xs">
                   <option v-if="connections.length === 0" value="">{{ isZh ? "暂无连接，请先以管理员身份新建连接" : "No connections configured yet" }}</option>
-                  <option v-for="conn in connections" :key="conn.id" :value="conn.id">{{ conn.name }} [{{ conn.dbType }}]</option>
+                  <option v-for="conn in connections" :key="conn.id" :value="conn.id">{{ conn.name }} [{{ engineLabel(conn.dbType) }}]</option>
                 </select>
               </div>
 
