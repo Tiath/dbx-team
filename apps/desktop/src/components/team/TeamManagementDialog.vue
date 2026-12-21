@@ -1518,9 +1518,7 @@ async function handleChangeOwnPassword() {
                                       </Button>
                                     </div>
                                   </div>
-                                  <div class="mt-1 font-mono text-[11px] text-foreground/90">
-                                    {{ isZh ? "数据库：" : "DBs: " }}{{ dg.allDatabases ? (isZh ? "全部数据库 (*)" : "All (*)") : dg.databases.join(", ") }}
-                                  </div>
+                                  <div class="mt-1 font-mono text-[11px] text-foreground/90">{{ isZh ? "数据库：" : "DBs: " }}{{ dg.allDatabases ? (isZh ? "全部数据库 (*)" : "All (*)") : dg.databases.join(", ") }}</div>
                                   <div class="mt-1.5 flex flex-wrap gap-1">
                                     <span v-for="perm in permLabels(dg.perms)" :key="perm" class="rounded bg-primary/10 text-primary px-1.5 py-0.5 text-[10px]">{{ perm }}</span>
                                   </div>
