@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Mutex, OnceLock};
@@ -909,6 +910,17 @@ pub async fn etcd_preflight_core(
     request: EtcdPreflightRequest,
 ) -> Result<EtcdPreflightResponse, String> {
     let action = normalize_etcd_dangerous_action(&request.action)?;
+    let _ = crate::team::team_begin_operation(
+        state,
+        connection_id,
+        None,
+        None,
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Admin, "ETCD:PREFLIGHT"),
+        &format!("etcd.preflight(action='{action}')"),
+        "etcd",
+        "system_metadata",
+    )
+    .await?;
     ensure_etcd_dangerous_action_capability(state, connection_id, &action).await?;
     let status = kv_status_core(state, connection_id).await?;
     let now = current_time_millis();
@@ -1723,6 +1735,119 @@ async fn ensure_agent_kv_pool(state: &AppState, connection_id: &str) -> Result<(
     state.get_or_create_pool(connection_id, None).await.map(|_| ())
 }
 
+fn classify_agent_kv_audit(
+    method: AgentKvMethod,
+    params: &serde_json::Value,
+    is_zookeeper: bool,
+) -> (crate::team::OperationPerm, &'static str, &'static str, String) {
+    use crate::team::OperationPerm;
+    let engine = if is_zookeeper { "zookeeper" } else { "etcd" };
+    let str_field = |k: &str| params.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    match method {
+        AgentKvMethod::ListPrefix => (
+            OperationPerm::Query,
+            if is_zookeeper { "ZK:LIST_PREFIX" } else { "ETCD:LIST_PREFIX" },
+            "user",
+            format!("{engine}.listPrefix(prefix='{}')", str_field("prefix")),
+        ),
+        AgentKvMethod::Get => (
+            OperationPerm::Query,
+            if is_zookeeper { "ZK:GET" } else { "ETCD:GET" },
+            "user",
+            format!("{engine}.get(key='{}')", str_field("key")),
+        ),
+        AgentKvMethod::Put => (
+            OperationPerm::Dml,
+            if is_zookeeper { "ZK:PUT" } else { "ETCD:PUT" },
+            "user",
+            format!("{engine}.put(key='{}')", str_field("key")),
+        ),
+        AgentKvMethod::Delete => (
+            OperationPerm::Dml,
+            if is_zookeeper { "ZK:DELETE" } else { "ETCD:DELETE" },
+            "user",
+            format!("{engine}.delete(key='{}')", str_field("key")),
+        ),
+        AgentKvMethod::Rename => (
+            OperationPerm::Dml,
+            if is_zookeeper { "ZK:RENAME" } else { "ETCD:RENAME" },
+            "user",
+            format!("{engine}.rename(from='{}', to='{}')", str_field("sourceKey"), str_field("targetKey")),
+        ),
+        AgentKvMethod::History => {
+            (OperationPerm::Query, "ETCD:HISTORY", "user", format!("{engine}.history(key='{}')", str_field("key")))
+        }
+        AgentKvMethod::Status => (OperationPerm::Query, "ETCD:STATUS", "system_metadata", format!("{engine}.status()")),
+        AgentKvMethod::Compact => (
+            OperationPerm::Admin,
+            "ETCD:COMPACT",
+            "user",
+            format!("etcd.compact(revision={})", params.get("revision").unwrap_or(&serde_json::Value::Null)),
+        ),
+        AgentKvMethod::Defrag => (OperationPerm::Admin, "ETCD:DEFRAG", "user", "etcd.defrag()".to_string()),
+        AgentKvMethod::WatchStart => (
+            OperationPerm::Query,
+            "ETCD:WATCH_START",
+            "system_metadata",
+            format!("etcd.watchStart(target='{}')", str_field("key")),
+        ),
+        AgentKvMethod::WatchPoll => {
+            (OperationPerm::Query, "ETCD:WATCH_POLL", "system_metadata", "etcd.watchPoll()".to_string())
+        }
+        AgentKvMethod::WatchStop => {
+            (OperationPerm::Query, "ETCD:WATCH_STOP", "system_metadata", "etcd.watchStop()".to_string())
+        }
+        AgentKvMethod::LeaseList => (OperationPerm::Query, "ETCD:LEASE_LIST", "user", "etcd.leaseList()".to_string()),
+        AgentKvMethod::LeaseGet => (
+            OperationPerm::Query,
+            "ETCD:LEASE_GET",
+            "user",
+            format!("etcd.leaseGet(id={})", params.get("id").unwrap_or(&serde_json::Value::Null)),
+        ),
+        AgentKvMethod::LeaseGrant => (
+            OperationPerm::Dml,
+            "ETCD:LEASE_GRANT",
+            "user",
+            format!("etcd.leaseGrant(ttl={})", params.get("ttl").unwrap_or(&serde_json::Value::Null)),
+        ),
+        AgentKvMethod::LeaseKeepalive => (
+            OperationPerm::Dml,
+            "ETCD:LEASE_KEEPALIVE",
+            "user",
+            format!("etcd.leaseKeepalive(id={})", params.get("id").unwrap_or(&serde_json::Value::Null)),
+        ),
+        AgentKvMethod::LeaseRevoke => (
+            OperationPerm::Dml,
+            "ETCD:LEASE_REVOKE",
+            "user",
+            format!("etcd.leaseRevoke(id={})", params.get("id").unwrap_or(&serde_json::Value::Null)),
+        ),
+        AgentKvMethod::AuthUserList
+        | AgentKvMethod::AuthUserGet
+        | AgentKvMethod::AuthRoleList
+        | AgentKvMethod::AuthRoleGet => (
+            OperationPerm::Admin,
+            "ETCD:AUTH_READ",
+            "user",
+            format!("etcd.{}(name='{}')", method.as_str(), str_field("name")),
+        ),
+        AgentKvMethod::AuthUserAdd
+        | AgentKvMethod::AuthUserDelete
+        | AgentKvMethod::AuthUserChangePassword
+        | AgentKvMethod::AuthUserGrantRole
+        | AgentKvMethod::AuthUserRevokeRole
+        | AgentKvMethod::AuthRoleAdd
+        | AgentKvMethod::AuthRoleDelete
+        | AgentKvMethod::AuthRoleGrantPermission
+        | AgentKvMethod::AuthRoleRevokePermission => (
+            OperationPerm::Admin,
+            "ETCD:AUTH_WRITE",
+            "user",
+            format!("etcd.{}(name='{}', role='{}')", method.as_str(), str_field("name"), str_field("role")),
+        ),
+    }
+}
+
 async fn call_agent_kv<T: serde::de::DeserializeOwned + Send + 'static>(
     state: &AppState,
     connection_id: &str,
@@ -1730,77 +1855,108 @@ async fn call_agent_kv<T: serde::de::DeserializeOwned + Send + 'static>(
     params: serde_json::Value,
     required_capabilities: Vec<AgentCapability>,
 ) -> Result<T, String> {
-    let create_only_write = method == AgentKvMethod::Put
-        && params
-            .get("expectedCreateRevision")
-            .is_some_and(|value| value.as_str() == Some("0") || value.as_i64() == Some(0));
-    ensure_agent_kv_pool(state, connection_id).await?;
+    let is_zookeeper = crate::team::lookup_connection_config(state, connection_id)
+        .await
+        .is_some_and(|c| c.db_type == crate::models::connection::DatabaseType::ZooKeeper);
+    let source = if is_zookeeper { "zookeeper" } else { "etcd" };
+    let (perm, stmt_type, origin, stmt_display) = classify_agent_kv_audit(method, &params, is_zookeeper);
+    let affected = matches!(perm, crate::team::OperationPerm::Dml | crate::team::OperationPerm::Admin).then_some(1_u64);
+    let ticket = crate::team::team_begin_operation(
+        state,
+        connection_id,
+        None,
+        None,
+        crate::team::ClassifiedOperation::new(perm, stmt_type),
+        &stmt_display,
+        source,
+        origin,
+    )
+    .await?;
 
-    let agent_key = {
-        let configs = state.configs.read().await;
-        configs
-            .get(connection_id)
-            .and_then(|config| crate::agent_catalog::agent_key(&config.db_type, config.driver_profile.as_deref()))
-    };
-    let client = {
-        let pool_handle = state.pool_handle(connection_id).await;
-        match pool_handle.as_ref() {
-            Some(PoolKind::Agent(client)) => client.clone(),
-            Some(_) => return Err("Not an agent key-value connection".to_string()),
-            None => return Err("Connection not found".to_string()),
-        }
-    };
-    let result = {
-        let mut agent = client.lock().await;
-        if !agent.supports_capability(AgentCapability::Kv) {
-            return Err("Agent does not support key-value operations".to_string());
-        }
-        if let Some(capability) =
-            required_capabilities.into_iter().find(|capability| !agent.supports_capability(*capability))
-        {
-            let note = etcd_capability_unavailable_note(agent_key);
-            return Err(match capability {
-                AgentCapability::KvTtl => {
-                    format!("Installed etcd Agent does not support TTL.{note}")
-                }
-                AgentCapability::KvCas => {
-                    format!("ETCD_CAS_UNSUPPORTED: Installed etcd Agent cannot safely compare and update Keys.{note}")
-                }
-                AgentCapability::KvListValues => {
-                    format!("ETCD_LIST_VALUES_UNSUPPORTED: Installed etcd Agent cannot export or search Key values safely.{note}")
-                }
-                AgentCapability::KvStatus => {
-                    format!("ETCD_STATUS_UNSUPPORTED: Installed etcd Agent does not support Dashboard status.{note}")
-                }
-                AgentCapability::KvHistory => {
-                    format!("ETCD_HISTORY_UNSUPPORTED: Installed etcd Agent does not support key history.{note}")
-                }
-                AgentCapability::EtcdCompaction
-                | AgentCapability::EtcdDefrag
-                | AgentCapability::EtcdWatch
-                | AgentCapability::EtcdLease
-                | AgentCapability::EtcdAuth => {
-                    format!(
-                        "ETCD_CAPABILITY_UNSUPPORTED: Installed etcd Agent does not support {}.{note}",
-                        capability.as_str()
-                    )
-                }
-                _ => format!("Agent does not support required capability: {}", capability.as_str()),
-            });
-        }
-        agent.call_kv_method(method, params).await
-    };
-    match result {
-        Ok(value) => Ok(value),
-        Err(error) => {
-            let transient = is_transient_etcd_connection_error(&error);
-            let normalized = normalize_agent_kv_error(&error, method, create_only_write);
-            if transient && state.invalidate_agent_pool_if_current(connection_id, &client).await {
-                log::warn!("Invalidated etcd Agent pool '{connection_id}' after transient {} failure", method.as_str());
+    let outcome = async {
+        let create_only_write = method == AgentKvMethod::Put
+            && params
+                .get("expectedCreateRevision")
+                .is_some_and(|value| value.as_str() == Some("0") || value.as_i64() == Some(0));
+        ensure_agent_kv_pool(state, connection_id).await?;
+
+        let agent_key = {
+            let configs = state.configs.read().await;
+            configs
+                .get(connection_id)
+                .and_then(|config| crate::agent_catalog::agent_key(&config.db_type, config.driver_profile.as_deref()))
+        };
+        let client = {
+            let pool_handle = state.pool_handle(connection_id).await;
+            match pool_handle.as_ref() {
+                Some(PoolKind::Agent(client)) => client.clone(),
+                Some(_) => return Err("Not an agent key-value connection".to_string()),
+                None => return Err("Connection not found".to_string()),
             }
-            Err(normalized)
+        };
+        let result = {
+            let mut agent = client.lock().await;
+            if !agent.supports_capability(AgentCapability::Kv) {
+                return Err("Agent does not support key-value operations".to_string());
+            }
+            if let Some(capability) =
+                required_capabilities.into_iter().find(|capability| !agent.supports_capability(*capability))
+            {
+                let note = etcd_capability_unavailable_note(agent_key);
+                return Err(match capability {
+                    AgentCapability::KvTtl => {
+                        format!("Installed etcd Agent does not support TTL.{note}")
+                    }
+                    AgentCapability::KvCas => {
+                        format!(
+                            "ETCD_CAS_UNSUPPORTED: Installed etcd Agent cannot safely compare and update Keys.{note}"
+                        )
+                    }
+                    AgentCapability::KvListValues => {
+                        format!(
+                            "ETCD_LIST_VALUES_UNSUPPORTED: Installed etcd Agent cannot export or search Key values safely.{note}"
+                        )
+                    }
+                    AgentCapability::KvStatus => {
+                        format!("ETCD_STATUS_UNSUPPORTED: Installed etcd Agent does not support Dashboard status.{note}")
+                    }
+                    AgentCapability::KvHistory => {
+                        format!("ETCD_HISTORY_UNSUPPORTED: Installed etcd Agent does not support key history.{note}")
+                    }
+                    AgentCapability::EtcdCompaction
+                    | AgentCapability::EtcdDefrag
+                    | AgentCapability::EtcdWatch
+                    | AgentCapability::EtcdLease
+                    | AgentCapability::EtcdAuth => {
+                        format!(
+                            "ETCD_CAPABILITY_UNSUPPORTED: Installed etcd Agent does not support {}.{note}",
+                            capability.as_str()
+                        )
+                    }
+                    _ => format!("Agent does not support required capability: {}", capability.as_str()),
+                });
+            }
+            agent.call_kv_method(method, params).await
+        };
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let transient = is_transient_etcd_connection_error(&error);
+                let normalized = normalize_agent_kv_error(&error, method, create_only_write);
+                if transient && state.invalidate_agent_pool_if_current(connection_id, &client).await {
+                    log::warn!(
+                        "Invalidated etcd Agent pool '{connection_id}' after transient {} failure",
+                        method.as_str()
+                    );
+                }
+                Err(normalized)
+            }
         }
     }
+    .await;
+
+    crate::team::team_finish_result(state, ticket, &outcome, false, |_| (affected, None));
+    outcome
 }
 
 /// Capability-blocked etcd calls explain themselves differently depending on

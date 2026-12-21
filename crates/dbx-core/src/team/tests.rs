@@ -557,3 +557,328 @@ async fn legacy_unique_grants_table_migrates_seamlessly_preserving_existing_rows
         .expect("insert second per-db rule after migration");
     assert_eq!(store.list_grants(Some("mysql-1")).expect("list two rules").len(), 2);
 }
+
+#[test]
+fn canonical_db_type_and_extended_secret_redactor_cover_profiles_and_json_kv_secrets() {
+    let sr_via_mysql: ConnectionConfig = serde_json::from_value(serde_json::json!({
+        "id": "sr-profile",
+        "name": "SR via MySQL Driver",
+        "db_type": "mysql",
+        "driver_profile": "starrocks",
+        "host": "127.0.0.1",
+        "port": 9030,
+        "username": "root",
+        "password": ""
+    }))
+    .unwrap();
+    assert_eq!(super::canonical_team_db_type(&sr_via_mysql), "starrocks");
+
+    let doris_via_mysql: ConnectionConfig = serde_json::from_value(serde_json::json!({
+        "id": "doris-profile",
+        "name": "Doris via MySQL Driver",
+        "db_type": "mysql",
+        "driver_profile": "doris",
+        "host": "127.0.0.1",
+        "port": 9030,
+        "username": "root",
+        "password": ""
+    }))
+    .unwrap();
+    assert_eq!(super::canonical_team_db_type(&doris_via_mysql), "doris");
+
+    let nacos_cfg: ConnectionConfig = serde_json::from_value(serde_json::json!({
+        "id": "nacos-main",
+        "name": "Nacos Main",
+        "db_type": "nacos",
+        "host": "127.0.0.1",
+        "port": 8848,
+        "username": "nacos",
+        "password": ""
+    }))
+    .unwrap();
+    assert_eq!(super::canonical_team_db_type(&nacos_cfg), "nacos");
+
+    let json_stmt = r#"nacos.updatePassword({"username":"alice","newPassword":"S3cr3tNacos!","accessToken":"tok_abc123","secretKey":"sk_live_999"})"#;
+    let redacted_json = redact_sensitive_statement(json_stmt);
+    assert!(!redacted_json.contains("S3cr3tNacos!"));
+    assert!(!redacted_json.contains("tok_abc123"));
+    assert!(!redacted_json.contains("sk_live_999"));
+
+    let kv_stmt = "consul.aclApply(acl_token=my-super-token, new_password=HiddenPass99)";
+    let redacted_kv = redact_sensitive_statement(kv_stmt);
+    assert!(!redacted_kv.contains("my-super-token"));
+    assert!(!redacted_kv.contains("HiddenPass99"));
+}
+
+#[tokio::test]
+async fn audit_facets_and_nacos_mq_core_gates_scope_by_user_and_block_ungranted_members() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = crate::persistence::test_storage::open(&dir.path().join("dbx.db")).await.expect("open test storage");
+    let state = Arc::new(crate::connection::AppState::new(storage));
+    let runtime = Arc::new(
+        TeamRuntime::open(TeamRuntimeConfig {
+            iam_db_path: dir.path().join("team.db"),
+            audit_db_path: dir.path().join("audit.db"),
+            audit_metadata: true,
+            session_ttl_secs: 3600,
+            session_idle_secs: 1800,
+        })
+        .await
+        .expect("open team runtime"),
+    );
+    state.set_team_runtime(runtime.clone());
+
+    let admin = runtime.iam.bootstrap_admin("admin", "AdminPass#2026").expect("bootstrap admin");
+    let alice = runtime
+        .iam
+        .create_user(CreateTeamUserInput {
+            username: "alice".to_string(),
+            display_name: Some("Alice".to_string()),
+            password: "AlicePass#2026".to_string(),
+            role: TeamRole::Member,
+            enabled: true,
+            must_change_password: false,
+            group_ids: Vec::new(),
+        })
+        .expect("create alice");
+
+    let nacos_cfg: ConnectionConfig = serde_json::from_value(serde_json::json!({
+        "id": "nacos-prod",
+        "name": "Prod Nacos",
+        "db_type": "nacos",
+        "host": "127.0.0.1",
+        "port": 18848,
+        "username": "nacos",
+        "password": ""
+    }))
+    .unwrap();
+    let kafka_cfg: ConnectionConfig = serde_json::from_value(serde_json::json!({
+        "id": "kafka-legacy",
+        "name": "Legacy Kafka",
+        "db_type": "mq",
+        "external_config": {
+            "systemKind": "kafka",
+            "adminUrl": ""
+        },
+        "host": "127.0.0.1",
+        "port": 19092,
+        "username": "",
+        "password": ""
+    }))
+    .unwrap();
+    let qdrant_cfg: ConnectionConfig = serde_json::from_value(serde_json::json!({
+        "id": "qdrant-search",
+        "name": "Search Qdrant",
+        "db_type": "qdrant",
+        "host": "127.0.0.1",
+        "port": 6333,
+        "username": "",
+        "password": ""
+    }))
+    .unwrap();
+
+    {
+        let mut cfgs = state.configs.write().await;
+        cfgs.insert("nacos-prod".to_string(), nacos_cfg.clone());
+        cfgs.insert("kafka-legacy".to_string(), kafka_cfg.clone());
+        cfgs.insert("qdrant-search".to_string(), qdrant_cfg.clone());
+    }
+
+    // Grant Alice ONLY query+export on qdrant-search (NO access to nacos-prod or kafka-legacy)
+    runtime
+        .iam
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "qdrant-search".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: alice.id.clone(),
+                all_databases: true,
+                databases: Vec::new(),
+                perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: true, can_admin: false },
+            },
+            "admin",
+        )
+        .expect("grant qdrant to alice");
+
+    let alice_principal = Arc::new(Principal {
+        user_id: alice.id.clone(),
+        username: alice.username.clone(),
+        display_name: alice.display_name.clone(),
+        role: TeamRole::Member,
+        session_id: "alice-sess".to_string(),
+        client_ip: Some("10.0.0.2".to_string()),
+        user_agent: None,
+        is_system: false,
+    });
+    let admin_principal = Arc::new(Principal {
+        user_id: admin.id.clone(),
+        username: admin.username.clone(),
+        display_name: admin.display_name.clone(),
+        role: TeamRole::Admin,
+        session_id: "admin-sess".to_string(),
+        client_ip: Some("10.0.0.1".to_string()),
+        user_agent: None,
+        is_system: false,
+    });
+
+    // 1. Ungranted member Alice calling Nacos & MQ core endpoints is blocked BEFORE network I/O and audited as Denied
+    with_principal(alice_principal.clone(), async {
+        let nacos_err = crate::admin::nacos::service::nacos_test_connection_core(&state, "nacos-prod", false)
+            .await
+            .expect_err("ungranted member must be blocked from nacos_test_connection_core");
+        assert!(nacos_err.contains("not authorized to access connection"), "unexpected err: {nacos_err}");
+
+        let nacos_op_err = crate::admin::nacos::service::nacos_get_config_core(
+            &state,
+            "nacos-prod",
+            crate::nacos::types::NacosConfigKey {
+                namespace: None,
+                data_id: "app.yaml".to_string(),
+                group: "DEFAULT_GROUP".to_string(),
+            },
+        )
+        .await
+        .expect_err("ungranted member must be blocked and audited on nacos_get_config_core");
+        assert!(nacos_op_err.contains("Permission denied"), "unexpected err: {nacos_op_err}");
+
+        let mq_err = crate::admin::mq::service::mq_get_tenant_core(&state, "kafka-legacy", "default")
+            .await
+            .expect_err("ungranted member must be blocked and audited on mq_get_tenant_core");
+        assert!(mq_err.contains("Permission denied"), "unexpected err: {mq_err}");
+
+        // Granted operation on qdrant-search with Export perm records category="export"
+        let export_ticket = runtime
+            .authorize_and_begin_operation(
+                "qdrant-search",
+                Some(&qdrant_cfg),
+                None,
+                Some("embeddings"),
+                ClassifiedOperation::new(OperationPerm::Export, "QDRANT:EXPORT"),
+                "qdrant.exportCollection('embeddings')",
+                "vector",
+                "user",
+                "qdrant",
+            )
+            .expect("alice export on qdrant allowed");
+        runtime.finish_ticket(
+            export_ticket,
+            AuditFinishInput {
+                status: AuditStatus::Ok,
+                error_message: None,
+                affected_rows: None,
+                returned_rows: Some(100),
+                duration_ms_override: Some(8),
+            },
+        );
+    })
+    .await;
+
+    // 2. Admin performs an audited user operation + a system_metadata probe on a historical connection
+    with_principal(admin_principal, async {
+        let etcd_cfg: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "etcd-deleted",
+            "name": "Deleted Etcd Cluster",
+            "db_type": "etcd",
+            "host": "127.0.0.1",
+            "port": 2379,
+            "username": "",
+            "password": ""
+        }))
+        .unwrap();
+
+        let t1 = runtime
+            .authorize_and_begin_operation(
+                "etcd-deleted",
+                Some(&etcd_cfg),
+                None,
+                None,
+                ClassifiedOperation::new(OperationPerm::Dml, "ETCD:PUT"),
+                "etcd.put('/config/feature', ...)",
+                "etcd",
+                "user",
+                "etcd",
+            )
+            .expect("admin etcd put allowed");
+        runtime.finish_ticket(
+            t1,
+            AuditFinishInput {
+                status: AuditStatus::Ok,
+                error_message: None,
+                affected_rows: Some(1),
+                returned_rows: None,
+                duration_ms_override: Some(3),
+            },
+        );
+
+        // system_metadata event on zookeeper must NOT pollute query_facets
+        let zk_cfg: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "zk-meta-only",
+            "name": "ZK Meta Only",
+            "db_type": "zookeeper",
+            "host": "127.0.0.1",
+            "port": 2181,
+            "username": "",
+            "password": ""
+        }))
+        .unwrap();
+        let t_meta = runtime
+            .authorize_and_begin_operation(
+                "zk-meta-only",
+                Some(&zk_cfg),
+                None,
+                None,
+                ClassifiedOperation::new(OperationPerm::Query, "ZOOKEEPER:CAPABILITIES"),
+                "zookeeper.capabilities()",
+                "zookeeper",
+                "system_metadata",
+                "zookeeper",
+            )
+            .expect("system_metadata allowed");
+        runtime.finish_ticket(
+            t_meta,
+            AuditFinishInput {
+                status: AuditStatus::Ok,
+                error_message: None,
+                affected_rows: None,
+                returned_rows: None,
+                duration_ms_override: Some(1),
+            },
+        );
+    })
+    .await;
+
+    // 3. Global facets include nacos, kafka, qdrant, and etcd (excluding system_metadata zookeeper)
+    let global_facets = runtime.audit.query_facets(None).expect("global facets");
+    let global_types: Vec<&str> = global_facets.db_types.iter().map(|f| f.db_type.as_str()).collect();
+    assert!(global_types.contains(&"nacos"));
+    assert!(global_types.contains(&"kafka"));
+    assert!(global_types.contains(&"qdrant"));
+    assert!(global_types.contains(&"etcd"));
+    assert!(!global_types.contains(&"zookeeper"), "system_metadata must not pollute facets");
+
+    let etcd_conn_facet = global_facets
+        .connections
+        .iter()
+        .find(|c| c.connection_id == "etcd-deleted")
+        .expect("historical etcd connection facet");
+    assert_eq!(etcd_conn_facet.connection_name, "Deleted Etcd Cluster");
+    assert_eq!(etcd_conn_facet.db_type, "etcd");
+
+    // 4. Alice-scoped facets include ONLY Alice's events (nacos, kafka denied attempts + qdrant allowed), NOT admin's etcd-deleted!
+    let alice_facets = runtime.audit.query_facets(Some(&alice.id)).expect("alice facets");
+    let alice_types: Vec<&str> = alice_facets.db_types.iter().map(|f| f.db_type.as_str()).collect();
+    assert!(alice_types.contains(&"qdrant"));
+    assert!(!alice_types.contains(&"etcd"), "member facets must never leak other users' connections");
+
+    // 5. Verify Export category filter and hash-chain integrity
+    let export_page = runtime
+        .audit
+        .query_events(&AuditQueryFilter { category: Some("export".to_string()), ..Default::default() })
+        .expect("query export category");
+    assert_eq!(export_page.total, 1);
+    assert_eq!(export_page.items[0].db_type, "qdrant");
+
+    let chain = runtime.audit.verify_hash_chain(None).expect("verify hash chain");
+    assert!(chain.valid, "hash chain broken: {}", chain.message);
+}

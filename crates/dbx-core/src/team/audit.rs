@@ -189,6 +189,31 @@ pub struct AuditChainVerifyResult {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditDbTypeFacet {
+    pub db_type: String,
+    pub event_count: i64,
+    pub last_ts_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditConnectionFacet {
+    pub connection_id: String,
+    pub connection_name: String,
+    pub db_type: String,
+    pub event_count: i64,
+    pub last_ts_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditFacetsResponse {
+    pub db_types: Vec<AuditDbTypeFacet>,
+    pub connections: Vec<AuditConnectionFacet>,
+}
+
 fn now_unix_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
@@ -567,6 +592,120 @@ impl TeamAuditStore {
                 items.push(row.map_err(|e| e.to_string())?);
             }
             Ok(AuditQueryPage { items, total, limit, offset })
+        })
+    }
+
+    /// Aggregate distinct `db_type` and `connection_id` facets recorded in `audit_events`
+    /// so the UI can surface historical/deleted connections and engines alongside active ones.
+    pub fn query_facets(&self, user_id: Option<&str>) -> Result<AuditFacetsResponse, String> {
+        let user_filter = user_id.map(str::trim).filter(|s| !s.is_empty());
+        self.db.with_connection(|conn| {
+            let mut db_types = Vec::new();
+            let mut connections = Vec::new();
+
+            if let Some(uid) = user_filter {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT LOWER(TRIM(db_type)) AS dbt, COUNT(1) AS cnt, MAX(ts_start_ms) AS last_ts
+                         FROM audit_events
+                         WHERE user_id = ?1
+                           AND TRIM(db_type) != ''
+                           AND LOWER(TRIM(db_type)) != 'unknown'
+                           AND origin != 'system_metadata'
+                         GROUP BY LOWER(TRIM(db_type))
+                         ORDER BY last_ts DESC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![uid], |r| {
+                        Ok(AuditDbTypeFacet { db_type: r.get(0)?, event_count: r.get(1)?, last_ts_ms: r.get(2)? })
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    db_types.push(row.map_err(|e| e.to_string())?);
+                }
+
+                let mut conn_stmt = conn
+                    .prepare(
+                        "SELECT connection_id,
+                                COALESCE(NULLIF(TRIM(connection_name), ''), connection_id) AS cname,
+                                LOWER(TRIM(db_type)) AS dbt,
+                                COUNT(1) AS cnt,
+                                MAX(ts_start_ms) AS last_ts
+                         FROM audit_events
+                         WHERE user_id = ?1
+                           AND TRIM(connection_id) != ''
+                           AND origin != 'system_metadata'
+                         GROUP BY connection_id
+                         ORDER BY last_ts DESC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let conn_rows = conn_stmt
+                    .query_map(params![uid], |r| {
+                        Ok(AuditConnectionFacet {
+                            connection_id: r.get(0)?,
+                            connection_name: r.get(1)?,
+                            db_type: r.get(2)?,
+                            event_count: r.get(3)?,
+                            last_ts_ms: r.get(4)?,
+                        })
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in conn_rows {
+                    connections.push(row.map_err(|e| e.to_string())?);
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT LOWER(TRIM(db_type)) AS dbt, COUNT(1) AS cnt, MAX(ts_start_ms) AS last_ts
+                         FROM audit_events
+                         WHERE TRIM(db_type) != ''
+                           AND LOWER(TRIM(db_type)) != 'unknown'
+                           AND origin != 'system_metadata'
+                         GROUP BY LOWER(TRIM(db_type))
+                         ORDER BY last_ts DESC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok(AuditDbTypeFacet { db_type: r.get(0)?, event_count: r.get(1)?, last_ts_ms: r.get(2)? })
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    db_types.push(row.map_err(|e| e.to_string())?);
+                }
+
+                let mut conn_stmt = conn
+                    .prepare(
+                        "SELECT connection_id,
+                                COALESCE(NULLIF(TRIM(connection_name), ''), connection_id) AS cname,
+                                LOWER(TRIM(db_type)) AS dbt,
+                                COUNT(1) AS cnt,
+                                MAX(ts_start_ms) AS last_ts
+                         FROM audit_events
+                         WHERE TRIM(connection_id) != ''
+                           AND origin != 'system_metadata'
+                         GROUP BY connection_id
+                         ORDER BY last_ts DESC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let conn_rows = conn_stmt
+                    .query_map([], |r| {
+                        Ok(AuditConnectionFacet {
+                            connection_id: r.get(0)?,
+                            connection_name: r.get(1)?,
+                            db_type: r.get(2)?,
+                            event_count: r.get(3)?,
+                            last_ts_ms: r.get(4)?,
+                        })
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in conn_rows {
+                    connections.push(row.map_err(|e| e.to_string())?);
+                }
+            }
+
+            Ok(AuditFacetsResponse { db_types, connections })
         })
     }
 

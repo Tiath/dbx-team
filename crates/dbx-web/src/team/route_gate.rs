@@ -52,14 +52,15 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
     // 3. Team IAM & Unified Audit Gateway endpoints
     if path.starts_with("team/") || path == "team" {
         return match path {
-            "team/me" | "team/my-grants" | "team/audit/events" => Some(RouteCapability::AuthenticatedAny),
+            "team/me" | "team/my-grants" | "team/connections-summary" | "team/audit/events" | "team/audit/facets" => {
+                Some(RouteCapability::AuthenticatedAny)
+            }
             "team/audit/verify" | "team/audit/export" => Some(RouteCapability::AuditViewer),
             _ if path.starts_with("team/users")
                 || path.starts_with("team/groups")
                 || path.starts_with("team/grants")
                 || path.starts_with("team/sessions")
-                || path.starts_with("team/connections/")
-                || path == "team/connections-summary" =>
+                || path.starts_with("team/connections/") =>
             {
                 Some(RouteCapability::AdminOnly)
             }
@@ -310,5 +311,13 @@ mod tests {
         assert!(verify_cap.allows_role(TeamRole::Auditor));
         assert!(verify_cap.allows_role(TeamRole::Admin));
         assert!(!verify_cap.allows_role(TeamRole::Member));
+
+        for path in ["team/connections-summary", "team/audit/facets"] {
+            let cap = classify_api_route(&Method::GET, path).expect(path);
+            assert_eq!(cap, RouteCapability::AuthenticatedAny, "GET {path}");
+            assert!(cap.allows_role(TeamRole::Admin));
+            assert!(cap.allows_role(TeamRole::Auditor));
+            assert!(cap.allows_role(TeamRole::Member));
+        }
     }
 }

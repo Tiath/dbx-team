@@ -358,25 +358,66 @@ impl TeamRuntime {
         source: &str,
         origin: &str,
     ) -> Result<Option<AuditTicket>, String> {
+        self.authorize_and_begin_operation(
+            connection_id,
+            config,
+            database,
+            database,
+            classified,
+            statement_display,
+            source,
+            origin,
+            "mongodb",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_and_begin_operation(
+        &self,
+        connection_id: &str,
+        config: Option<&ConnectionConfig>,
+        auth_database: Option<&str>,
+        display_database: Option<&str>,
+        classified: ClassifiedOperation,
+        statement_display: &str,
+        source: &str,
+        origin: &str,
+        default_db_type: &str,
+    ) -> Result<Option<AuditTicket>, String> {
         let base_id = base_connection_id(connection_id);
         let principal = self.require_principal()?;
-        let db_name = database.unwrap_or("");
-        let (conn_name, db_type_str, db_host) = describe_connection_with_default(base_id, config, "mongodb");
+        let auth_db_clean = auth_database.map(str::trim).filter(|s| !s.is_empty());
+        let db_name = display_database.or(auth_db_clean).unwrap_or("").trim();
+        let (conn_name, db_type_str, db_host) = describe_connection_with_default(base_id, config, default_db_type);
+        let category =
+            if classified.perm == OperationPerm::Export { AuditCategory::Export } else { AuditCategory::Execution };
 
         if !principal.is_system && principal.role != TeamRole::Admin {
             let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
-            let db_opt = if db_name.is_empty() { None } else { Some(db_name) };
-            if !access.allows_operation(db_opt, classified.perm) {
-                let reason = format!(
-                    "Permission denied: '{}' operation ({}) is not granted on MongoDB connection '{}' database '{}'",
-                    classified.perm.as_str(),
-                    classified.statement_type,
-                    conn_name,
-                    db_name
-                );
+            if !access.allows_operation(auth_db_clean, classified.perm) {
+                let reason = if !access.allowed {
+                    format!(
+                        "Permission denied: user '{}' is not authorized to access connection '{}'",
+                        principal.username, conn_name
+                    )
+                } else if !access.allows_database(auth_db_clean) {
+                    format!(
+                        "Permission denied: scope '{}' is outside authorized scope on connection '{}'",
+                        auth_db_clean.unwrap_or("*"),
+                        conn_name
+                    )
+                } else {
+                    format!(
+                        "Permission denied: '{}' operation ({}) is not granted on connection '{}' scope '{}'",
+                        classified.perm.as_str(),
+                        classified.statement_type,
+                        conn_name,
+                        db_name
+                    )
+                };
                 let start = AuditStartInput {
                     principal,
-                    category: AuditCategory::Execution,
+                    category,
                     source: source.to_string(),
                     origin: origin.to_string(),
                     connection_id: base_id.to_string(),
@@ -409,7 +450,7 @@ impl TeamRuntime {
 
         let start = AuditStartInput {
             principal,
-            category: AuditCategory::Execution,
+            category,
             source: source.to_string(),
             origin: origin.to_string(),
             connection_id: base_id.to_string(),
@@ -505,6 +546,30 @@ pub fn base_connection_id(pool_or_conn_id: &str) -> &str {
     pool_or_conn_id.split(':').next().unwrap_or(pool_or_conn_id)
 }
 
+pub fn canonical_team_db_type(cfg: &ConnectionConfig) -> String {
+    if cfg.is_starrocks() {
+        "starrocks".to_string()
+    } else if cfg.is_doris() {
+        "doris".to_string()
+    } else if cfg.db_type == DatabaseType::MessageQueue {
+        let raw_kind = cfg
+            .external_config
+            .as_ref()
+            .and_then(|v| v.get("systemKind").or_else(|| v.get("system_kind")).and_then(|s| s.as_str()))
+            .or(cfg.driver_profile.as_deref())
+            .map(|s| s.trim().to_ascii_lowercase());
+        match raw_kind.as_deref() {
+            Some("kafka") => "kafka".to_string(),
+            Some("rocketmq" | "rocket_mq") => "rocketmq".to_string(),
+            Some("rabbitmq" | "rabbit_mq") => "rabbitmq".to_string(),
+            Some("pulsar") => "pulsar".to_string(),
+            _ => "mq".to_string(),
+        }
+    } else {
+        cfg.db_type.as_str().to_string()
+    }
+}
+
 fn describe_connection(connection_id: &str, config: Option<&ConnectionConfig>) -> (String, String, String) {
     describe_connection_with_default(connection_id, config, "unknown")
 }
@@ -517,13 +582,7 @@ fn describe_connection_with_default(
     let Some(cfg) = config else {
         return (connection_id.to_string(), default_db_type.to_string(), String::new());
     };
-    let db_type_str = if cfg.is_starrocks() {
-        "starrocks".to_string()
-    } else if let Ok(serde_json::Value::String(s)) = serde_json::to_value(cfg.db_type) {
-        s
-    } else {
-        default_db_type.to_string()
-    };
+    let db_type_str = canonical_team_db_type(cfg);
     let host_port = if cfg.host.is_empty() {
         String::new()
     } else if cfg.port > 0 {
@@ -783,6 +842,67 @@ pub async fn team_begin_mongo_run_command(
     let classified = classify_mongo_run_command(command_json);
     let stmt = format!("db.runCommand({command_json})");
     team_begin_mongo(state, connection_id, Some(database), classified, &stmt, "mongo", "user").await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn team_begin_operation(
+    state: &AppState,
+    connection_id: &str,
+    auth_database: Option<&str>,
+    display_database: Option<&str>,
+    classified: ClassifiedOperation,
+    statement_display: &str,
+    source: &str,
+    origin: &str,
+) -> Result<Option<AuditTicket>, String> {
+    let Some(team) = state.team_runtime() else {
+        return Ok(None);
+    };
+    let cfg = lookup_connection_config(state, connection_id).await;
+    team.authorize_and_begin_operation(
+        connection_id,
+        cfg.as_ref(),
+        auth_database,
+        display_database,
+        classified,
+        statement_display,
+        source,
+        origin,
+        source,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn team_audit_op<T, Fut>(
+    state: &AppState,
+    connection_id: &str,
+    auth_database: Option<&str>,
+    display_database: Option<&str>,
+    perm: OperationPerm,
+    statement_type: &'static str,
+    statement_display: &str,
+    source: &str,
+    origin: &str,
+    counts_fn: impl FnOnce(&T) -> (Option<u64>, Option<u64>),
+    fut: Fut,
+) -> Result<T, String>
+where
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let ticket = team_begin_operation(
+        state,
+        connection_id,
+        auth_database,
+        display_database,
+        ClassifiedOperation::new(perm, statement_type),
+        statement_display,
+        source,
+        origin,
+    )
+    .await?;
+    let res = fut.await;
+    team_finish_result(state, ticket, &res, false, counts_fn);
+    res
 }
 
 pub fn team_finish_ok(

@@ -49,6 +49,102 @@ async fn ensure_document_pool(state: &AppState, connection_id: &str) -> Result<(
     state.get_or_create_pool(connection_id, None).await.map(|_| ())
 }
 
+async fn document_audit_context(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    collection: Option<&str>,
+) -> (&'static str, &'static str, Option<String>, String) {
+    use crate::models::connection::DatabaseType;
+    let db_type = crate::team::lookup_connection_config(state, connection_id).await.map(|c| c.db_type);
+    let (source, stmt_prefix, is_single_default_db) = match db_type {
+        Some(DatabaseType::MongoDb) => ("mongo", "MONGO", false),
+        Some(DatabaseType::DynamoDb) => ("dynamodb", "DYNAMODB", true),
+        Some(DatabaseType::Elasticsearch) => ("elasticsearch", "ES", true),
+        Some(DatabaseType::Easysearch) => ("easysearch", "EASYSEARCH", true),
+        Some(DatabaseType::Solr) => ("solr", "SOLR", true),
+        Some(DatabaseType::CouchDb) => ("couchdb", "COUCHDB", true),
+        Some(DatabaseType::Meilisearch) => ("meilisearch", "MEILI", true),
+        Some(DatabaseType::Qdrant) => ("qdrant", "QDRANT", false),
+        Some(DatabaseType::ChromaDb) => ("chromadb", "CHROMA", false),
+        Some(DatabaseType::Milvus) => ("milvus", "MILVUS", false),
+        Some(DatabaseType::Weaviate) => ("weaviate", "WEAVIATE", false),
+        _ => ("document", "DOC", false),
+    };
+    let db_trim = database.trim();
+    let auth_db = if is_single_default_db || db_trim.is_empty() || db_trim.eq_ignore_ascii_case("default") {
+        if !is_single_default_db && !db_trim.is_empty() {
+            Some(db_trim.to_string())
+        } else {
+            None
+        }
+    } else {
+        Some(db_trim.to_string())
+    };
+    let disp_db = if (is_single_default_db || db_trim.is_empty() || db_trim.eq_ignore_ascii_case("default"))
+        && collection.is_some_and(|c| !c.trim().is_empty())
+    {
+        collection.unwrap().trim().to_string()
+    } else {
+        db_trim.to_string()
+    };
+    (source, stmt_prefix, auth_db, disp_db)
+}
+
+fn doc_stmt_type(prefix: &'static str, op: &'static str) -> &'static str {
+    match (prefix, op) {
+        ("MONGO", "LIST_COLLECTIONS") => "MONGO:LIST_COLLECTIONS",
+        ("MONGO", "FIND") => "MONGO:FIND",
+        ("MONGO", "INSERT_ONE") => "MONGO:INSERT_ONE",
+        ("MONGO", "UPDATE_ONE") => "MONGO:UPDATE_ONE",
+        ("MONGO", "DELETE_ONE") => "MONGO:DELETE_ONE",
+        ("DYNAMODB", "LIST_COLLECTIONS") => "DYNAMODB:LIST_TABLES",
+        ("DYNAMODB", "FIND") => "DYNAMODB:SCAN_QUERY",
+        ("DYNAMODB", "INSERT_ONE") => "DYNAMODB:PUT_ITEM",
+        ("DYNAMODB", "UPDATE_ONE") => "DYNAMODB:UPDATE_ITEM",
+        ("DYNAMODB", "DELETE_ONE") => "DYNAMODB:DELETE_ITEM",
+        ("ES", "LIST_COLLECTIONS") => "ES:LIST_INDICES",
+        ("ES", "FIND") => "ES:SEARCH",
+        ("ES", "INSERT_ONE") => "ES:INDEX_DOC",
+        ("ES", "UPDATE_ONE") => "ES:UPDATE_DOC",
+        ("ES", "DELETE_ONE") => "ES:DELETE_DOC",
+        ("EASYSEARCH", "LIST_COLLECTIONS") => "EASYSEARCH:LIST_INDICES",
+        ("EASYSEARCH", "FIND") => "EASYSEARCH:SEARCH",
+        ("EASYSEARCH", "INSERT_ONE") => "EASYSEARCH:INDEX_DOC",
+        ("EASYSEARCH", "UPDATE_ONE") => "EASYSEARCH:UPDATE_DOC",
+        ("EASYSEARCH", "DELETE_ONE") => "EASYSEARCH:DELETE_DOC",
+        ("SOLR", "LIST_COLLECTIONS") => "SOLR:LIST_CORES",
+        ("SOLR", "FIND") => "SOLR:QUERY",
+        ("SOLR", "INSERT_ONE") => "SOLR:ADD_DOC",
+        ("SOLR", "UPDATE_ONE") => "SOLR:UPDATE_DOC",
+        ("SOLR", "DELETE_ONE") => "SOLR:DELETE_DOC",
+        ("COUCHDB", "LIST_COLLECTIONS") => "COUCHDB:LIST_DBS",
+        ("COUCHDB", "FIND") => "COUCHDB:FIND",
+        ("COUCHDB", "INSERT_ONE") => "COUCHDB:INSERT_DOC",
+        ("COUCHDB", "UPDATE_ONE") => "COUCHDB:UPDATE_DOC",
+        ("COUCHDB", "DELETE_ONE") => "COUCHDB:DELETE_DOC",
+        ("MEILI", "LIST_COLLECTIONS") => "MEILI:LIST_INDEXES",
+        ("MEILI", "FIND") => "MEILI:SEARCH",
+        ("MEILI", "INSERT_ONE") => "MEILI:ADD_DOC",
+        ("MEILI", "UPDATE_ONE") => "MEILI:UPDATE_DOC",
+        ("MEILI", "DELETE_ONE") => "MEILI:DELETE_DOC",
+        ("QDRANT", "LIST_COLLECTIONS") => "QDRANT:LIST_COLLECTIONS",
+        ("QDRANT", "FIND") => "QDRANT:QUERY_POINTS",
+        ("CHROMA", "LIST_COLLECTIONS") => "CHROMA:LIST_COLLECTIONS",
+        ("CHROMA", "FIND") => "CHROMA:QUERY",
+        ("MILVUS", "LIST_COLLECTIONS") => "MILVUS:LIST_COLLECTIONS",
+        ("MILVUS", "FIND") => "MILVUS:QUERY",
+        ("WEAVIATE", "LIST_COLLECTIONS") => "WEAVIATE:LIST_CLASSES",
+        ("WEAVIATE", "FIND") => "WEAVIATE:QUERY",
+        (_, "LIST_COLLECTIONS") => "DOC:LIST_COLLECTIONS",
+        (_, "FIND") => "DOC:FIND",
+        (_, "INSERT_ONE") => "DOC:INSERT_ONE",
+        (_, "UPDATE_ONE") => "DOC:UPDATE_ONE",
+        (_, "DELETE_ONE") => "DOC:DELETE_ONE",
+        _ => "DOC:OPERATION",
+    }
+}
+
 pub async fn list_databases_core(state: &AppState, connection_id: &str) -> Result<Vec<String>, String> {
     ensure_document_pool(state, connection_id).await?;
     let fallback_database = configured_mongo_database(state, connection_id).await;
@@ -256,86 +352,96 @@ pub async fn list_collections_core(
     connection_id: &str,
     database: &str,
 ) -> Result<Vec<CollectionInfo>, String> {
-    let _ = crate::team::team_begin_mongo(
+    let (source, prefix, auth_db, disp_db) = document_audit_context(state, connection_id, database, None).await;
+    let ticket = crate::team::team_begin_operation(
         state,
         connection_id,
-        Some(database),
-        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "MONGO:LIST_COLLECTIONS"),
-        "db.getCollectionInfos()",
-        "mongo",
+        auth_db.as_deref(),
+        Some(&disp_db),
+        crate::team::ClassifiedOperation::new(
+            crate::team::OperationPerm::Query,
+            doc_stmt_type(prefix, "LIST_COLLECTIONS"),
+        ),
+        "listCollections()",
+        source,
         "system_metadata",
     )
     .await?;
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            let specs = sort_mongo_collection_specs(mongo_driver::list_collection_specs(client, database).await?);
-            let names: Vec<String> = specs.iter().map(|spec| spec.name.clone()).collect();
-            let mut infos = mongo_bucket_infos(&names);
-            infos.extend(specs.into_iter().map(|spec| mongo_collection_info(spec.name, spec.kind)));
-            Ok(infos)
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => {
+                let specs = sort_mongo_collection_specs(mongo_driver::list_collection_specs(client, database).await?);
+                let names: Vec<String> = specs.iter().map(|spec| spec.name.clone()).collect();
+                let mut infos = mongo_bucket_infos(&names);
+                infos.extend(specs.into_iter().map(|spec| mongo_collection_info(spec.name, spec.kind)));
+                Ok(infos)
+            }
+            PoolKind::DynamoDb(client) => {
+                let client = client.clone();
+                let names = dynamodb_driver::list_tables(&client).await?;
+                Ok(names
+                    .into_iter()
+                    .map(|name| CollectionInfo {
+                        id: name.clone(),
+                        name,
+                        kind: Some("table".to_string()),
+                        ..Default::default()
+                    })
+                    .collect())
+            }
+            PoolKind::Elasticsearch(client) => {
+                Ok(elasticsearch_collection_infos(elasticsearch_driver::list_indices_with_aliases(client).await?))
+            }
+            PoolKind::Easysearch(client) => {
+                Ok(elasticsearch_collection_infos(easysearch_driver::list_indices_with_aliases(client).await?))
+            }
+            PoolKind::Solr(client) => {
+                let names = sort_names(solr_driver::list_cores(client).await?);
+                Ok(names
+                    .into_iter()
+                    .map(|n| CollectionInfo {
+                        name: n.clone(),
+                        id: n,
+                        kind: Some("core".to_string()),
+                        ..Default::default()
+                    })
+                    .collect())
+            }
+            PoolKind::CouchDb(client) => {
+                let names = sort_names(couchdb_driver::list_databases(client).await?);
+                Ok(names
+                    .into_iter()
+                    .map(|n| CollectionInfo {
+                        name: n.clone(),
+                        id: n,
+                        kind: Some("database".to_string()),
+                        ..Default::default()
+                    })
+                    .collect())
+            }
+            PoolKind::Meilisearch(client) => {
+                let names = sort_names(crate::db::meilisearch_driver::list_indexes(client).await?);
+                Ok(names.into_iter().map(|n| CollectionInfo { name: n.clone(), id: n, ..Default::default() }).collect())
+            }
+            PoolKind::VectorDb(client) => vector_driver::list_collections_with_db(client, database).await,
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                let specs = sort_mongo_collection_specs(mongo_collection_specs_from_agent_response(
+                    client.mongo_list_collection_specs(database).await?,
+                )?);
+                let names: Vec<String> = specs.iter().map(|spec| spec.name.clone()).collect();
+                let mut infos = mongo_bucket_infos(&names);
+                infos.extend(specs.into_iter().map(|spec| mongo_collection_info(spec.name, spec.kind)));
+                Ok(infos)
+            }
+            _ => Err("Not a MongoDB/Elasticsearch/vector connection".to_string()),
         }
-        PoolKind::DynamoDb(client) => {
-            let client = client.clone();
-            let names = dynamodb_driver::list_tables(&client).await?;
-            Ok(names
-                .into_iter()
-                .map(|name| CollectionInfo {
-                    id: name.clone(),
-                    name,
-                    kind: Some("table".to_string()),
-                    ..Default::default()
-                })
-                .collect())
-        }
-        PoolKind::Elasticsearch(client) => {
-            Ok(elasticsearch_collection_infos(elasticsearch_driver::list_indices_with_aliases(client).await?))
-        }
-        PoolKind::Easysearch(client) => {
-            Ok(elasticsearch_collection_infos(easysearch_driver::list_indices_with_aliases(client).await?))
-        }
-        PoolKind::Solr(client) => {
-            let names = sort_names(solr_driver::list_cores(client).await?);
-            Ok(names
-                .into_iter()
-                .map(|n| CollectionInfo {
-                    name: n.clone(),
-                    id: n,
-                    kind: Some("core".to_string()),
-                    ..Default::default()
-                })
-                .collect())
-        }
-        PoolKind::CouchDb(client) => {
-            let names = sort_names(couchdb_driver::list_databases(client).await?);
-            Ok(names
-                .into_iter()
-                .map(|n| CollectionInfo {
-                    name: n.clone(),
-                    id: n,
-                    kind: Some("database".to_string()),
-                    ..Default::default()
-                })
-                .collect())
-        }
-        PoolKind::Meilisearch(client) => {
-            let names = sort_names(crate::db::meilisearch_driver::list_indexes(client).await?);
-            Ok(names.into_iter().map(|n| CollectionInfo { name: n.clone(), id: n, ..Default::default() }).collect())
-        }
-        PoolKind::VectorDb(client) => vector_driver::list_collections_with_db(client, database).await,
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            let specs = sort_mongo_collection_specs(mongo_collection_specs_from_agent_response(
-                client.mongo_list_collection_specs(database).await?,
-            )?);
-            let names: Vec<String> = specs.iter().map(|spec| spec.name.clone()).collect();
-            let mut infos = mongo_bucket_infos(&names);
-            infos.extend(specs.into_iter().map(|spec| mongo_collection_info(spec.name, spec.kind)));
-            Ok(infos)
-        }
-        _ => Err("Not a MongoDB/Elasticsearch/vector connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |items| (None, Some(items.len() as u64)));
+    res
 }
 
 pub async fn list_gridfs_files_core(
@@ -346,13 +452,31 @@ pub async fn list_gridfs_files_core(
     filter: Option<&str>,
     sort: Option<&str>,
 ) -> Result<Vec<MongoGridFsFileInfo>, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => mongo_driver::list_gridfs_files(client, database, bucket, filter, sort).await,
-        PoolKind::Agent(_) => Err("MongoDB legacy agent does not support GridFS file browsing".to_string()),
-        _ => Err("Not a MongoDB connection".to_string()),
-    }
+    let stmt = format!("GridFS.listFiles('{bucket}', filter={})", filter.unwrap_or("{}"));
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        Some(database),
+        Some(database),
+        crate::team::OperationPerm::Query,
+        "MONGO:GRIDFS_LIST_FILES",
+        &stmt,
+        "mongo",
+        "user",
+        |items: &Vec<MongoGridFsFileInfo>| (None, Some(items.len() as u64)),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::MongoDb(client) => {
+                    mongo_driver::list_gridfs_files(client, database, bucket, filter, sort).await
+                }
+                PoolKind::Agent(_) => Err("MongoDB legacy agent does not support GridFS file browsing".to_string()),
+                _ => Err("Not a MongoDB connection".to_string()),
+            }
+        },
+    )
+    .await
 }
 
 pub async fn list_gridfs_buckets_core(
@@ -362,21 +486,36 @@ pub async fn list_gridfs_buckets_core(
     filter: Option<&str>,
     sort: Option<&str>,
 ) -> Result<Vec<MongoGridFsBucketInfo>, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            let names = sort_names(mongo_driver::list_collections(client, database).await?);
-            let bucket_names = mongo_gridfs_bucket_names(&names);
-            let mut buckets = Vec::with_capacity(bucket_names.len());
-            for bucket_name in bucket_names {
-                buckets.push(mongo_driver::gridfs_bucket_summary(client, database, &bucket_name).await?);
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        Some(database),
+        Some(database),
+        crate::team::OperationPerm::Query,
+        "MONGO:GRIDFS_LIST_BUCKETS",
+        "GridFS.listBuckets()",
+        "mongo",
+        "user",
+        |items: &Vec<MongoGridFsBucketInfo>| (None, Some(items.len() as u64)),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::MongoDb(client) => {
+                    let names = sort_names(mongo_driver::list_collections(client, database).await?);
+                    let bucket_names = mongo_gridfs_bucket_names(&names);
+                    let mut buckets = Vec::with_capacity(bucket_names.len());
+                    for bucket_name in bucket_names {
+                        buckets.push(mongo_driver::gridfs_bucket_summary(client, database, &bucket_name).await?);
+                    }
+                    filter_and_sort_gridfs_bucket_infos(buckets, filter, sort)
+                }
+                PoolKind::Agent(_) => Err("MongoDB legacy agent does not support GridFS bucket browsing".to_string()),
+                _ => Err("Not a MongoDB connection".to_string()),
             }
-            filter_and_sort_gridfs_bucket_infos(buckets, filter, sort)
-        }
-        PoolKind::Agent(_) => Err("MongoDB legacy agent does not support GridFS bucket browsing".to_string()),
-        _ => Err("Not a MongoDB connection".to_string()),
-    }
+        },
+    )
+    .await
 }
 
 pub async fn create_gridfs_bucket_core(
@@ -587,13 +726,21 @@ pub async fn find_documents_core_with_total(
     cursor_pagination: bool,
     include_total: bool,
 ) -> Result<DocumentQueryResult, String> {
-    let ticket = crate::team::team_begin_mongo(
+    let (source, prefix, auth_db, disp_db) =
+        document_audit_context(state, connection_id, database, Some(collection)).await;
+    let stmt = if prefix == "MONGO" {
+        format!("db.{collection}.find({}).skip({skip}).limit({limit})", filter.unwrap_or("{}"))
+    } else {
+        format!("{source}.query(target='{collection}', filter={}, skip={skip}, limit={limit})", filter.unwrap_or("{}"))
+    };
+    let ticket = crate::team::team_begin_operation(
         state,
         connection_id,
-        Some(database),
-        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "MONGO:FIND"),
-        &format!("db.{collection}.find({}).skip({skip}).limit({limit})", filter.unwrap_or("{}")),
-        "mongo",
+        auth_db.as_deref(),
+        Some(&disp_db),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, doc_stmt_type(prefix, "FIND")),
+        &stmt,
+        source,
         "user",
     )
     .await?;
@@ -702,31 +849,48 @@ pub async fn count_document_store_documents_core(
     collection: &str,
     filter: Option<&str>,
 ) -> Result<u64, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::DynamoDb(client) => {
-            let client = client.clone();
-            dynamodb_driver::count_items(&client, collection, filter).await
-        }
-        PoolKind::Elasticsearch(client) => {
-            let client = client.clone();
-            elasticsearch_driver::count_documents(&client, collection, filter).await
-        }
-        PoolKind::Easysearch(client) => {
-            let client = client.clone();
-            easysearch_driver::count_documents(&client, collection, filter).await
-        }
-        PoolKind::Solr(client) => {
-            let client = client.clone();
-            solr_driver::count_documents(&client, collection, filter).await
-        }
-        PoolKind::CouchDb(client) => {
-            let client = client.clone();
-            couchdb_driver::count_documents(&client, collection, filter).await
-        }
-        _ => Err("Document count is not supported for this connection".to_string()),
-    }
+    let (source, _, _, disp_db) = document_audit_context(state, connection_id, "default", Some(collection)).await;
+    let stmt = format!("{source}.count(target='{collection}', filter={})", filter.unwrap_or("{}"));
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        Some(&disp_db),
+        crate::team::OperationPerm::Query,
+        "DOC:COUNT",
+        &stmt,
+        source,
+        "system_metadata",
+        |_| (None, Some(1)),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::DynamoDb(client) => {
+                    let client = client.clone();
+                    dynamodb_driver::count_items(&client, collection, filter).await
+                }
+                PoolKind::Elasticsearch(client) => {
+                    let client = client.clone();
+                    elasticsearch_driver::count_documents(&client, collection, filter).await
+                }
+                PoolKind::Easysearch(client) => {
+                    let client = client.clone();
+                    easysearch_driver::count_documents(&client, collection, filter).await
+                }
+                PoolKind::Solr(client) => {
+                    let client = client.clone();
+                    solr_driver::count_documents(&client, collection, filter).await
+                }
+                PoolKind::CouchDb(client) => {
+                    let client = client.clone();
+                    couchdb_driver::count_documents(&client, collection, filter).await
+                }
+                _ => Err("Document count is not supported for this connection".to_string()),
+            }
+        },
+    )
+    .await
 }
 
 pub async fn describe_dynamodb_table_core(
@@ -734,15 +898,31 @@ pub async fn describe_dynamodb_table_core(
     connection_id: &str,
     table: &str,
 ) -> Result<dynamodb_driver::DynamoDbTableDescription, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::DynamoDb(client) => {
-            let client = client.clone();
-            dynamodb_driver::describe_table(&client, table).await
-        }
-        _ => Err("Not a DynamoDB connection".to_string()),
-    }
+    let stmt = format!("dynamodb.describeTable('{table}')");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        Some(table),
+        crate::team::OperationPerm::Query,
+        "DYNAMODB:DESCRIBE_TABLE",
+        &stmt,
+        "dynamodb",
+        "system_metadata",
+        |_| (None, Some(1)),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::DynamoDb(client) => {
+                    let client = client.clone();
+                    dynamodb_driver::describe_table(&client, table).await
+                }
+                _ => Err("Not a DynamoDB connection".to_string()),
+            }
+        },
+    )
+    .await
 }
 
 pub async fn count_elasticsearch_documents_core(
@@ -751,19 +931,36 @@ pub async fn count_elasticsearch_documents_core(
     index: &str,
     filter: Option<&str>,
 ) -> Result<u64, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Elasticsearch(client) => {
-            let client = client.clone();
-            elasticsearch_driver::count_documents(&client, index, filter).await
-        }
-        PoolKind::Easysearch(client) => {
-            let client = client.clone();
-            easysearch_driver::count_documents(&client, index, filter).await
-        }
-        _ => Err("Not an Elasticsearch connection".to_string()),
-    }
+    let (source, _, _, _) = document_audit_context(state, connection_id, "default", Some(index)).await;
+    let stmt = format!("{source}.count(index='{index}', filter={})", filter.unwrap_or("{}"));
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        Some(index),
+        crate::team::OperationPerm::Query,
+        "ES:COUNT",
+        &stmt,
+        source,
+        "system_metadata",
+        |_| (None, Some(1)),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::Elasticsearch(client) => {
+                    let client = client.clone();
+                    elasticsearch_driver::count_documents(&client, index, filter).await
+                }
+                PoolKind::Easysearch(client) => {
+                    let client = client.clone();
+                    easysearch_driver::count_documents(&client, index, filter).await
+                }
+                _ => Err("Not an Elasticsearch connection".to_string()),
+            }
+        },
+    )
+    .await
 }
 
 /// Elasticsearch/Easysearch 索引的只读元数据端点。`kind` 选择 `_mapping`
@@ -774,31 +971,56 @@ pub async fn elasticsearch_get_index_metadata_core(
     index: &str,
     kind: ElasticsearchIndexMetadataKind,
 ) -> Result<serde_json::Value, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Elasticsearch(client) => {
-            let client = client.clone();
-            match kind {
-                ElasticsearchIndexMetadataKind::Mapping => {
-                    elasticsearch_driver::get_index_mapping(&client, index).await
+    let (source, _, _, _) = document_audit_context(state, connection_id, "default", Some(index)).await;
+    let stmt = format!("{source}.getIndexMetadata(index='{index}', kind={kind:?})");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        Some(index),
+        crate::team::OperationPerm::Query,
+        "ES:INDEX_METADATA",
+        &stmt,
+        source,
+        "user",
+        |_| (None, Some(1)),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::Elasticsearch(client) => {
+                    let client = client.clone();
+                    match kind {
+                        ElasticsearchIndexMetadataKind::Mapping => {
+                            elasticsearch_driver::get_index_mapping(&client, index).await
+                        }
+                        ElasticsearchIndexMetadataKind::Settings => {
+                            elasticsearch_driver::get_index_settings(&client, index).await
+                        }
+                        ElasticsearchIndexMetadataKind::Stats => {
+                            elasticsearch_driver::get_index_stats(&client, index).await
+                        }
+                    }
                 }
-                ElasticsearchIndexMetadataKind::Settings => {
-                    elasticsearch_driver::get_index_settings(&client, index).await
+                PoolKind::Easysearch(client) => {
+                    let client = client.clone();
+                    match kind {
+                        ElasticsearchIndexMetadataKind::Mapping => {
+                            easysearch_driver::get_index_mapping(&client, index).await
+                        }
+                        ElasticsearchIndexMetadataKind::Settings => {
+                            easysearch_driver::get_index_settings(&client, index).await
+                        }
+                        ElasticsearchIndexMetadataKind::Stats => {
+                            easysearch_driver::get_index_stats(&client, index).await
+                        }
+                    }
                 }
-                ElasticsearchIndexMetadataKind::Stats => elasticsearch_driver::get_index_stats(&client, index).await,
+                _ => Err("Not an Elasticsearch connection".to_string()),
             }
-        }
-        PoolKind::Easysearch(client) => {
-            let client = client.clone();
-            match kind {
-                ElasticsearchIndexMetadataKind::Mapping => easysearch_driver::get_index_mapping(&client, index).await,
-                ElasticsearchIndexMetadataKind::Settings => easysearch_driver::get_index_settings(&client, index).await,
-                ElasticsearchIndexMetadataKind::Stats => easysearch_driver::get_index_stats(&client, index).await,
-            }
-        }
-        _ => Err("Not an Elasticsearch connection".to_string()),
-    }
+        },
+    )
+    .await
 }
 
 /// 清空索引数据：删除全部文档，保留 mapping、settings 与别名。
@@ -807,19 +1029,36 @@ pub async fn elasticsearch_delete_all_documents_core(
     connection_id: &str,
     index: &str,
 ) -> Result<elasticsearch_driver::ElasticsearchDeleteByQueryResult, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Elasticsearch(client) => {
-            let client = client.clone();
-            elasticsearch_driver::delete_all_documents(&client, index).await
-        }
-        PoolKind::Easysearch(client) => {
-            let client = client.clone();
-            easysearch_driver::delete_all_documents(&client, index).await
-        }
-        _ => Err("Not an Elasticsearch connection".to_string()),
-    }
+    let (source, _, _, _) = document_audit_context(state, connection_id, "default", Some(index)).await;
+    let stmt = format!("POST /{index}/_delete_by_query {{\"query\":{{\"match_all\":{{}}}}}}");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        Some(index),
+        crate::team::OperationPerm::Dml,
+        "ES:DELETE_ALL_DOCUMENTS",
+        &stmt,
+        source,
+        "user",
+        |res: &elasticsearch_driver::ElasticsearchDeleteByQueryResult| (Some(res.deleted), None),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::Elasticsearch(client) => {
+                    let client = client.clone();
+                    elasticsearch_driver::delete_all_documents(&client, index).await
+                }
+                PoolKind::Easysearch(client) => {
+                    let client = client.clone();
+                    easysearch_driver::delete_all_documents(&client, index).await
+                }
+                _ => Err("Not an Elasticsearch connection".to_string()),
+            }
+        },
+    )
+    .await
 }
 
 fn is_unknown_agent_method_error(error: &str, method: &str) -> bool {
@@ -835,13 +1074,21 @@ pub async fn insert_document_core(
     doc_json: &str,
     routing: Option<&str>,
 ) -> Result<String, String> {
-    let ticket = crate::team::team_begin_mongo(
+    let (source, prefix, auth_db, disp_db) =
+        document_audit_context(state, connection_id, database, Some(collection)).await;
+    let stmt = if prefix == "MONGO" {
+        format!("db.{collection}.insertOne({doc_json})")
+    } else {
+        format!("{source}.insertDocument(target='{collection}', doc={doc_json})")
+    };
+    let ticket = crate::team::team_begin_operation(
         state,
         connection_id,
-        Some(database),
-        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:INSERT_ONE"),
-        &format!("db.{collection}.insertOne({doc_json})"),
-        "mongo",
+        auth_db.as_deref(),
+        Some(&disp_db),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, doc_stmt_type(prefix, "INSERT_ONE")),
+        &stmt,
+        source,
         "user",
     )
     .await?;
@@ -934,13 +1181,21 @@ pub async fn update_document_core(
     doc_json: &str,
     routing: Option<&str>,
 ) -> Result<u64, String> {
-    let ticket = crate::team::team_begin_mongo(
+    let (source, prefix, auth_db, disp_db) =
+        document_audit_context(state, connection_id, database, Some(collection)).await;
+    let stmt = if prefix == "MONGO" {
+        format!("db.{collection}.updateOne({{\"_id\": \"{id}\"}}, {doc_json})")
+    } else {
+        format!("{source}.updateDocument(target='{collection}', id='{id}', doc={doc_json})")
+    };
+    let ticket = crate::team::team_begin_operation(
         state,
         connection_id,
-        Some(database),
-        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:UPDATE_ONE"),
-        &format!("db.{collection}.updateOne({{\"_id\": \"{id}\"}}, {doc_json})"),
-        "mongo",
+        auth_db.as_deref(),
+        Some(&disp_db),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, doc_stmt_type(prefix, "UPDATE_ONE")),
+        &stmt,
+        source,
         "user",
     )
     .await?;
@@ -1042,13 +1297,21 @@ pub async fn delete_document_core_with_type(
             serde_json::Value::Object(bson_document.clone()).to_string()
         }
     };
-    let ticket = crate::team::team_begin_mongo(
+    let (source, prefix, auth_db, disp_db) =
+        document_audit_context(state, connection_id, database, Some(collection)).await;
+    let stmt = if prefix == "MONGO" {
+        format!("db.{collection}.deleteOne({{\"_id\": {id_preview}}})")
+    } else {
+        format!("{source}.deleteDocument(target='{collection}', id={id_preview})")
+    };
+    let ticket = crate::team::team_begin_operation(
         state,
         connection_id,
-        Some(database),
-        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:DELETE_ONE"),
-        &format!("db.{collection}.deleteOne({{\"_id\": {id_preview}}})"),
-        "mongo",
+        auth_db.as_deref(),
+        Some(&disp_db),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, doc_stmt_type(prefix, "DELETE_ONE")),
+        &stmt,
+        source,
         "user",
     )
     .await?;
@@ -1131,15 +1394,39 @@ pub async fn save_meilisearch_document_batch_core(
     delete_ids: &[String],
     inserts: &[String],
 ) -> Result<u64, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Meilisearch(client) => {
-            let client = client.clone();
-            crate::db::meilisearch_driver::save_document_batch(&client, collection, updates, delete_ids, inserts).await
-        }
-        _ => Err("Not a Meilisearch connection".to_string()),
-    }
+    let stmt = format!(
+        "meilisearch.saveBatch(index='{collection}', inserts={}, updates={}, deletes={})",
+        inserts.len(),
+        updates.len(),
+        delete_ids.len()
+    );
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        Some(collection),
+        crate::team::OperationPerm::Dml,
+        "MEILI:SAVE_BATCH",
+        &stmt,
+        "meilisearch",
+        "user",
+        |n: &u64| (Some(*n), None),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::Meilisearch(client) => {
+                    let client = client.clone();
+                    crate::db::meilisearch_driver::save_document_batch(
+                        &client, collection, updates, delete_ids, inserts,
+                    )
+                    .await
+                }
+                _ => Err("Not a Meilisearch connection".to_string()),
+            }
+        },
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1157,31 +1444,48 @@ pub async fn meilisearch_search_documents_core(
     show_ranking_score: bool,
     ranking_score_threshold: Option<f64>,
 ) -> Result<crate::db::meilisearch_driver::MeilisearchSearchResult, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Meilisearch(client) => {
-            let client = client.clone();
-            let hybrid = hybrid_embedder.map(|embedder| crate::db::meilisearch_driver::MeilisearchHybrid {
-                embedder: embedder.to_string(),
-                semantic_ratio: hybrid_semantic_ratio.unwrap_or(0.5),
-            });
-            crate::db::meilisearch_driver::search_documents(
-                &client,
-                index,
-                q,
-                filter,
-                sort,
-                limit,
-                offset,
-                hybrid.as_ref(),
-                show_ranking_score,
-                ranking_score_threshold,
-            )
-            .await
-        }
-        _ => Err("Not a Meilisearch connection".to_string()),
-    }
+    let stmt =
+        format!("meilisearch.search(index='{index}', q={:?}, filter={:?}, offset={offset}, limit={limit})", q, filter);
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        Some(index),
+        crate::team::OperationPerm::Query,
+        "MEILI:SEARCH",
+        &stmt,
+        "meilisearch",
+        "user",
+        |res: &crate::db::meilisearch_driver::MeilisearchSearchResult| (None, Some(res.hits.len() as u64)),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::Meilisearch(client) => {
+                    let client = client.clone();
+                    let hybrid = hybrid_embedder.map(|embedder| crate::db::meilisearch_driver::MeilisearchHybrid {
+                        embedder: embedder.to_string(),
+                        semantic_ratio: hybrid_semantic_ratio.unwrap_or(0.5),
+                    });
+                    crate::db::meilisearch_driver::search_documents(
+                        &client,
+                        index,
+                        q,
+                        filter,
+                        sort,
+                        limit,
+                        offset,
+                        hybrid.as_ref(),
+                        show_ranking_score,
+                        ranking_score_threshold,
+                    )
+                    .await
+                }
+                _ => Err("Not a Meilisearch connection".to_string()),
+            }
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_fetch_document_page_core(
@@ -1193,15 +1497,33 @@ pub async fn meilisearch_fetch_document_page_core(
     limit: u64,
     offset: u64,
 ) -> Result<crate::db::meilisearch_driver::MeilisearchDocumentPage, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Meilisearch(client) => {
-            let client = client.clone();
-            crate::db::meilisearch_driver::fetch_document_page(&client, index, offset, limit, filter, sort).await
-        }
-        _ => Err("Not a Meilisearch connection".to_string()),
-    }
+    let stmt =
+        format!("meilisearch.fetchDocuments(index='{index}', filter={:?}, offset={offset}, limit={limit})", filter);
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        Some(index),
+        crate::team::OperationPerm::Query,
+        "MEILI:FETCH_DOCUMENTS",
+        &stmt,
+        "meilisearch",
+        "user",
+        |page: &crate::db::meilisearch_driver::MeilisearchDocumentPage| (None, Some(page.documents_json.len() as u64)),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::Meilisearch(client) => {
+                    let client = client.clone();
+                    crate::db::meilisearch_driver::fetch_document_page(&client, index, offset, limit, filter, sort)
+                        .await
+                }
+                _ => Err("Not a Meilisearch connection".to_string()),
+            }
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_get_index_settings_core(
@@ -1209,15 +1531,31 @@ pub async fn meilisearch_get_index_settings_core(
     connection_id: &str,
     index: &str,
 ) -> Result<serde_json::Value, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Meilisearch(client) => {
-            let client = client.clone();
-            crate::db::meilisearch_driver::get_index_settings(&client, index).await
-        }
-        _ => Err("Not a Meilisearch connection".to_string()),
-    }
+    let stmt = format!("meilisearch.getSettings(index='{index}')");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        Some(index),
+        crate::team::OperationPerm::Query,
+        "MEILI:GET_SETTINGS",
+        &stmt,
+        "meilisearch",
+        "user",
+        |_| (None, Some(1)),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::Meilisearch(client) => {
+                    let client = client.clone();
+                    crate::db::meilisearch_driver::get_index_settings(&client, index).await
+                }
+                _ => Err("Not a Meilisearch connection".to_string()),
+            }
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_get_document_core(
@@ -1226,15 +1564,31 @@ pub async fn meilisearch_get_document_core(
     index: &str,
     id: &str,
 ) -> Result<String, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Meilisearch(client) => {
-            let client = client.clone();
-            crate::db::meilisearch_driver::get_document(&client, index, id).await
-        }
-        _ => Err("Not a Meilisearch connection".to_string()),
-    }
+    let stmt = format!("meilisearch.getDocument(index='{index}', id='{id}')");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        Some(index),
+        crate::team::OperationPerm::Query,
+        "MEILI:GET_DOCUMENT",
+        &stmt,
+        "meilisearch",
+        "user",
+        |_| (None, Some(1)),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::Meilisearch(client) => {
+                    let client = client.clone();
+                    crate::db::meilisearch_driver::get_document(&client, index, id).await
+                }
+                _ => Err("Not a Meilisearch connection".to_string()),
+            }
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_update_index_settings_core(
@@ -1243,15 +1597,31 @@ pub async fn meilisearch_update_index_settings_core(
     index: &str,
     settings: &serde_json::Value,
 ) -> Result<(), String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Meilisearch(client) => {
-            let client = client.clone();
-            crate::db::meilisearch_driver::update_index_settings(&client, index, settings).await
-        }
-        _ => Err("Not a Meilisearch connection".to_string()),
-    }
+    let stmt = format!("meilisearch.updateSettings(index='{index}')");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        Some(index),
+        crate::team::OperationPerm::Ddl,
+        "MEILI:UPDATE_SETTINGS",
+        &stmt,
+        "meilisearch",
+        "user",
+        |_| (Some(1), None),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::Meilisearch(client) => {
+                    let client = client.clone();
+                    crate::db::meilisearch_driver::update_index_settings(&client, index, settings).await
+                }
+                _ => Err("Not a Meilisearch connection".to_string()),
+            }
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_get_index_stats_core(
@@ -1259,15 +1629,31 @@ pub async fn meilisearch_get_index_stats_core(
     connection_id: &str,
     index: &str,
 ) -> Result<serde_json::Value, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Meilisearch(client) => {
-            let client = client.clone();
-            crate::db::meilisearch_driver::get_index_stats(&client, index).await
-        }
-        _ => Err("Not a Meilisearch connection".to_string()),
-    }
+    let stmt = format!("meilisearch.getStats(index='{index}')");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        Some(index),
+        crate::team::OperationPerm::Query,
+        "MEILI:INDEX_STATS",
+        &stmt,
+        "meilisearch",
+        "system_metadata",
+        |_| (None, Some(1)),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::Meilisearch(client) => {
+                    let client = client.clone();
+                    crate::db::meilisearch_driver::get_index_stats(&client, index).await
+                }
+                _ => Err("Not a Meilisearch connection".to_string()),
+            }
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_get_index_overview_core(
@@ -1275,15 +1661,31 @@ pub async fn meilisearch_get_index_overview_core(
     connection_id: &str,
     index: &str,
 ) -> Result<crate::db::meilisearch_driver::MeilisearchIndexOverview, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Meilisearch(client) => {
-            let client = client.clone();
-            crate::db::meilisearch_driver::get_index_overview(&client, index).await
-        }
-        _ => Err("Not a Meilisearch connection".to_string()),
-    }
+    let stmt = format!("meilisearch.getIndexOverview(index='{index}')");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        Some(index),
+        crate::team::OperationPerm::Query,
+        "MEILI:INDEX_OVERVIEW",
+        &stmt,
+        "meilisearch",
+        "system_metadata",
+        |_| (None, Some(1)),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::Meilisearch(client) => {
+                    let client = client.clone();
+                    crate::db::meilisearch_driver::get_index_overview(&client, index).await
+                }
+                _ => Err("Not a Meilisearch connection".to_string()),
+            }
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_create_index_core(
@@ -1291,20 +1693,52 @@ pub async fn meilisearch_create_index_core(
     connection_id: &str,
     input: &crate::db::meilisearch_driver::MeilisearchCreateIndexInput,
 ) -> Result<(), String> {
-    let client = meilisearch_client_core(state, connection_id).await?;
-    crate::db::meilisearch_driver::create_index(&client, input).await
+    let stmt = format!("meilisearch.createIndex(uid='{}', primaryKey={:?})", input.uid, input.primary_key);
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        Some(&input.uid),
+        crate::team::OperationPerm::Ddl,
+        "MEILI:CREATE_INDEX",
+        &stmt,
+        "meilisearch",
+        "user",
+        |_| (Some(1), None),
+        async {
+            let client = meilisearch_client_core(state, connection_id).await?;
+            crate::db::meilisearch_driver::create_index(&client, input).await
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_delete_index_core(state: &AppState, connection_id: &str, index: &str) -> Result<(), String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Meilisearch(client) => {
-            let client = client.clone();
-            crate::db::meilisearch_driver::delete_index(&client, index).await
-        }
-        _ => Err("Not a Meilisearch connection".to_string()),
-    }
+    let stmt = format!("meilisearch.deleteIndex(index='{index}')");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        Some(index),
+        crate::team::OperationPerm::Ddl,
+        "MEILI:DELETE_INDEX",
+        &stmt,
+        "meilisearch",
+        "user",
+        |_| (Some(1), None),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::Meilisearch(client) => {
+                    let client = client.clone();
+                    crate::db::meilisearch_driver::delete_index(&client, index).await
+                }
+                _ => Err("Not a Meilisearch connection".to_string()),
+            }
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_delete_all_documents_core(
@@ -1312,15 +1746,31 @@ pub async fn meilisearch_delete_all_documents_core(
     connection_id: &str,
     index: &str,
 ) -> Result<(), String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Meilisearch(client) => {
-            let client = client.clone();
-            crate::db::meilisearch_driver::delete_all_documents(&client, index).await
-        }
-        _ => Err("Not a Meilisearch connection".to_string()),
-    }
+    let stmt = format!("meilisearch.deleteAllDocuments(index='{index}')");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        Some(index),
+        crate::team::OperationPerm::Dml,
+        "MEILI:DELETE_ALL_DOCUMENTS",
+        &stmt,
+        "meilisearch",
+        "user",
+        |_| (None, None),
+        async {
+            ensure_document_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+            match &pool {
+                PoolKind::Meilisearch(client) => {
+                    let client = client.clone();
+                    crate::db::meilisearch_driver::delete_all_documents(&client, index).await
+                }
+                _ => Err("Not a Meilisearch connection".to_string()),
+            }
+        },
+    )
+    .await
 }
 
 async fn meilisearch_client_core(
@@ -1339,8 +1789,23 @@ pub async fn meilisearch_get_system_overview_core(
     state: &AppState,
     connection_id: &str,
 ) -> Result<crate::db::meilisearch_driver::MeilisearchSystemOverview, String> {
-    let client = meilisearch_client_core(state, connection_id).await?;
-    Ok(crate::db::meilisearch_driver::get_system_overview(&client).await)
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        None,
+        crate::team::OperationPerm::Query,
+        "MEILI:SYSTEM_OVERVIEW",
+        "meilisearch.getSystemOverview()",
+        "meilisearch",
+        "system_metadata",
+        |_| (None, Some(1)),
+        async {
+            let client = meilisearch_client_core(state, connection_id).await?;
+            Ok(crate::db::meilisearch_driver::get_system_overview(&client).await)
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_list_keys_core(
@@ -1349,8 +1814,24 @@ pub async fn meilisearch_list_keys_core(
     offset: u64,
     limit: u64,
 ) -> Result<crate::db::meilisearch_driver::MeilisearchKeyPage, String> {
-    let client = meilisearch_client_core(state, connection_id).await?;
-    crate::db::meilisearch_driver::list_keys(&client, offset, limit).await
+    let stmt = format!("meilisearch.listKeys(offset={offset}, limit={limit})");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        None,
+        crate::team::OperationPerm::Admin,
+        "MEILI:LIST_KEYS",
+        &stmt,
+        "meilisearch",
+        "user",
+        |_| (None, None),
+        async {
+            let client = meilisearch_client_core(state, connection_id).await?;
+            crate::db::meilisearch_driver::list_keys(&client, offset, limit).await
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_get_key_core(
@@ -1358,8 +1839,24 @@ pub async fn meilisearch_get_key_core(
     connection_id: &str,
     uid: &str,
 ) -> Result<crate::db::meilisearch_driver::MeilisearchKeyListItem, String> {
-    let client = meilisearch_client_core(state, connection_id).await?;
-    crate::db::meilisearch_driver::get_key(&client, uid).await
+    let stmt = format!("meilisearch.getKey(uid='{uid}')");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        None,
+        crate::team::OperationPerm::Admin,
+        "MEILI:GET_KEY",
+        &stmt,
+        "meilisearch",
+        "user",
+        |_| (None, Some(1)),
+        async {
+            let client = meilisearch_client_core(state, connection_id).await?;
+            crate::db::meilisearch_driver::get_key(&client, uid).await
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_create_key_core(
@@ -1367,8 +1864,23 @@ pub async fn meilisearch_create_key_core(
     connection_id: &str,
     input: &crate::db::meilisearch_driver::MeilisearchKeyCreateInput,
 ) -> Result<crate::db::meilisearch_driver::MeilisearchCreatedKey, String> {
-    let client = meilisearch_client_core(state, connection_id).await?;
-    crate::db::meilisearch_driver::create_key(&client, input).await
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        None,
+        crate::team::OperationPerm::Admin,
+        "MEILI:CREATE_KEY",
+        "meilisearch.createKey()",
+        "meilisearch",
+        "user",
+        |_| (Some(1), None),
+        async {
+            let client = meilisearch_client_core(state, connection_id).await?;
+            crate::db::meilisearch_driver::create_key(&client, input).await
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_update_key_core(
@@ -1377,13 +1889,45 @@ pub async fn meilisearch_update_key_core(
     uid: &str,
     input: &crate::db::meilisearch_driver::MeilisearchKeyUpdateInput,
 ) -> Result<crate::db::meilisearch_driver::MeilisearchKeyListItem, String> {
-    let client = meilisearch_client_core(state, connection_id).await?;
-    crate::db::meilisearch_driver::update_key(&client, uid, input).await
+    let stmt = format!("meilisearch.updateKey(uid='{uid}')");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        None,
+        crate::team::OperationPerm::Admin,
+        "MEILI:UPDATE_KEY",
+        &stmt,
+        "meilisearch",
+        "user",
+        |_| (Some(1), None),
+        async {
+            let client = meilisearch_client_core(state, connection_id).await?;
+            crate::db::meilisearch_driver::update_key(&client, uid, input).await
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_delete_key_core(state: &AppState, connection_id: &str, uid: &str) -> Result<(), String> {
-    let client = meilisearch_client_core(state, connection_id).await?;
-    crate::db::meilisearch_driver::delete_key(&client, uid).await
+    let stmt = format!("meilisearch.deleteKey(uid='{uid}')");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        None,
+        crate::team::OperationPerm::Admin,
+        "MEILI:DELETE_KEY",
+        &stmt,
+        "meilisearch",
+        "user",
+        |_| (Some(1), None),
+        async {
+            let client = meilisearch_client_core(state, connection_id).await?;
+            crate::db::meilisearch_driver::delete_key(&client, uid).await
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_get_tasks_core(
@@ -1393,8 +1937,24 @@ pub async fn meilisearch_get_tasks_core(
     from: Option<u64>,
     limit: u64,
 ) -> Result<crate::db::meilisearch_driver::MeilisearchTaskPage, String> {
-    let client = meilisearch_client_core(state, connection_id).await?;
-    crate::db::meilisearch_driver::get_tasks(&client, selector, from, limit).await
+    let stmt = format!("meilisearch.getTasks(from={from:?}, limit={limit})");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        None,
+        crate::team::OperationPerm::Query,
+        "MEILI:LIST_TASKS",
+        &stmt,
+        "meilisearch",
+        "system_metadata",
+        |_| (None, None),
+        async {
+            let client = meilisearch_client_core(state, connection_id).await?;
+            crate::db::meilisearch_driver::get_tasks(&client, selector, from, limit).await
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_get_task_core(
@@ -1403,10 +1963,26 @@ pub async fn meilisearch_get_task_core(
     uid: u64,
     expected_index_uid: Option<&str>,
 ) -> Result<crate::db::meilisearch_driver::MeilisearchTask, String> {
-    let client = meilisearch_client_core(state, connection_id).await?;
-    let task = crate::db::meilisearch_driver::get_task(&client, uid).await?;
-    crate::db::meilisearch_driver::ensure_task_index(&task, expected_index_uid)?;
-    Ok(task)
+    let stmt = format!("meilisearch.getTask(uid={uid})");
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        expected_index_uid,
+        crate::team::OperationPerm::Query,
+        "MEILI:GET_TASK",
+        &stmt,
+        "meilisearch",
+        "system_metadata",
+        |_| (None, Some(1)),
+        async {
+            let client = meilisearch_client_core(state, connection_id).await?;
+            let task = crate::db::meilisearch_driver::get_task(&client, uid).await?;
+            crate::db::meilisearch_driver::ensure_task_index(&task, expected_index_uid)?;
+            Ok(task)
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_cancel_tasks_core(
@@ -1414,8 +1990,23 @@ pub async fn meilisearch_cancel_tasks_core(
     connection_id: &str,
     selector: &crate::db::meilisearch_driver::MeilisearchTaskSelector,
 ) -> Result<crate::db::meilisearch_driver::MeilisearchEnqueuedTaskSummary, String> {
-    let client = meilisearch_client_core(state, connection_id).await?;
-    crate::db::meilisearch_driver::cancel_tasks(&client, selector).await
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        None,
+        crate::team::OperationPerm::Admin,
+        "MEILI:CANCEL_TASKS",
+        "meilisearch.cancelTasks()",
+        "meilisearch",
+        "user",
+        |_| (Some(1), None),
+        async {
+            let client = meilisearch_client_core(state, connection_id).await?;
+            crate::db::meilisearch_driver::cancel_tasks(&client, selector).await
+        },
+    )
+    .await
 }
 
 pub async fn meilisearch_delete_tasks_core(
@@ -1423,8 +2014,23 @@ pub async fn meilisearch_delete_tasks_core(
     connection_id: &str,
     selector: &crate::db::meilisearch_driver::MeilisearchTaskSelector,
 ) -> Result<crate::db::meilisearch_driver::MeilisearchEnqueuedTaskSummary, String> {
-    let client = meilisearch_client_core(state, connection_id).await?;
-    crate::db::meilisearch_driver::delete_tasks(&client, selector).await
+    crate::team::team_audit_op(
+        state,
+        connection_id,
+        None,
+        None,
+        crate::team::OperationPerm::Admin,
+        "MEILI:DELETE_TASKS",
+        "meilisearch.deleteTasks()",
+        "meilisearch",
+        "user",
+        |_| (Some(1), None),
+        async {
+            let client = meilisearch_client_core(state, connection_id).await?;
+            crate::db::meilisearch_driver::delete_tasks(&client, selector).await
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

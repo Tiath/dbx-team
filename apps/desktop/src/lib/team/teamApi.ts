@@ -202,6 +202,25 @@ export interface AuditChainVerifyResult {
   message: string;
 }
 
+export interface AuditDbTypeFacet {
+  dbType: string;
+  eventCount: number;
+  lastTsMs: number;
+}
+
+export interface AuditConnectionFacet {
+  connectionId: string;
+  connectionName: string;
+  dbType: string;
+  eventCount: number;
+  lastTsMs: number;
+}
+
+export interface AuditFacetsResponse {
+  dbTypes: AuditDbTypeFacet[];
+  connections: AuditConnectionFacet[];
+}
+
 async function readErrorMessage(response: Response): Promise<string> {
   const raw = (await response.text()).trim();
   if (!raw) return `HTTP ${response.status}`;
@@ -310,6 +329,10 @@ export function revokeTeamSession(sessionId: string): Promise<{ ok: boolean; rem
 
 export function queryAuditEvents(filter: AuditQueryFilter): Promise<AuditQueryPage> {
   return requestJson<AuditQueryPage>("/api/team/audit/events", { method: "POST", body: JSON.stringify(filter) });
+}
+
+export function fetchAuditFacets(): Promise<AuditFacetsResponse> {
+  return requestJson<AuditFacetsResponse>("/api/team/audit/facets");
 }
 
 export function verifyAuditHashChain(): Promise<AuditChainVerifyResult> {
