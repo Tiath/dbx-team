@@ -122,6 +122,7 @@ RUN case "$TARGETARCH" in \
 
 # Stage 3: Final image
 FROM debian:bookworm-slim
+LABEL org.opencontainers.image.source="https://github.com/Tiath/dbx-team"
 ARG TARGETPLATFORM
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

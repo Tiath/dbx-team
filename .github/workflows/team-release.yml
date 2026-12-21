@@ -359,8 +359,7 @@ jobs:
           version="${{ needs.prepare.outputs.version }}"
           push_latest="${{ needs.prepare.outputs.push_latest }}"
           owner_lc="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
-          primary_repo="ghcr.io/${owner_lc}/dbx-team"
-          fallback_repo="ghcr.io/${owner_lc}/dbx-team-edition"
+          image_repo="ghcr.io/${owner_lc}/dbx-team"
 
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
@@ -381,19 +380,14 @@ jobs:
               .
           }
 
-          published_repo="$primary_repo"
-          if ! build_and_push "$primary_repo"; then
-            echo "::warning title=GHCR Package Access::Grant Write access to ${{ github.repository }} under https://github.com/users/${owner_lc}/packages/container/dbx-team/settings. Publishing multi-arch image to ${fallback_repo}."
-            published_repo="$fallback_repo"
-            build_and_push "$fallback_repo"
-          fi
+          build_and_push "$image_repo"
 
           if [[ -n "${DOCKERHUB_USER:-}" && -n "${DOCKERHUB_PASS:-}" ]]; then
             echo "$DOCKERHUB_PASS" | docker login -u "$DOCKERHUB_USER" --password-stdin
             build_and_push "${DOCKERHUB_USER}/dbx-team"
           fi
 
-          echo "image_repo=${published_repo}" >> "$GITHUB_OUTPUT"
+          echo "image_repo=${image_repo}" >> "$GITHUB_OUTPUT"
 
       - name: Generate version-pinned docker-compose.yml & SHA256SUMS
         run: |
