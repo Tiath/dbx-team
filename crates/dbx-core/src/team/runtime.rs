@@ -555,25 +555,33 @@ fn validate_sql_access(
             database, principal.username
         ));
     }
-    if !access.perms.allows(classified.perm) {
+    if !access.allows_operation(db_opt, classified.perm) {
         return Err(format!(
-            "Permission denied: '{}' permission is required for {} statement",
+            "Permission denied: '{}' permission is required for {} statement on database '{}'",
             classified.perm.as_str(),
-            classified.statement_type
+            classified.statement_type,
+            database
         ));
     }
 
-    // For MySQL / StarRocks / Doris connections with restricted database scope, block `USE other_db`
-    // and cross-database table references (`FROM other_db.tbl`, `JOIN other_db.tbl`, `UPDATE other_db.tbl`, etc.).
+    // For MySQL / StarRocks / Doris connections, validate every cross-database object reference
+    // (`USE other_db`, `FROM other_db.tbl`, `JOIN other_db.tbl`, `UPDATE other_db.tbl`, etc.)
+    // against both database visibility and per-database action permissions.
     let is_mysql_family = config.is_none_or(|cfg| {
         cfg.is_starrocks()
             || cfg.is_doris()
             || matches!(cfg.db_type, DatabaseType::Mysql | DatabaseType::StarRocks | DatabaseType::Doris)
     });
-    if !access.all_databases && is_mysql_family {
+    if is_mysql_family && (!access.all_databases || !access.all_databases_perms.allows(classified.perm)) {
         for ref_db in extract_mysql_referenced_databases(sql) {
             if !access.allows_database(Some(&ref_db)) {
                 return Err(format!("Permission denied: SQL references unauthorized database '{ref_db}'"));
+            }
+            if !access.allows_operation(Some(&ref_db), classified.perm) {
+                return Err(format!(
+                    "Permission denied: '{}' permission is not granted on referenced database '{ref_db}'",
+                    classified.perm.as_str()
+                ));
             }
         }
     }

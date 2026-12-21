@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { CheckCircle2, Download, KeyRound, Loader2, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Trash2, UserCheck, Users } from "@lucide/vue";
+import { CheckCircle2, Database, Download, KeyRound, Loader2, Pencil, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Trash2, UserCheck, Users } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import PasswordInput from "@/components/ui/PasswordInput.vue";
@@ -16,6 +16,7 @@ import {
   deleteTeamGroup,
   deleteTeamUser,
   exportAuditCsv,
+  fetchConnectionDatabases,
   fetchConnectionGrants,
   fetchConnectionsSummary,
   fetchMyGrants,
@@ -73,6 +74,11 @@ const grants = ref<ConnectionGrant[]>([]);
 const sessions = ref<TeamSessionInfo[]>([]);
 const myGrants = ref<EffectiveConnectionAccess[]>([]);
 
+// Live database discovery cache per connection
+const connectionDatabasesMap = ref<Record<string, string[]>>({});
+const loadingDatabasesConnId = ref<string | null>(null);
+const databaseDiscoveryError = ref("");
+
 // Create User form
 const newUsername = ref("");
 const newDisplayName = ref("");
@@ -80,13 +86,28 @@ const newUserPassword = ref("");
 const newUserRole = ref<TeamRole>("member");
 const newUserMustChangePwd = ref(false);
 const newUserGroupIds = ref<string[]>([]);
+const openGrantAfterCreateUser = ref(true);
 
-// Edit / Reset User Password state
+// Edit / Reset User Password & Inline User DB Permission Manager state
 const resetPwdUserId = ref<string | null>(null);
 const resetPwdValue = ref("");
 const resetPwdMustChange = ref(false);
 const editingUserGroupsId = ref<string | null>(null);
 const editingUserGroupIds = ref<string[]>([]);
+
+const managingPermsUserId = ref<string | null>(null);
+const userEditingGrantId = ref<string | undefined>(undefined);
+const userGrantConnectionId = ref("");
+const userGrantAllDatabases = ref(false);
+const userGrantSelectedDbs = ref<string[]>([]);
+const userGrantCustomDbText = ref("");
+const userGrantPerms = ref<PermSet>({
+  canQuery: true,
+  canDml: false,
+  canDdl: false,
+  canExport: false,
+  canAdmin: false,
+});
 
 // Group form
 const editingGroupId = ref<string | null>(null);
@@ -94,13 +115,14 @@ const groupName = ref("");
 const groupDescription = ref("");
 const groupMemberIds = ref<string[]>([]);
 
-// Grant form
+// Global Grant tab form & filters
 const editingGrantId = ref<string | undefined>(undefined);
 const grantSubjectType = ref<GrantSubjectType>("user");
 const grantSubjectId = ref("");
 const grantConnectionId = ref("");
 const grantAllDatabases = ref(true);
-const grantDatabasesText = ref("");
+const grantSelectedDbs = ref<string[]>([]);
+const grantCustomDbText = ref("");
 const grantPerms = ref<PermSet>({
   canQuery: true,
   canDml: false,
@@ -108,6 +130,8 @@ const grantPerms = ref<PermSet>({
   canExport: false,
   canAdmin: false,
 });
+const grantFilterSubjectKey = ref("");
+const grantFilterConnectionId = ref("");
 
 // Audit state
 const auditItems = ref<AuditEvent[]>([]);
@@ -142,6 +166,18 @@ const availableTabs = computed<Array<{ id: TeamTabId; label: string }>>(() => {
   return list;
 });
 
+const filteredGrants = computed<ConnectionGrant[]>(() => {
+  return grants.value.filter((item) => {
+    if (grantFilterConnectionId.value && item.connectionId !== grantFilterConnectionId.value) {
+      return false;
+    }
+    if (grantFilterSubjectKey.value && `${item.subjectType}:${item.subjectId}` !== grantFilterSubjectKey.value) {
+      return false;
+    }
+    return true;
+  });
+});
+
 function clearMessages() {
   errorMsg.value = "";
   successMsg.value = "";
@@ -168,6 +204,10 @@ function connectionLabel(connectionId: string): string {
   return found ? `${found.name} (${found.dbType})` : connectionId;
 }
 
+function shortConnectionName(connectionId: string): string {
+  return connections.value.find((c) => c.id === connectionId)?.name ?? connectionId;
+}
+
 function subjectLabel(subjectType: GrantSubjectType, subjectId: string): string {
   if (subjectType === "user") {
     const u = users.value.find((item) => item.id === subjectId);
@@ -186,6 +226,134 @@ function permLabels(perms: PermSet): string[] {
   if (perms.canAdmin) labels.push(isZh.value ? "高危运维(admin)" : "admin");
   return labels;
 }
+
+function shortPermCodes(perms: PermSet): string {
+  const codes: string[] = [];
+  if (perms.canQuery) codes.push("query");
+  if (perms.canDml) codes.push("dml");
+  if (perms.canDdl) codes.push("ddl");
+  if (perms.canExport) codes.push("export");
+  if (perms.canAdmin) codes.push("admin");
+  return codes.join("/");
+}
+
+function directGrantsForUser(userId: string): ConnectionGrant[] {
+  return grants.value.filter((g) => g.subjectType === "user" && g.subjectId === userId);
+}
+
+function inheritedGroupGrantsForUser(user: TeamUser): Array<{ groupName: string; grant: ConnectionGrant }> {
+  if (!user.groupIds.length) return [];
+  const out: Array<{ groupName: string; grant: ConnectionGrant }> = [];
+  for (const gid of user.groupIds) {
+    const grp = groups.value.find((g) => g.id === gid);
+    const groupName = grp?.name ?? gid;
+    for (const g of grants.value) {
+      if (g.subjectType === "group" && g.subjectId === gid) {
+        out.push({ groupName, grant: g });
+      }
+    }
+  }
+  return out;
+}
+
+function parseDatabaseTokens(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0 && item !== "*");
+}
+
+function mergeDatabaseCandidates(connectionId: string, selected: string[]): string[] {
+  const discovered = connectionDatabasesMap.value[connectionId] ?? [];
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const name of [...discovered, ...selected]) {
+    const trimmed = name.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(trimmed);
+    }
+  }
+  return merged;
+}
+
+async function loadConnectionDatabases(connectionId: string, force = false) {
+  if (!connectionId || !isAdmin.value) return;
+  if (!force && connectionDatabasesMap.value[connectionId]) return;
+  loadingDatabasesConnId.value = connectionId;
+  databaseDiscoveryError.value = "";
+  try {
+    const res = await fetchConnectionDatabases(connectionId);
+    connectionDatabasesMap.value = {
+      ...connectionDatabasesMap.value,
+      [connectionId]: res.databases,
+    };
+  } catch (err) {
+    databaseDiscoveryError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (loadingDatabasesConnId.value === connectionId) {
+      loadingDatabasesConnId.value = null;
+    }
+  }
+}
+
+function addCustomDatabasesToList(target: string[], rawInput: string): string[] {
+  const additions = parseDatabaseTokens(rawInput);
+  if (additions.length === 0) return target;
+  const next = [...target];
+  for (const db of additions) {
+    if (!next.some((existing) => existing.toLowerCase() === db.toLowerCase())) {
+      next.push(db);
+    }
+  }
+  return next;
+}
+
+function appendGrantCustomDbs() {
+  grantSelectedDbs.value = addCustomDatabasesToList(grantSelectedDbs.value, grantCustomDbText.value);
+  grantCustomDbText.value = "";
+}
+
+function appendUserGrantCustomDbs() {
+  userGrantSelectedDbs.value = addCustomDatabasesToList(userGrantSelectedDbs.value, userGrantCustomDbText.value);
+  userGrantCustomDbText.value = "";
+}
+
+const grantCandidateDbs = computed<string[]>(() => mergeDatabaseCandidates(grantConnectionId.value, grantSelectedDbs.value));
+const userCandidateDbs = computed<string[]>(() => mergeDatabaseCandidates(userGrantConnectionId.value, userGrantSelectedDbs.value));
+
+function selectAllGrantCandidates() {
+  grantSelectedDbs.value = [...grantCandidateDbs.value];
+}
+
+function selectAllUserGrantCandidates() {
+  userGrantSelectedDbs.value = [...userCandidateDbs.value];
+}
+
+function clearGrantFilters() {
+  grantFilterSubjectKey.value = "";
+  grantFilterConnectionId.value = "";
+}
+
+function openAndEditUserDirectGrant(user: TeamUser, grant: ConnectionGrant) {
+  resetPwdUserId.value = null;
+  managingPermsUserId.value = user.id;
+  startEditUserInlineGrant(grant);
+}
+
+watch([grantConnectionId, grantAllDatabases], ([cid, isAll]) => {
+  if (cid && !isAll) {
+    void loadConnectionDatabases(cid, false);
+  }
+});
+
+watch([userGrantConnectionId, userGrantAllDatabases, managingPermsUserId], ([cid, isAll, uid]) => {
+  if (uid && cid && !isAll) {
+    void loadConnectionDatabases(cid, false);
+  }
+});
 
 function buildAuditFilter(): AuditQueryFilter {
   return {
@@ -234,6 +402,9 @@ async function loadAdminData() {
     if (!grantConnectionId.value && loadedConns.length > 0) {
       grantConnectionId.value = loadedConns[0]!.id;
     }
+    if (!userGrantConnectionId.value && loadedConns.length > 0) {
+      userGrantConnectionId.value = loadedConns[0]!.id;
+    }
     syncDefaultGrantSubject();
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
@@ -261,10 +432,12 @@ function syncDefaultGrantSubject() {
   }
 }
 
-watch(grantSubjectType, () => {
+function handleSwitchGrantSubjectType(nextType: GrantSubjectType) {
+  if (grantSubjectType.value === nextType) return;
+  grantSubjectType.value = nextType;
   grantSubjectId.value = "";
   syncDefaultGrantSubject();
-});
+}
 
 const initializedOnce = ref(false);
 
@@ -348,14 +521,16 @@ function toggleArrayItem(target: string[], id: string): string[] {
 
 async function handleCreateUser() {
   if (!newUsername.value.trim() || !newUserPassword.value) return;
+  const createdRole = newUserRole.value;
+  const shouldOpenPerms = openGrantAfterCreateUser.value && createdRole === "member";
   loading.value = true;
   clearMessages();
   try {
-    await createTeamUser({
+    const created = await createTeamUser({
       username: newUsername.value.trim(),
       displayName: newDisplayName.value.trim() || newUsername.value.trim(),
       password: newUserPassword.value,
-      role: newUserRole.value,
+      role: createdRole,
       enabled: true,
       mustChangePassword: newUserMustChangePwd.value,
       groupIds: newUserGroupIds.value,
@@ -367,7 +542,12 @@ async function handleCreateUser() {
     newUserMustChangePwd.value = false;
     newUserGroupIds.value = [];
     await loadAdminData();
-    successMsg.value = isZh.value ? "用户创建成功" : "User created";
+    if (shouldOpenPerms) {
+      openUserPermsDrawer(created);
+      successMsg.value = isZh.value ? `用户 ${created.username} 创建成功，请在右侧展开面板为其配置具体数据库与操作权限` : `User ${created.username} created. Configure database permissions below.`;
+    } else {
+      successMsg.value = isZh.value ? "用户创建成功" : "User created";
+    }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -394,7 +574,11 @@ async function handleChangeUserRole(user: TeamUser, nextRole: string) {
   clearMessages();
   try {
     await updateTeamUser(user.id, { role: nextRole });
+    if (nextRole !== "member" && managingPermsUserId.value === user.id) {
+      managingPermsUserId.value = null;
+    }
     await loadAdminData();
+    emit("grants-changed");
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -423,6 +607,95 @@ async function saveEditUserGroups(userId: string) {
   }
 }
 
+function resetUserInlineGrantForm(defaultConnId?: string) {
+  userEditingGrantId.value = undefined;
+  userGrantConnectionId.value = defaultConnId ?? connections.value[0]?.id ?? "";
+  userGrantAllDatabases.value = false;
+  userGrantSelectedDbs.value = [];
+  userGrantCustomDbText.value = "";
+  userGrantPerms.value = {
+    canQuery: true,
+    canDml: false,
+    canDdl: false,
+    canExport: false,
+    canAdmin: false,
+  };
+}
+
+function openUserPermsDrawer(user: TeamUser) {
+  if (managingPermsUserId.value === user.id) {
+    managingPermsUserId.value = null;
+    return;
+  }
+  resetPwdUserId.value = null;
+  managingPermsUserId.value = user.id;
+  const userDirect = directGrantsForUser(user.id);
+  if (userDirect.length > 0) {
+    startEditUserInlineGrant(userDirect[0]!);
+  } else {
+    resetUserInlineGrantForm();
+  }
+}
+
+function startEditUserInlineGrant(grant: ConnectionGrant) {
+  userEditingGrantId.value = grant.id;
+  userGrantConnectionId.value = grant.connectionId;
+  userGrantAllDatabases.value = grant.allDatabases;
+  userGrantSelectedDbs.value = [...grant.databases];
+  userGrantCustomDbText.value = "";
+  userGrantPerms.value = { ...grant.perms };
+  if (!grant.allDatabases && grant.connectionId) {
+    void loadConnectionDatabases(grant.connectionId, false);
+  }
+}
+
+async function handleSaveUserInlineGrant(user: TeamUser) {
+  if (!userGrantConnectionId.value) {
+    errorMsg.value = isZh.value ? "请先选择一个数据库连接" : "Please select a database connection";
+    return;
+  }
+  const databases = userGrantAllDatabases.value ? [] : addCustomDatabasesToList(userGrantSelectedDbs.value, userGrantCustomDbText.value);
+  if (!userGrantAllDatabases.value && databases.length === 0) {
+    errorMsg.value = isZh.value ? "请勾选或输入至少一个具体数据库（或开启全部数据库 *）" : "Select or enter at least one database, or enable All Databases (*)";
+    return;
+  }
+  if (!userGrantPerms.value.canQuery && !userGrantPerms.value.canDml && !userGrantPerms.value.canDdl && !userGrantPerms.value.canExport && !userGrantPerms.value.canAdmin) {
+    errorMsg.value = isZh.value ? "请至少勾选一项操作行为许可" : "Select at least one operation permission";
+    return;
+  }
+  loading.value = true;
+  clearMessages();
+  try {
+    const saved = await upsertConnectionGrant({
+      id: userEditingGrantId.value,
+      connectionId: userGrantConnectionId.value,
+      subjectType: "user",
+      subjectId: user.id,
+      allDatabases: userGrantAllDatabases.value,
+      databases,
+      perms: { ...userGrantPerms.value },
+    });
+    userGrantCustomDbText.value = "";
+    await Promise.all([loadAdminData(), loadProfileGrants()]);
+    startEditUserInlineGrant(saved);
+    emit("grants-changed");
+    successMsg.value = isZh.value ? `已更新用户 ${user.username} 的数据库权限` : `Updated database permissions for ${user.username}`;
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    loading.value = false;
+  }
+}
+
+function jumpToGrantsTabForUser(user: TeamUser) {
+  grantFilterSubjectKey.value = `user:${user.id}`;
+  grantFilterConnectionId.value = "";
+  grantSubjectType.value = "user";
+  grantSubjectId.value = user.id;
+  activeTab.value = "grants";
+  clearMessages();
+}
+
 async function handleConfirmResetPassword(userId: string) {
   if (!resetPwdValue.value) return;
   loading.value = true;
@@ -447,6 +720,7 @@ async function handleDeleteUser(user: TeamUser) {
   clearMessages();
   try {
     await deleteTeamUser(user.id);
+    if (managingPermsUserId.value === user.id) managingPermsUserId.value = null;
     await loadAdminData();
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
@@ -512,19 +786,25 @@ async function handleDeleteGroup(group: TeamGroup) {
 }
 
 function startEditGrant(grant: ConnectionGrant) {
+  clearMessages();
   editingGrantId.value = grant.id;
   grantSubjectType.value = grant.subjectType;
   grantSubjectId.value = grant.subjectId;
   grantConnectionId.value = grant.connectionId;
   grantAllDatabases.value = grant.allDatabases;
-  grantDatabasesText.value = grant.databases.join(", ");
+  grantSelectedDbs.value = [...grant.databases];
+  grantCustomDbText.value = "";
   grantPerms.value = { ...grant.perms };
+  if (!grant.allDatabases && grant.connectionId) {
+    void loadConnectionDatabases(grant.connectionId, false);
+  }
 }
 
 function resetGrantForm() {
   editingGrantId.value = undefined;
   grantAllDatabases.value = true;
-  grantDatabasesText.value = "";
+  grantSelectedDbs.value = [];
+  grantCustomDbText.value = "";
   grantPerms.value = { canQuery: true, canDml: false, canDdl: false, canExport: false, canAdmin: false };
 }
 
@@ -533,14 +813,9 @@ async function handleSaveGrant() {
     errorMsg.value = isZh.value ? "请选择授权连接与目标用户/用户组" : "Please select a connection and user/group";
     return;
   }
-  const databases = grantAllDatabases.value
-    ? []
-    : grantDatabasesText.value
-        .split(",")
-        .map((item) => item.trim())
-        .filter((item) => item.length > 0);
+  const databases = grantAllDatabases.value ? [] : addCustomDatabasesToList(grantSelectedDbs.value, grantCustomDbText.value);
   if (!grantAllDatabases.value && databases.length === 0) {
-    errorMsg.value = isZh.value ? "请填写至少一个授权数据库名称（或勾选全部数据库 *）" : "Enter at least one database name or check All Databases (*)";
+    errorMsg.value = isZh.value ? "请勾选或输入至少一个授权数据库名称（或勾选全部数据库 *）" : "Select or enter at least one database name, or check All Databases (*)";
     return;
   }
   if (!grantPerms.value.canQuery && !grantPerms.value.canDml && !grantPerms.value.canDdl && !grantPerms.value.canExport && !grantPerms.value.canAdmin) {
@@ -577,6 +852,7 @@ async function handleDeleteGrant(grantId: string) {
   try {
     await deleteConnectionGrant(grantId);
     if (editingGrantId.value === grantId) resetGrantForm();
+    if (userEditingGrantId.value === grantId) resetUserInlineGrantForm(userGrantConnectionId.value);
     await Promise.all([loadAdminData(), loadProfileGrants()]);
     emit("grants-changed");
   } catch (err) {
@@ -856,7 +1132,7 @@ async function handleChangeOwnPassword() {
 
           <!-- TAB 2: DATABASE & OPERATION GRANTS (ADMIN ONLY) -->
           <div v-else-if="activeTab === 'grants' && isAdmin" class="flex-1 min-h-0 grid grid-cols-12 gap-4 overflow-hidden">
-            <div class="col-span-5 border rounded-lg p-4 overflow-auto space-y-3.5 bg-muted/10">
+            <div class="col-span-5 border rounded-lg p-4 overflow-auto space-y-3.5 bg-muted/10" :class="editingGrantId ? 'border-primary/60 ring-1 ring-primary/20' : ''">
               <div class="text-sm font-semibold flex items-center justify-between">
                 <span>{{ editingGrantId ? (isZh ? "编辑数据库与操作授权" : "Edit Authorization Grant") : isZh ? "新增数据库与操作授权" : "Grant Database & Operation Permissions" }}</span>
                 <Button v-if="editingGrantId" size="sm" variant="ghost" class="h-7 text-xs" @click="resetGrantForm">{{ isZh ? "取消编辑" : "Cancel Edit" }}</Button>
@@ -865,10 +1141,10 @@ async function handleChangeOwnPassword() {
               <div class="space-y-1.5">
                 <label class="text-xs font-medium text-muted-foreground">{{ isZh ? "1. 授权对象类型" : "1. Subject Type" }}</label>
                 <div class="grid grid-cols-2 gap-2">
-                  <button type="button" class="h-8 rounded-md border text-xs font-medium" :class="grantSubjectType === 'user' ? 'border-primary bg-primary/10 text-primary' : 'bg-background'" @click="grantSubjectType = 'user'">
+                  <button type="button" class="h-8 rounded-md border text-xs font-medium" :class="grantSubjectType === 'user' ? 'border-primary bg-primary/10 text-primary' : 'bg-background'" @click="handleSwitchGrantSubjectType('user')">
                     {{ isZh ? "按用户授权" : "User" }}
                   </button>
-                  <button type="button" class="h-8 rounded-md border text-xs font-medium" :class="grantSubjectType === 'group' ? 'border-primary bg-primary/10 text-primary' : 'bg-background'" @click="grantSubjectType = 'group'">
+                  <button type="button" class="h-8 rounded-md border text-xs font-medium" :class="grantSubjectType === 'group' ? 'border-primary bg-primary/10 text-primary' : 'bg-background'" @click="handleSwitchGrantSubjectType('group')">
                     {{ isZh ? "按用户组授权" : "User Group" }}
                   </button>
                 </div>
@@ -894,13 +1170,55 @@ async function handleChangeOwnPassword() {
                 </select>
               </div>
 
-              <div class="space-y-1.5">
-                <label class="text-xs font-medium text-muted-foreground">{{ isZh ? "3. 授权数据库范围" : "3. Authorized Database Scope" }}</label>
+              <div class="space-y-2">
+                <div class="flex items-center justify-between">
+                  <label class="text-xs font-medium text-muted-foreground">{{ isZh ? "3. 授权数据库范围（同一连接可分库配置不同权限）" : "3. Database Scope (supports per-DB rules)" }}</label>
+                  <button v-if="!grantAllDatabases && grantConnectionId" type="button" class="inline-flex items-center gap-1 text-[11px] text-primary hover:underline" :disabled="loadingDatabasesConnId === grantConnectionId" @click="loadConnectionDatabases(grantConnectionId, true)">
+                    <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loadingDatabasesConnId === grantConnectionId }" />
+                    {{ isZh ? "刷新库列表" : "Refresh DBs" }}
+                  </button>
+                </div>
                 <label class="flex items-center gap-2 text-xs cursor-pointer">
                   <input v-model="grantAllDatabases" type="checkbox" class="rounded border-input" />
                   <span>{{ isZh ? "授权该连接下的全部数据库 (*)" : "All databases on this connection (*)" }}</span>
                 </label>
-                <Input v-if="!grantAllDatabases" v-model="grantDatabasesText" :placeholder="isZh ? '指定库名，多个用逗号分隔（如 analytics, ods 或 Redis 0, 1）' : 'Comma-separated DB names (e.g. analytics, ods or Redis 0, 1)'" class="h-8 text-xs" />
+
+                <div v-if="!grantAllDatabases" class="space-y-2 rounded-md border bg-background p-2.5">
+                  <div v-if="loadingDatabasesConnId === grantConnectionId" class="flex items-center gap-1.5 text-xs text-muted-foreground py-1">
+                    <Loader2 class="h-3.5 w-3.5 animate-spin" />
+                    <span>{{ isZh ? "正在从目标连接读取数据库列表..." : "Discovering databases from connection..." }}</span>
+                  </div>
+                  <div v-else-if="grantCandidateDbs.length > 0" class="space-y-1.5">
+                    <div class="flex items-center justify-between text-[11px] text-muted-foreground">
+                      <span>{{ isZh ? `已选 ${grantSelectedDbs.length} 个数据库` : `${grantSelectedDbs.length} selected` }}</span>
+                      <div class="space-x-2">
+                        <button type="button" class="text-primary hover:underline" @click="selectAllGrantCandidates">{{ isZh ? "全选" : "Select all" }}</button>
+                        <button type="button" class="text-muted-foreground hover:underline" @click="grantSelectedDbs = []">{{ isZh ? "清空" : "Clear" }}</button>
+                      </div>
+                    </div>
+                    <div class="max-h-36 overflow-auto flex flex-wrap gap-1.5 pt-0.5">
+                      <label
+                        v-for="dbName in grantCandidateDbs"
+                        :key="dbName"
+                        class="inline-flex items-center gap-1.5 rounded border px-2 py-1 text-xs cursor-pointer transition-colors"
+                        :class="grantSelectedDbs.includes(dbName) ? 'border-primary bg-primary/10 text-primary font-medium' : 'bg-muted/20 hover:bg-muted/50'"
+                      >
+                        <input type="checkbox" class="rounded border-input" :checked="grantSelectedDbs.includes(dbName)" @change="grantSelectedDbs = toggleArrayItem(grantSelectedDbs, dbName)" />
+                        <span class="font-mono">{{ dbName }}</span>
+                      </label>
+                    </div>
+                  </div>
+                  <div v-else-if="databaseDiscoveryError" class="text-[11px] text-amber-600 dark:text-amber-400">
+                    {{ isZh ? "自动读取库列表失败，可直接在下方输入具体库名：" : "Auto-discovery unavailable; enter database names below:" }}
+                  </div>
+
+                  <div class="flex items-center gap-1.5">
+                    <Input v-model="grantCustomDbText" :placeholder="isZh ? '手动输入库名（多个用逗号分隔，如 analytics, ods）' : 'Enter DB names (comma-separated)'" class="h-7 text-xs flex-1" @keydown.enter.prevent="appendGrantCustomDbs" />
+                    <Button type="button" size="sm" variant="outline" class="h-7 px-2.5 text-xs shrink-0" :disabled="!grantCustomDbText.trim()" @click="appendGrantCustomDbs">
+                      {{ isZh ? "添加" : "Add" }}
+                    </Button>
+                  </div>
+                </div>
               </div>
 
               <div class="space-y-2">
@@ -945,46 +1263,68 @@ async function handleChangeOwnPassword() {
               </Button>
             </div>
 
-            <div class="col-span-7 border rounded-lg overflow-auto">
-              <table class="w-full text-xs">
-                <thead class="sticky top-0 bg-muted/90 backdrop-blur border-b text-left text-muted-foreground">
-                  <tr>
-                    <th class="px-3 py-2 font-medium">{{ isZh ? "授权对象" : "Subject" }}</th>
-                    <th class="px-3 py-2 font-medium">{{ isZh ? "数据库连接" : "Connection" }}</th>
-                    <th class="px-3 py-2 font-medium">{{ isZh ? "数据库范围" : "Databases" }}</th>
-                    <th class="px-3 py-2 font-medium">{{ isZh ? "操作行为许可" : "Allowed Actions" }}</th>
-                    <th class="px-3 py-2 font-medium text-right">{{ isZh ? "操作" : "Manage" }}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-if="grants.length === 0">
-                    <td colspan="5" class="px-4 py-10 text-center text-muted-foreground">{{ isZh ? "暂无授权记录，普通成员默认无法看到或访问任何数据库连接" : "No grants configured yet. Members see zero connections by default." }}</td>
-                  </tr>
-                  <tr v-for="g in grants" :key="g.id" class="border-b last:border-b-0 hover:bg-muted/40">
-                    <td class="px-3 py-2.5">
-                      <span class="rounded bg-muted px-1.5 py-0.5 text-[10px] mr-1">{{ g.subjectType === "user" ? (isZh ? "用户" : "User") : isZh ? "分组" : "Group" }}</span>
-                      <span class="font-medium">{{ subjectLabel(g.subjectType, g.subjectId) }}</span>
-                    </td>
-                    <td class="px-3 py-2.5 font-medium">{{ connectionLabel(g.connectionId) }}</td>
-                    <td class="px-3 py-2.5 font-mono">{{ g.allDatabases ? "*" : g.databases.join(", ") }}</td>
-                    <td class="px-3 py-2.5">
-                      <div class="flex flex-wrap gap-1">
-                        <span v-for="perm in permLabels(g.perms)" :key="perm" class="rounded bg-primary/10 text-primary px-1.5 py-0.5 text-[11px]">{{ perm }}</span>
-                      </div>
-                    </td>
-                    <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
-                      <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" @click="startEditGrant(g)">{{ isZh ? "编辑" : "Edit" }}</Button>
-                      <Button size="sm" variant="ghost" class="h-7 px-2 text-xs text-destructive hover:text-destructive" @click="handleDeleteGrant(g.id)">{{ isZh ? "撤销" : "Revoke" }}</Button>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
+            <div class="col-span-7 border rounded-lg flex flex-col min-h-0 overflow-hidden">
+              <div class="flex flex-wrap items-center gap-2 border-b bg-muted/30 px-3 py-2 shrink-0 text-xs">
+                <select v-model="grantFilterSubjectKey" class="h-7 rounded border border-input bg-background px-2 text-xs">
+                  <option value="">{{ isZh ? "全部用户与分组" : "All Users & Groups" }}</option>
+                  <optgroup :label="isZh ? '团队用户' : 'Users'">
+                    <option v-for="u in users" :key="`user:${u.id}`" :value="`user:${u.id}`">{{ u.displayName || u.username }} (@{{ u.username }})</option>
+                  </optgroup>
+                  <optgroup v-if="groups.length > 0" :label="isZh ? '用户组' : 'Groups'">
+                    <option v-for="grp in groups" :key="`group:${grp.id}`" :value="`group:${grp.id}`">{{ grp.name }}</option>
+                  </optgroup>
+                </select>
+                <select v-model="grantFilterConnectionId" class="h-7 rounded border border-input bg-background px-2 text-xs">
+                  <option value="">{{ isZh ? "全部数据库连接" : "All Connections" }}</option>
+                  <option v-for="conn in connections" :key="conn.id" :value="conn.id">{{ conn.name }} [{{ conn.dbType }}]</option>
+                </select>
+                <Button v-if="grantFilterSubjectKey || grantFilterConnectionId" size="sm" variant="ghost" class="h-7 px-2 text-xs" @click="clearGrantFilters">
+                  {{ isZh ? "清除筛选" : "Clear" }}
+                </Button>
+                <span class="ml-auto text-muted-foreground">{{ isZh ? `共 ${filteredGrants.length} 条规则` : `${filteredGrants.length} rules` }}</span>
+              </div>
+
+              <div class="flex-1 overflow-auto">
+                <table class="w-full text-xs">
+                  <thead class="sticky top-0 bg-muted/90 backdrop-blur border-b text-left text-muted-foreground">
+                    <tr>
+                      <th class="px-3 py-2 font-medium">{{ isZh ? "授权对象" : "Subject" }}</th>
+                      <th class="px-3 py-2 font-medium">{{ isZh ? "数据库连接" : "Connection" }}</th>
+                      <th class="px-3 py-2 font-medium">{{ isZh ? "数据库范围" : "Databases" }}</th>
+                      <th class="px-3 py-2 font-medium">{{ isZh ? "操作行为许可" : "Allowed Actions" }}</th>
+                      <th class="px-3 py-2 font-medium text-right">{{ isZh ? "操作" : "Manage" }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-if="filteredGrants.length === 0">
+                      <td colspan="5" class="px-4 py-10 text-center text-muted-foreground">{{ isZh ? "暂无匹配的授权规则，普通成员默认无法看到或访问任何数据库连接" : "No matching grant rules." }}</td>
+                    </tr>
+                    <tr v-for="g in filteredGrants" :key="g.id" class="border-b last:border-b-0 hover:bg-muted/40" :class="{ 'bg-primary/10': editingGrantId === g.id }">
+                      <td class="px-3 py-2.5">
+                        <span class="rounded bg-muted px-1.5 py-0.5 text-[10px] mr-1">{{ g.subjectType === "user" ? (isZh ? "用户" : "User") : isZh ? "分组" : "Group" }}</span>
+                        <span class="font-medium">{{ subjectLabel(g.subjectType, g.subjectId) }}</span>
+                      </td>
+                      <td class="px-3 py-2.5 font-medium">{{ connectionLabel(g.connectionId) }}</td>
+                      <td class="px-3 py-2.5 font-mono">{{ g.allDatabases ? "*" : g.databases.join(", ") }}</td>
+                      <td class="px-3 py-2.5">
+                        <div class="flex flex-wrap gap-1">
+                          <span v-for="perm in permLabels(g.perms)" :key="perm" class="rounded bg-primary/10 text-primary px-1.5 py-0.5 text-[11px]">{{ perm }}</span>
+                        </div>
+                      </td>
+                      <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
+                        <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" @click="startEditGrant(g)">{{ isZh ? "编辑" : "Edit" }}</Button>
+                        <Button size="sm" variant="ghost" class="h-7 px-2 text-xs text-destructive hover:text-destructive" @click="handleDeleteGrant(g.id)">{{ isZh ? "撤销" : "Revoke" }}</Button>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
 
           <!-- TAB 3: USERS (ADMIN ONLY) -->
           <div v-else-if="activeTab === 'users' && isAdmin" class="flex-1 min-h-0 grid grid-cols-12 gap-4 overflow-hidden">
-            <div class="col-span-4 border rounded-lg p-4 overflow-auto space-y-3 bg-muted/10">
+            <div class="col-span-3 border rounded-lg p-4 overflow-auto space-y-3 bg-muted/10">
               <div class="text-sm font-semibold flex items-center gap-1.5">
                 <Plus class="h-4 w-4" />
                 <span>{{ isZh ? "创建团队内置账号" : "Create Built-in Team User" }}</span>
@@ -1022,25 +1362,30 @@ async function handleChangeOwnPassword() {
                 <input v-model="newUserMustChangePwd" type="checkbox" />
                 <span>{{ isZh ? "首次登录提示修改密码" : "Prompt password change on next login" }}</span>
               </label>
+              <label v-if="newUserRole === 'member'" class="flex items-center gap-2 text-xs cursor-pointer">
+                <input v-model="openGrantAfterCreateUser" type="checkbox" />
+                <span>{{ isZh ? "创建后立即展开配置数据库权限" : "Configure DB permissions right after creation" }}</span>
+              </label>
               <Button class="w-full h-8 text-xs" :disabled="loading || !newUsername.trim() || !newUserPassword" @click="handleCreateUser">
                 {{ isZh ? "创建用户" : "Create User" }}
               </Button>
             </div>
 
-            <div class="col-span-8 border rounded-lg overflow-auto">
+            <div class="col-span-9 border rounded-lg overflow-auto">
               <table class="w-full text-xs">
                 <thead class="sticky top-0 bg-muted/90 backdrop-blur border-b text-left text-muted-foreground">
                   <tr>
                     <th class="px-3 py-2 font-medium">{{ isZh ? "用户名 / 姓名" : "User" }}</th>
                     <th class="px-3 py-2 font-medium">{{ isZh ? "角色" : "Role" }}</th>
                     <th class="px-3 py-2 font-medium">{{ isZh ? "所属分组" : "Groups" }}</th>
+                    <th class="px-3 py-2 font-medium">{{ isZh ? "数据库权限概览" : "Database Access" }}</th>
                     <th class="px-3 py-2 font-medium">{{ isZh ? "状态" : "Status" }}</th>
                     <th class="px-3 py-2 font-medium text-right">{{ isZh ? "管理" : "Actions" }}</th>
                   </tr>
                 </thead>
                 <tbody>
                   <template v-for="u in users" :key="u.id">
-                    <tr class="border-b hover:bg-muted/40">
+                    <tr class="border-b hover:bg-muted/40" :class="{ 'bg-primary/5': managingPermsUserId === u.id }">
                       <td class="px-3 py-2.5">
                         <div class="font-medium">{{ u.displayName || u.username }}</div>
                         <div class="text-muted-foreground font-mono">@{{ u.username }}</div>
@@ -1070,12 +1415,44 @@ async function handleChangeOwnPassword() {
                           <button type="button" class="text-[11px] text-primary hover:underline ml-1" @click="startEditUserGroups(u)">{{ isZh ? "分配分组" : "Groups" }}</button>
                         </div>
                       </td>
+                      <td class="px-3 py-2.5 max-w-[280px]">
+                        <span v-if="u.role === 'admin'" class="rounded bg-primary/10 text-primary px-1.5 py-0.5 text-[11px] font-medium">{{ isZh ? "全部连接与数据库 (管理员)" : "All connections & DBs" }}</span>
+                        <span v-else-if="u.role === 'auditor'" class="rounded bg-amber-500/10 text-amber-600 dark:text-amber-400 px-1.5 py-0.5 text-[11px]">{{ isZh ? "仅审计只读 (无库权限)" : "Audit read-only" }}</span>
+                        <div v-else class="flex flex-wrap items-center gap-1">
+                          <button
+                            v-for="dg in directGrantsForUser(u.id)"
+                            :key="dg.id"
+                            type="button"
+                            class="inline-flex items-center gap-1 rounded border border-primary/30 bg-primary/10 text-primary px-1.5 py-0.5 text-[11px] hover:bg-primary/20"
+                            :title="isZh ? '点击展开并调整该条数据库权限' : 'Click to edit this database grant'"
+                            @click="openAndEditUserDirectGrant(u, dg)"
+                          >
+                            <span class="font-medium">{{ shortConnectionName(dg.connectionId) }}:</span>
+                            <span class="font-mono">{{ dg.allDatabases ? "*" : dg.databases.join(",") }}</span>
+                            <span class="opacity-80">[{{ shortPermCodes(dg.perms) }}]</span>
+                          </button>
+                          <span
+                            v-for="ig in inheritedGroupGrantsForUser(u)"
+                            :key="`${ig.groupName}-${ig.grant.id}`"
+                            class="inline-flex items-center gap-1 rounded border bg-muted/60 text-muted-foreground px-1.5 py-0.5 text-[11px]"
+                            :title="isZh ? `继承自用户组：${ig.groupName}` : `Inherited from group: ${ig.groupName}`"
+                          >
+                            <span>[{{ ig.groupName }}]</span>
+                            <span>{{ shortConnectionName(ig.grant.connectionId) }}:{{ ig.grant.allDatabases ? "*" : ig.grant.databases.join(",") }}</span>
+                          </span>
+                          <span v-if="directGrantsForUser(u.id).length === 0 && inheritedGroupGrantsForUser(u).length === 0" class="text-muted-foreground text-[11px]">{{ isZh ? "未分配库权限" : "No DB grants" }}</span>
+                        </div>
+                      </td>
                       <td class="px-3 py-2.5">
                         <span class="rounded px-1.5 py-0.5 text-[11px] font-medium" :class="u.enabled ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-destructive/15 text-destructive'">
                           {{ u.enabled ? (isZh ? "启用" : "Active") : isZh ? "已禁用" : "Disabled" }}
                         </span>
                       </td>
                       <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
+                        <Button v-if="u.role === 'member'" size="sm" :variant="managingPermsUserId === u.id ? 'default' : 'outline'" class="h-7 px-2 text-xs" :disabled="loading" @click="openUserPermsDrawer(u)">
+                          <Database class="h-3.5 w-3.5 mr-1" />
+                          {{ isZh ? "配置库权限" : "DB Grants" }}
+                        </Button>
                         <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" :disabled="loading" @click="resetPwdUserId = resetPwdUserId === u.id ? null : u.id">
                           <KeyRound class="h-3.5 w-3.5 mr-1" />
                           {{ isZh ? "重置密码" : "Reset Pwd" }}
@@ -1088,8 +1465,179 @@ async function handleChangeOwnPassword() {
                         </Button>
                       </td>
                     </tr>
+
+                    <!-- INLINE USER DATABASE PERMISSIONS DRAWER -->
+                    <tr v-if="managingPermsUserId === u.id && u.role === 'member'" class="border-b bg-muted/20">
+                      <td colspan="6" class="p-3.5">
+                        <div class="rounded-lg border bg-background p-3.5 space-y-3 shadow-xs">
+                          <div class="flex flex-wrap items-center justify-between gap-2 border-b pb-2.5">
+                            <div class="flex items-center gap-2 text-xs font-semibold">
+                              <Database class="h-4 w-4 text-primary" />
+                              <span>{{ isZh ? `管理用户 ${u.displayName || u.username} (@${u.username}) 的具体数据库与操作权限` : `Manage Database & Operation Permissions for @${u.username}` }}</span>
+                            </div>
+                            <div class="flex items-center gap-2">
+                              <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" @click="resetUserInlineGrantForm()">
+                                <Plus class="h-3.5 w-3.5 mr-1" />
+                                {{ isZh ? "新增一条库权限" : "New DB Rule" }}
+                              </Button>
+                              <Button size="sm" variant="ghost" class="h-7 px-2.5 text-xs" @click="jumpToGrantsTabForUser(u)">
+                                {{ isZh ? "在授权总表查看" : "View in Grants Tab" }}
+                              </Button>
+                              <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" @click="managingPermsUserId = null">
+                                {{ isZh ? "收起" : "Close" }}
+                              </Button>
+                            </div>
+                          </div>
+
+                          <div class="grid grid-cols-12 gap-3.5">
+                            <!-- Existing direct & inherited grants for this user -->
+                            <div class="col-span-5 space-y-2 border-r pr-3.5">
+                              <div class="text-xs font-medium text-muted-foreground">
+                                {{ isZh ? "已配置的直授数据库规则（点击可修改具体库与权限）" : "Direct Database Rules (click to adjust)" }}
+                              </div>
+                              <div v-if="directGrantsForUser(u.id).length === 0" class="rounded border border-dashed p-3 text-xs text-muted-foreground">
+                                {{ isZh ? "该用户暂无个人直授规则，请在右侧选择连接与具体数据库保存授权。" : "No direct rules yet. Add one on the right." }}
+                              </div>
+                              <div v-else class="space-y-1.5 max-h-60 overflow-auto">
+                                <div
+                                  v-for="dg in directGrantsForUser(u.id)"
+                                  :key="dg.id"
+                                  class="rounded-md border p-2.5 text-xs transition-colors cursor-pointer"
+                                  :class="userEditingGrantId === dg.id ? 'border-primary bg-primary/5 ring-1 ring-primary/20' : 'hover:bg-muted/40'"
+                                  @click="startEditUserInlineGrant(dg)"
+                                >
+                                  <div class="flex items-center justify-between gap-2">
+                                    <span class="font-semibold">{{ connectionLabel(dg.connectionId) }}</span>
+                                    <div class="flex items-center gap-1 shrink-0" @click.stop>
+                                      <Button size="sm" variant="ghost" class="h-6 px-1.5 text-[11px]" @click="startEditUserInlineGrant(dg)">
+                                        <Pencil class="h-3 w-3 mr-0.5" />
+                                        {{ isZh ? "调整" : "Edit" }}
+                                      </Button>
+                                      <Button size="sm" variant="ghost" class="h-6 px-1.5 text-[11px] text-destructive hover:text-destructive" @click="handleDeleteGrant(dg.id)">
+                                        {{ isZh ? "撤销" : "Revoke" }}
+                                      </Button>
+                                    </div>
+                                  </div>
+                                  <div class="mt-1 font-mono text-[11px] text-foreground/90">{{ isZh ? "数据库：" : "DBs: " }}{{ dg.allDatabases ? (isZh ? "全部数据库 (*)" : "All (*)") : dg.databases.join(", ") }}</div>
+                                  <div class="mt-1.5 flex flex-wrap gap-1">
+                                    <span v-for="perm in permLabels(dg.perms)" :key="perm" class="rounded bg-primary/10 text-primary px-1.5 py-0.5 text-[10px]">{{ perm }}</span>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div v-if="inheritedGroupGrantsForUser(u).length > 0" class="pt-2 space-y-1.5 border-t">
+                                <div class="text-xs font-medium text-muted-foreground">
+                                  {{ isZh ? "所属用户组继承权限（叠加生效）" : "Group-Inherited Grants (additive)" }}
+                                </div>
+                                <div v-for="ig in inheritedGroupGrantsForUser(u)" :key="`inh-${ig.groupName}-${ig.grant.id}`" class="rounded border bg-muted/30 px-2.5 py-1.5 text-[11px] space-y-0.5">
+                                  <div class="font-medium">[{{ ig.groupName }}] {{ connectionLabel(ig.grant.connectionId) }}</div>
+                                  <div class="font-mono text-muted-foreground">{{ ig.grant.allDatabases ? "*" : ig.grant.databases.join(", ") }} · {{ shortPermCodes(ig.grant.perms) }}</div>
+                                </div>
+                              </div>
+                            </div>
+
+                            <!-- Inline Grant Editor for this user -->
+                            <div class="col-span-7 space-y-3">
+                              <div class="flex items-center justify-between text-xs font-semibold">
+                                <span>{{ userEditingGrantId ? (isZh ? "正在调整选中的数据库授权规则" : "Adjusting Selected Database Rule") : isZh ? "为该用户新增数据库授权规则（同一连接可按不同库分别建规则）" : "Add New Database Rule for User" }}</span>
+                                <button v-if="userEditingGrantId" type="button" class="text-[11px] font-normal text-primary hover:underline" @click="resetUserInlineGrantForm(userGrantConnectionId)">
+                                  {{ isZh ? "切换为新增另一条库规则" : "Switch to New Rule" }}
+                                </button>
+                              </div>
+
+                              <div class="grid grid-cols-12 gap-3">
+                                <div class="col-span-6 space-y-1">
+                                  <label class="text-[11px] font-medium text-muted-foreground">{{ isZh ? "数据库连接" : "Database Connection" }}</label>
+                                  <select v-model="userGrantConnectionId" class="h-8 w-full rounded-md border border-input bg-background px-2 text-xs">
+                                    <option v-if="connections.length === 0" value="">{{ isZh ? "暂无连接，请先新建连接" : "No connections configured" }}</option>
+                                    <option v-for="conn in connections" :key="conn.id" :value="conn.id">{{ conn.name }} [{{ conn.dbType }}]</option>
+                                  </select>
+                                </div>
+                                <div class="col-span-6 flex items-end pb-1">
+                                  <label class="flex items-center gap-2 text-xs cursor-pointer">
+                                    <input v-model="userGrantAllDatabases" type="checkbox" class="rounded border-input" />
+                                    <span>{{ isZh ? "授权该连接下全部数据库 (*)" : "All databases on connection (*)" }}</span>
+                                  </label>
+                                </div>
+                              </div>
+
+                              <div v-if="!userGrantAllDatabases" class="space-y-2 rounded-md border bg-muted/15 p-2.5">
+                                <div class="flex items-center justify-between text-[11px]">
+                                  <span class="font-medium text-muted-foreground">{{ isZh ? "勾选具体数据库（或手动补充库名）" : "Select Specific Databases" }}</span>
+                                  <div class="flex items-center gap-2.5">
+                                    <button v-if="userGrantConnectionId" type="button" class="inline-flex items-center gap-1 text-primary hover:underline" :disabled="loadingDatabasesConnId === userGrantConnectionId" @click="loadConnectionDatabases(userGrantConnectionId, true)">
+                                      <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loadingDatabasesConnId === userGrantConnectionId }" />
+                                      {{ isZh ? "刷新库列表" : "Refresh" }}
+                                    </button>
+                                    <button v-if="userCandidateDbs.length > 0" type="button" class="text-primary hover:underline" @click="selectAllUserGrantCandidates">{{ isZh ? "全选" : "All" }}</button>
+                                    <button v-if="userGrantSelectedDbs.length > 0" type="button" class="text-muted-foreground hover:underline" @click="userGrantSelectedDbs = []">{{ isZh ? "清空" : "Clear" }}</button>
+                                  </div>
+                                </div>
+
+                                <div v-if="loadingDatabasesConnId === userGrantConnectionId" class="flex items-center gap-1.5 text-xs text-muted-foreground py-1">
+                                  <Loader2 class="h-3.5 w-3.5 animate-spin" />
+                                  <span>{{ isZh ? "正在读取该连接下的数据库..." : "Loading databases..." }}</span>
+                                </div>
+                                <div v-else-if="userCandidateDbs.length > 0" class="max-h-32 overflow-auto flex flex-wrap gap-1.5">
+                                  <label
+                                    v-for="dbName in userCandidateDbs"
+                                    :key="`u-db-${dbName}`"
+                                    class="inline-flex items-center gap-1.5 rounded border px-2 py-1 text-xs cursor-pointer transition-colors"
+                                    :class="userGrantSelectedDbs.includes(dbName) ? 'border-primary bg-primary/10 text-primary font-medium' : 'bg-background hover:bg-muted/50'"
+                                  >
+                                    <input type="checkbox" class="rounded border-input" :checked="userGrantSelectedDbs.includes(dbName)" @change="userGrantSelectedDbs = toggleArrayItem(userGrantSelectedDbs, dbName)" />
+                                    <span class="font-mono">{{ dbName }}</span>
+                                  </label>
+                                </div>
+
+                                <div class="flex items-center gap-1.5">
+                                  <Input v-model="userGrantCustomDbText" :placeholder="isZh ? '输入库名后回车或点添加（多个用逗号分隔）' : 'Type DB names (comma-separated) and press Enter'" class="h-7 text-xs flex-1 bg-background" @keydown.enter.prevent="appendUserGrantCustomDbs" />
+                                  <Button type="button" size="sm" variant="outline" class="h-7 px-2.5 text-xs shrink-0" :disabled="!userGrantCustomDbText.trim()" @click="appendUserGrantCustomDbs">
+                                    {{ isZh ? "添加" : "Add" }}
+                                  </Button>
+                                </div>
+                              </div>
+
+                              <div class="space-y-1.5">
+                                <label class="text-[11px] font-medium text-muted-foreground">{{ isZh ? "允许在该库范围执行的操作许可" : "Allowed Operations on Selected Databases" }}</label>
+                                <div class="flex flex-wrap gap-3 rounded-md border bg-muted/10 px-3 py-2 text-xs">
+                                  <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                                    <input v-model="userGrantPerms.canQuery" type="checkbox" class="rounded border-input" />
+                                    <span>{{ isZh ? "查询 (query)" : "Query" }}</span>
+                                  </label>
+                                  <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                                    <input v-model="userGrantPerms.canDml" type="checkbox" class="rounded border-input" />
+                                    <span>{{ isZh ? "变更 (dml)" : "DML" }}</span>
+                                  </label>
+                                  <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                                    <input v-model="userGrantPerms.canDdl" type="checkbox" class="rounded border-input" />
+                                    <span>{{ isZh ? "结构 (ddl)" : "DDL" }}</span>
+                                  </label>
+                                  <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                                    <input v-model="userGrantPerms.canExport" type="checkbox" class="rounded border-input" />
+                                    <span>{{ isZh ? "导出 (export)" : "Export" }}</span>
+                                  </label>
+                                  <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                                    <input v-model="userGrantPerms.canAdmin" type="checkbox" class="rounded border-input" />
+                                    <span>{{ isZh ? "高危运维 (admin)" : "Admin" }}</span>
+                                  </label>
+                                </div>
+                              </div>
+
+                              <div class="flex justify-end gap-2">
+                                <Button size="sm" class="h-8 px-4 text-xs" :disabled="loading || connections.length === 0" @click="handleSaveUserInlineGrant(u)">
+                                  <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin mr-1.5" />
+                                  {{ userEditingGrantId ? (isZh ? "保存数据库权限调整" : "Save Permission Changes") : isZh ? "新增该数据库权限" : "Add Database Permission" }}
+                                </Button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+
                     <tr v-if="resetPwdUserId === u.id" class="border-b bg-muted/30">
-                      <td colspan="5" class="px-3 py-2">
+                      <td colspan="6" class="px-3 py-2">
                         <div class="flex items-center gap-2">
                           <PasswordInput v-model="resetPwdValue" :placeholder="isZh ? '输入新密码 (至少 8 位)' : 'New password (min 8 chars)'" inputClass="h-7 text-xs w-56" />
                           <label class="flex items-center gap-1 text-xs">
@@ -1251,17 +1799,24 @@ async function handleChangeOwnPassword() {
               <table v-else class="w-full text-xs border rounded-md">
                 <thead class="bg-muted/80 border-b text-left text-muted-foreground">
                   <tr>
-                    <th class="px-3 py-2 font-medium">{{ isZh ? "连接 ID" : "Connection" }}</th>
-                    <th class="px-3 py-2 font-medium">{{ isZh ? "授权库范围" : "Databases" }}</th>
-                    <th class="px-3 py-2 font-medium">{{ isZh ? "允许操作" : "Allowed Actions" }}</th>
+                    <th class="px-3 py-2 font-medium">{{ isZh ? "连接" : "Connection" }}</th>
+                    <th class="px-3 py-2 font-medium">{{ isZh ? "授权库范围与操作许可" : "Database Scope & Allowed Actions" }}</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr v-for="acc in myGrants" :key="acc.connectionId" class="border-b last:border-b-0">
-                    <td class="px-3 py-2 font-mono">{{ connectionLabel(acc.connectionId) }}</td>
-                    <td class="px-3 py-2 font-mono">{{ acc.allDatabases ? "*" : acc.databases.join(", ") }}</td>
-                    <td class="px-3 py-2">
-                      <div class="flex flex-wrap gap-1">
+                    <td class="px-3 py-2 font-mono align-top">{{ connectionLabel(acc.connectionId) }}</td>
+                    <td class="px-3 py-2 space-y-1.5">
+                      <div v-if="acc.allDatabases" class="flex flex-wrap items-center gap-1">
+                        <span class="font-mono font-medium mr-1">* ({{ isZh ? "全部库" : "All DBs" }}):</span>
+                        <span v-for="perm in permLabels(acc.allDatabasesPerms ?? acc.perms)" :key="`all-${perm}`" class="rounded bg-primary/10 text-primary px-1.5 py-0.5 text-[11px]">{{ perm }}</span>
+                      </div>
+                      <div v-for="dbPerm in acc.databasePerms ?? []" :key="dbPerm.database" class="flex flex-wrap items-center gap-1">
+                        <span class="font-mono font-medium mr-1">{{ dbPerm.database }}:</span>
+                        <span v-for="perm in permLabels(dbPerm.perms)" :key="`${dbPerm.database}-${perm}`" class="rounded bg-primary/10 text-primary px-1.5 py-0.5 text-[11px]">{{ perm }}</span>
+                      </div>
+                      <div v-if="!acc.allDatabases && (!acc.databasePerms || acc.databasePerms.length === 0)" class="flex flex-wrap items-center gap-1">
+                        <span class="font-mono font-medium mr-1">{{ acc.databases.join(", ") }}:</span>
                         <span v-for="perm in permLabels(acc.perms)" :key="perm" class="rounded bg-primary/10 text-primary px-1.5 py-0.5 text-[11px]">{{ perm }}</span>
                       </div>
                     </td>

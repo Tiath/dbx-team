@@ -41,6 +41,13 @@ pub struct AdminConnectionSummary {
     pub database: Option<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionDatabasesResponse {
+    pub connection_id: String,
+    pub databases: Vec<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminResetPasswordRequest {
@@ -99,6 +106,68 @@ pub async fn list_connections_summary(
         })
         .collect();
     Ok(Json(out))
+}
+
+pub async fn list_connection_databases(
+    State(state): State<Arc<WebState>>,
+    Path(connection_id): Path<String>,
+) -> Result<Json<ConnectionDatabasesResponse>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    if !actor.role.is_admin() {
+        return Err(AppError::forbidden("Administrator role required"));
+    }
+
+    let stored = state
+        .app
+        .storage
+        .load_connections()
+        .await
+        .map_err(AppError::from)?
+        .into_iter()
+        .find(|c| c.id == connection_id)
+        .ok_or_else(|| AppError::not_found(format!("Connection '{connection_id}' not found")))?;
+
+    {
+        let mut runtime_configs = state.app.configs.write().await;
+        runtime_configs.entry(connection_id.clone()).or_insert_with(|| stored.clone());
+    }
+
+    use dbx_core::models::connection::DatabaseType;
+    let mut names: Vec<String> = match stored.db_type {
+        DatabaseType::Redis => dbx_core::redis_ops::redis_list_databases_core(&state.app, &connection_id)
+            .await
+            .map_err(AppError::from)?
+            .into_iter()
+            .map(|info| info.db.to_string())
+            .collect(),
+        DatabaseType::MongoDb
+        | DatabaseType::DynamoDb
+        | DatabaseType::Elasticsearch
+        | DatabaseType::Easysearch
+        | DatabaseType::Solr
+        | DatabaseType::CouchDb
+        | DatabaseType::Meilisearch => {
+            if !state.app.is_connection_open(&connection_id).await {
+                state.app.get_or_create_pool(&connection_id, None).await.map_err(AppError::from)?;
+            }
+            dbx_core::document_ops::list_databases_core(&state.app, &connection_id).await.map_err(AppError::from)?
+        }
+        _ => dbx_core::schema::list_databases_core(&state.app, &connection_id)
+            .await
+            .map_err(AppError::from)?
+            .into_iter()
+            .map(|info| info.name)
+            .collect(),
+    };
+
+    if let Some(configured_db) = stored.database.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(configured_db)) {
+            names.insert(0, configured_db.to_string());
+        }
+    }
+
+    Ok(Json(ConnectionDatabasesResponse { connection_id, databases: names }))
 }
 
 pub async fn list_users(State(state): State<Arc<WebState>>) -> Result<Json<Vec<TeamUser>>, AppError> {

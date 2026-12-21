@@ -58,6 +58,7 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
                 || path.starts_with("team/groups")
                 || path.starts_with("team/grants")
                 || path.starts_with("team/sessions")
+                || path.starts_with("team/connections/")
                 || path == "team/connections-summary" =>
             {
                 Some(RouteCapability::AdminOnly)
@@ -288,6 +289,7 @@ mod tests {
             (Method::GET, "update/check"),
             (Method::POST, "team/users"),
             (Method::POST, "team/grants"),
+            (Method::GET, "team/connections/conn-1/databases"),
         ];
         for (method, path) in admin_routes {
             let cap = classify_api_route(&method, path).expect(path);
