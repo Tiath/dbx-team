@@ -1,6 +1,6 @@
 // Copyright 2026 Tiath — DBX Team Edition
 // SPDX-License-Identifier: Apache-2.0
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -139,6 +139,13 @@ pub struct SaveConnectionGrantInput {
     pub perms: PermSet,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseScopedPerm {
+    pub database: String,
+    pub perms: PermSet,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffectiveConnectionAccess {
@@ -147,6 +154,10 @@ pub struct EffectiveConnectionAccess {
     pub all_databases: bool,
     pub databases: Vec<String>,
     pub perms: PermSet,
+    #[serde(default)]
+    pub all_databases_perms: PermSet,
+    #[serde(default)]
+    pub database_perms: Vec<DatabaseScopedPerm>,
 }
 
 impl EffectiveConnectionAccess {
@@ -157,6 +168,8 @@ impl EffectiveConnectionAccess {
             all_databases: false,
             databases: Vec::new(),
             perms: PermSet::none(),
+            all_databases_perms: PermSet::none(),
+            database_perms: Vec::new(),
         }
     }
 
@@ -167,6 +180,8 @@ impl EffectiveConnectionAccess {
             all_databases: true,
             databases: Vec::new(),
             perms: PermSet::full(),
+            all_databases_perms: PermSet::full(),
+            database_perms: Vec::new(),
         }
     }
 
@@ -188,8 +203,39 @@ impl EffectiveConnectionAccess {
         self.databases.iter().any(|allowed| allowed.eq_ignore_ascii_case(db))
     }
 
+    /// Resolve effective action permissions for a specific database on this connection,
+    /// combining any connection-wide (`*`) grant with grants targeting `database` specifically.
+    pub fn perms_for_database(&self, database: Option<&str>) -> PermSet {
+        if !self.allowed {
+            return PermSet::none();
+        }
+        let Some(db) = database.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.perms;
+        };
+        if matches!(db.to_ascii_lowercase().as_str(), "information_schema" | "pg_catalog") {
+            let mut catalog_perms = if self.all_databases { self.all_databases_perms } else { PermSet::none() };
+            catalog_perms.can_query |= self.perms.allows(OperationPerm::Query);
+            return catalog_perms;
+        }
+        let mut effective = if self.all_databases { self.all_databases_perms } else { PermSet::none() };
+        for item in &self.database_perms {
+            if item.database.eq_ignore_ascii_case(db) {
+                effective.merge(item.perms);
+            }
+        }
+        // Backward compatibility if an EffectiveConnectionAccess was constructed without populating database_perms
+        if !effective.any()
+            && self.database_perms.is_empty()
+            && !self.all_databases_perms.any()
+            && self.allows_database(Some(db))
+        {
+            return self.perms;
+        }
+        effective
+    }
+
     pub fn allows_operation(&self, database: Option<&str>, perm: OperationPerm) -> bool {
-        self.allows_database(database) && self.perms.allows(perm)
+        self.allows_database(database) && self.perms_for_database(database).allows(perm)
     }
 
     pub fn allows_listed_database(&self, database: &str) -> bool {
@@ -383,14 +429,23 @@ impl TeamIamStore {
                      can_admin INTEGER NOT NULL DEFAULT 0,
                      created_by TEXT NOT NULL DEFAULT '',
                      created_at INTEGER NOT NULL,
-                     updated_at INTEGER NOT NULL,
-                     UNIQUE (connection_id, subject_type, subject_id)
+                     updated_at INTEGER NOT NULL
                  );
 
                  CREATE INDEX IF NOT EXISTS idx_team_grants_subject
                      ON team_connection_grants(subject_type, subject_id);
                  CREATE INDEX IF NOT EXISTS idx_team_grants_conn
                      ON team_connection_grants(connection_id);
+
+                 CREATE TABLE IF NOT EXISTS team_user_saved_sql (
+                     id TEXT PRIMARY KEY,
+                     user_id TEXT NOT NULL REFERENCES team_users(id) ON DELETE CASCADE,
+                     name TEXT NOT NULL,
+                     sql_text TEXT NOT NULL,
+                     connection_id TEXT,
+                     database_name TEXT,
+                     updated_at INTEGER NOT NULL
+                 );
 
                  CREATE TABLE IF NOT EXISTS team_sessions (
                      token_hash TEXT PRIMARY KEY,
@@ -404,19 +459,10 @@ impl TeamIamStore {
                  );
 
                  CREATE INDEX IF NOT EXISTS idx_team_sessions_user
-                     ON team_sessions(user_id);
-
-                 CREATE TABLE IF NOT EXISTS team_user_saved_sql (
-                     id TEXT PRIMARY KEY,
-                     user_id TEXT NOT NULL REFERENCES team_users(id) ON DELETE CASCADE,
-                     name TEXT NOT NULL,
-                     sql_text TEXT NOT NULL,
-                     connection_id TEXT,
-                     database_name TEXT,
-                     updated_at INTEGER NOT NULL
-                 );",
+                     ON team_sessions(user_id);",
             )
-            .map_err(|e| format!("Failed to initialize IAM schema: {e}"))
+            .map_err(|e| format!("Failed to initialize IAM schema: {e}"))?;
+            migrate_legacy_grants_unique_constraint(conn)
         })?;
         Ok(Self { db })
     }
@@ -1312,26 +1358,46 @@ impl TeamIamStore {
         if !all_databases && databases.is_empty() {
             return Err("Select either all databases ('*') or at least one database name".to_string());
         }
+        let explicit_id = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let now = now_unix_secs();
         self.db.with_connection(|conn| {
-            let existing: Option<(String, i64)> = conn
-                .query_row(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+
+            let existing_by_id: Option<(String, i64)> = if let Some(ref edit_id) = explicit_id {
+                tx.query_row("SELECT id, created_at FROM team_connection_grants WHERE id = ?1", params![edit_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()
+                .map_err(|e| e.to_string())?
+            } else {
+                None
+            };
+
+            let target_row = if let Some(found) = existing_by_id {
+                Some(found)
+            } else {
+                tx.query_row(
                     "SELECT id, created_at FROM team_connection_grants
-                     WHERE connection_id = ?1 AND subject_type = ?2 AND subject_id = ?3",
-                    params![cid, input.subject_type.as_str(), sid],
+                     WHERE connection_id = ?1 AND subject_type = ?2 AND subject_id = ?3 AND db_scope_json = ?4",
+                    params![cid, input.subject_type.as_str(), sid, scope_json],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+            };
 
-            let (id, created_at) = match existing {
+            let (id, created_at) = match target_row {
                 Some((existing_id, created)) => {
-                    conn.execute(
+                    tx.execute(
                         "UPDATE team_connection_grants
-                         SET db_scope_json = ?1, can_query = ?2, can_dml = ?3, can_ddl = ?4, can_export = ?5,
-                             can_admin = ?6, updated_at = ?7
-                         WHERE id = ?8",
+                         SET connection_id = ?1, subject_type = ?2, subject_id = ?3, db_scope_json = ?4,
+                             can_query = ?5, can_dml = ?6, can_ddl = ?7, can_export = ?8, can_admin = ?9,
+                             updated_at = ?10
+                         WHERE id = ?11",
                         params![
+                            cid,
+                            input.subject_type.as_str(),
+                            sid,
                             scope_json,
                             i64::from(input.perms.can_query),
                             i64::from(input.perms.can_dml),
@@ -1343,12 +1409,19 @@ impl TeamIamStore {
                         ],
                     )
                     .map_err(|e| e.to_string())?;
+                    // Remove any duplicate row that collided on the exact same scope after an in-place edit
+                    tx.execute(
+                        "DELETE FROM team_connection_grants
+                         WHERE connection_id = ?1 AND subject_type = ?2 AND subject_id = ?3
+                           AND db_scope_json = ?4 AND id != ?5",
+                        params![cid, input.subject_type.as_str(), sid, scope_json, existing_id],
+                    )
+                    .map_err(|e| e.to_string())?;
                     (existing_id, created)
                 }
                 None => {
-                    let new_id =
-                        input.id.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| Uuid::new_v4().to_string());
-                    conn.execute(
+                    let new_id = explicit_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+                    tx.execute(
                         "INSERT INTO team_connection_grants
                          (id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
                           can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at)
@@ -1373,6 +1446,8 @@ impl TeamIamStore {
                     (new_id, now)
                 }
             };
+
+            tx.commit().map_err(|e| e.to_string())?;
 
             Ok(ConnectionGrant {
                 id,
@@ -1400,7 +1475,7 @@ impl TeamIamStore {
     }
 
     /// Resolve effective permissions for `(user_id, role)` on one connection by unioning direct user grants
-    /// and all grants assigned to groups the user belongs to.
+    /// and all grants assigned to groups the user belongs to, preserving per-database action permissions.
     pub fn effective_access(
         &self,
         user_id: &str,
@@ -1440,42 +1515,12 @@ impl TeamIamStore {
                 })
                 .map_err(|e| e.to_string())?;
 
-            let mut any_row = false;
-            let mut all_databases = false;
-            let mut db_set = BTreeSet::new();
-            let mut perms = PermSet::none();
-
+            let mut agg = ScopedAccessAccumulator::default();
             for row in rows {
                 let (scope_raw, p) = row.map_err(|e| e.to_string())?;
-                if !p.any() {
-                    continue;
-                }
-                any_row = true;
-                perms.merge(p);
-                let (is_all, dbs) = decode_db_scope(&scope_raw);
-                if is_all {
-                    all_databases = true;
-                } else {
-                    for db in dbs {
-                        db_set.insert(db);
-                    }
-                }
+                agg.ingest(&scope_raw, p);
             }
-
-            if !any_row {
-                return Ok(EffectiveConnectionAccess::denied(connection_id));
-            }
-            let databases: Vec<String> = if all_databases { Vec::new() } else { db_set.into_iter().collect() };
-            if !all_databases && databases.is_empty() {
-                return Ok(EffectiveConnectionAccess::denied(connection_id));
-            }
-            Ok(EffectiveConnectionAccess {
-                connection_id: connection_id.to_string(),
-                allowed: true,
-                all_databases,
-                databases,
-                perms,
-            })
+            Ok(agg.build(connection_id))
         })
     }
 
@@ -1515,43 +1560,137 @@ impl TeamIamStore {
                 })
                 .map_err(|e| e.to_string())?;
 
-            let mut acc: HashMap<String, (bool, BTreeSet<String>, PermSet)> = HashMap::new();
+            let mut acc: HashMap<String, ScopedAccessAccumulator> = HashMap::new();
             for row in rows {
                 let (cid, scope_raw, p) = row.map_err(|e| e.to_string())?;
-                if !p.any() {
-                    continue;
-                }
-                let entry = acc.entry(cid).or_insert_with(|| (false, BTreeSet::new(), PermSet::none()));
-                entry.2.merge(p);
-                let (is_all, dbs) = decode_db_scope(&scope_raw);
-                if is_all {
-                    entry.0 = true;
-                } else {
-                    for db in dbs {
-                        entry.1.insert(db);
-                    }
-                }
+                acc.entry(cid).or_default().ingest(&scope_raw, p);
             }
 
             let mut result = HashMap::new();
-            for (cid, (all_databases, db_set, perms)) in acc {
-                if !all_databases && db_set.is_empty() {
-                    continue;
+            for (cid, agg) in acc {
+                let built = agg.build(&cid);
+                if built.allowed {
+                    result.insert(cid, built);
                 }
-                result.insert(
-                    cid.clone(),
-                    EffectiveConnectionAccess {
-                        connection_id: cid,
-                        allowed: true,
-                        all_databases,
-                        databases: if all_databases { Vec::new() } else { db_set.into_iter().collect() },
-                        perms,
-                    },
-                );
             }
             Ok(result)
         })
     }
+}
+
+#[derive(Default)]
+struct ScopedAccessAccumulator {
+    any_row: bool,
+    all_databases: bool,
+    all_databases_perms: PermSet,
+    union_perms: PermSet,
+    per_db: BTreeMap<String, (String, PermSet)>,
+}
+
+impl ScopedAccessAccumulator {
+    fn ingest(&mut self, scope_raw: &str, p: PermSet) {
+        if !p.any() {
+            return;
+        }
+        let (is_all, dbs) = decode_db_scope(scope_raw);
+        if !is_all && dbs.is_empty() {
+            return;
+        }
+        self.any_row = true;
+        self.union_perms.merge(p);
+        if is_all {
+            self.all_databases = true;
+            self.all_databases_perms.merge(p);
+        } else {
+            for db in dbs {
+                let key = db.to_ascii_lowercase();
+                let entry = self.per_db.entry(key).or_insert_with(|| (db, PermSet::none()));
+                entry.1.merge(p);
+            }
+        }
+    }
+
+    fn build(self, connection_id: &str) -> EffectiveConnectionAccess {
+        if !self.any_row || (!self.all_databases && self.per_db.is_empty()) {
+            return EffectiveConnectionAccess::denied(connection_id);
+        }
+        let mut databases = Vec::new();
+        let mut database_perms = Vec::with_capacity(self.per_db.len());
+        for (_, (display_name, mut db_perm)) in self.per_db {
+            if self.all_databases {
+                db_perm.merge(self.all_databases_perms);
+            }
+            if !self.all_databases {
+                databases.push(display_name.clone());
+            }
+            database_perms.push(DatabaseScopedPerm { database: display_name, perms: db_perm });
+        }
+        EffectiveConnectionAccess {
+            connection_id: connection_id.to_string(),
+            allowed: true,
+            all_databases: self.all_databases,
+            databases,
+            perms: self.union_perms,
+            all_databases_perms: self.all_databases_perms,
+            database_perms,
+        }
+    }
+}
+
+fn migrate_legacy_grants_unique_constraint(conn: &rusqlite::Connection) -> Result<(), String> {
+    let table_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'team_connection_grants'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to inspect team_connection_grants schema: {e}"))?;
+
+    let Some(sql) = table_sql else {
+        return Ok(());
+    };
+    if !sql.to_ascii_uppercase().contains("UNIQUE") {
+        return Ok(());
+    }
+
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Failed to begin team_connection_grants migration transaction: {e}"))?;
+    tx.execute_batch(
+        "CREATE TABLE team_connection_grants_v2 (
+             id TEXT PRIMARY KEY,
+             tenant_id TEXT NOT NULL DEFAULT 'default',
+             connection_id TEXT NOT NULL,
+             subject_type TEXT NOT NULL,
+             subject_id TEXT NOT NULL,
+             db_scope_json TEXT NOT NULL,
+             can_query INTEGER NOT NULL DEFAULT 1,
+             can_dml INTEGER NOT NULL DEFAULT 0,
+             can_ddl INTEGER NOT NULL DEFAULT 0,
+             can_export INTEGER NOT NULL DEFAULT 0,
+             can_admin INTEGER NOT NULL DEFAULT 0,
+             created_by TEXT NOT NULL DEFAULT '',
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL
+         );
+         INSERT INTO team_connection_grants_v2 (
+             id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
+             can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at
+         )
+         SELECT
+             id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
+             can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at
+         FROM team_connection_grants;
+         DROP TABLE team_connection_grants;
+         ALTER TABLE team_connection_grants_v2 RENAME TO team_connection_grants;
+         CREATE INDEX IF NOT EXISTS idx_team_grants_subject
+             ON team_connection_grants(subject_type, subject_id);
+         CREATE INDEX IF NOT EXISTS idx_team_grants_conn
+             ON team_connection_grants(connection_id);",
+    )
+    .map_err(|e| format!("Failed to migrate team_connection_grants schema: {e}"))?;
+    tx.commit().map_err(|e| format!("Failed to commit team_connection_grants migration: {e}"))
 }
 
 fn load_user_group_ids_on_conn(conn: &rusqlite::Connection, user_id: &str) -> Result<Vec<String>, String> {

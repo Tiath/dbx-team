@@ -101,12 +101,24 @@ export interface SaveConnectionGrantInput {
   perms: PermSet;
 }
 
+export interface DatabaseScopedPerm {
+  database: string;
+  perms: PermSet;
+}
+
 export interface EffectiveConnectionAccess {
   connectionId: string;
   allowed: boolean;
   allDatabases: boolean;
   databases: string[];
   perms: PermSet;
+  allDatabasesPerms?: PermSet;
+  databasePerms?: DatabaseScopedPerm[];
+}
+
+export interface ConnectionDatabasesResponse {
+  connectionId: string;
+  databases: string[];
 }
 
 export interface TeamSessionInfo {
@@ -205,13 +217,14 @@ async function readErrorMessage(response: Response): Promise<string> {
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
   const response = await fetch(apiUrl(path), {
     credentials: "same-origin",
     ...init,
-    headers: {
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
-      ...(init?.headers ?? {}),
-    },
+    headers,
   });
   if (!response.ok) {
     throw new Error(await readErrorMessage(response));
@@ -229,6 +242,10 @@ export function fetchMyGrants(): Promise<EffectiveConnectionAccess[]> {
 
 export function fetchConnectionsSummary(): Promise<AdminConnectionSummary[]> {
   return requestJson<AdminConnectionSummary[]>("/api/team/connections-summary");
+}
+
+export function fetchConnectionDatabases(connectionId: string): Promise<ConnectionDatabasesResponse> {
+  return requestJson<ConnectionDatabasesResponse>(`/api/team/connections/${encodeURIComponent(connectionId)}/databases`);
 }
 
 export function fetchTeamUsers(): Promise<TeamUser[]> {

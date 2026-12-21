@@ -70,6 +70,7 @@ pub fn add_team_routes(router: Router<Arc<WebState>>) -> Router<Arc<WebState>> {
         .route("/team/me", get(routes::get_me))
         .route("/team/my-grants", get(routes::get_my_grants))
         .route("/team/connections-summary", get(routes::list_connections_summary))
+        .route("/team/connections/{connection_id}/databases", get(routes::list_connection_databases))
         .route("/team/users", get(routes::list_users).post(routes::create_user))
         .route("/team/users/{user_id}", put(routes::update_user).delete(routes::delete_user))
         .route("/team/users/{user_id}/password", post(routes::reset_user_password))
@@ -156,6 +157,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(create_member.status(), StatusCode::OK);
+        let alice_json: serde_json::Value = create_member.json().await.unwrap();
+        let alice_id = alice_json["id"].as_str().unwrap().to_string();
+
+        // Admin configures two per-database grants for alice on the same connection and later adjusts one in place
+        let grant1_resp = client
+            .post(format!("http://{addr}/api/team/grants"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "connectionId": "conn-mysql",
+                "subjectType": "user",
+                "subjectId": alice_id,
+                "allDatabases": false,
+                "databases": ["orders"],
+                "perms": { "canQuery": true, "canDml": false, "canDdl": false, "canExport": false, "canAdmin": false }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(grant1_resp.status(), StatusCode::OK);
+        let grant1_json: serde_json::Value = grant1_resp.json().await.unwrap();
+        let grant1_id = grant1_json["id"].as_str().unwrap().to_string();
+
+        let grant2_resp = client
+            .post(format!("http://{addr}/api/team/grants"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "connectionId": "conn-mysql",
+                "subjectType": "user",
+                "subjectId": alice_id,
+                "allDatabases": false,
+                "databases": ["sandbox"],
+                "perms": { "canQuery": true, "canDml": true, "canDdl": false, "canExport": false, "canAdmin": false }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(grant2_resp.status(), StatusCode::OK);
+
+        // Adjust grant1 in place to include `analytics` and `canExport: true`
+        let edit_grant1 = client
+            .post(format!("http://{addr}/api/team/grants"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "id": grant1_id,
+                "connectionId": "conn-mysql",
+                "subjectType": "user",
+                "subjectId": alice_id,
+                "allDatabases": false,
+                "databases": ["orders", "analytics"],
+                "perms": { "canQuery": true, "canDml": false, "canDdl": false, "canExport": true, "canAdmin": false }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(edit_grant1.status(), StatusCode::OK);
 
         let create_auditor = client
             .post(format!("http://{addr}/api/team/users"))
@@ -197,6 +253,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(member_verify_audit.status(), StatusCode::FORBIDDEN);
+
+        let member_conn_dbs = client
+            .get(format!("http://{addr}/api/team/connections/conn-mysql/databases"))
+            .header(header::COOKIE, &member_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member_conn_dbs.status(), StatusCode::FORBIDDEN);
+
+        let my_grants_resp = client
+            .get(format!("http://{addr}/api/team/my-grants"))
+            .header(header::COOKIE, &member_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(my_grants_resp.status(), StatusCode::OK);
+        let my_grants_json: serde_json::Value = my_grants_resp.json().await.unwrap();
+        assert_eq!(my_grants_json.as_array().unwrap().len(), 1);
+        assert_eq!(my_grants_json[0]["databasePerms"].as_array().unwrap().len(), 3);
 
         // 5. Auditor logs in: cannot execute DB queries, CAN verify audit chain and query all audit events
         let auditor_login = client

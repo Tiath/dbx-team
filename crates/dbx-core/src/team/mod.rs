@@ -18,7 +18,7 @@ pub use classifier::{
     redact_sensitive_statement, ClassifiedOperation,
 };
 pub use iam::{
-    AuthFailure, ConnectionGrant, CreateTeamUserInput, EffectiveConnectionAccess, GrantSubjectType,
+    AuthFailure, ConnectionGrant, CreateTeamUserInput, DatabaseScopedPerm, EffectiveConnectionAccess, GrantSubjectType,
     SaveConnectionGrantInput, SaveTeamGroupInput, TeamGroup, TeamIamStore, TeamSessionInfo, TeamUser,
     UpdateTeamUserInput,
 };

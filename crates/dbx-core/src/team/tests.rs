@@ -307,3 +307,253 @@ async fn iam_group_grants_db_scope_and_fail_closed_audit_gateway_work_end_to_end
     assert!(verify_after.valid);
     assert_eq!(verify_after.checked_count, 5);
 }
+
+#[tokio::test]
+async fn per_database_differentiated_grants_and_in_place_adjustment_enforce_exact_db_boundaries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runtime = Arc::new(
+        TeamRuntime::open(TeamRuntimeConfig {
+            iam_db_path: dir.path().join("team.db"),
+            audit_db_path: dir.path().join("audit.db"),
+            audit_metadata: false,
+            session_ttl_secs: 3600,
+            session_idle_secs: 1800,
+        })
+        .await
+        .expect("open team runtime"),
+    );
+
+    runtime.iam.bootstrap_admin("admin", "AdminPass#2026").expect("bootstrap admin");
+    let charlie = runtime
+        .iam
+        .create_user(CreateTeamUserInput {
+            username: "charlie".to_string(),
+            display_name: Some("Charlie Dev".to_string()),
+            password: "CharliePass#1".to_string(),
+            role: TeamRole::Member,
+            enabled: true,
+            must_change_password: false,
+            group_ids: Vec::new(),
+        })
+        .expect("create charlie");
+
+    // Rule 1 on sr-prod: read-only (`query`) on `orders`
+    let rule_orders = runtime
+        .iam
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "sr-prod".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: charlie.id.clone(),
+                all_databases: false,
+                databases: vec!["orders".to_string()],
+                perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+            },
+            "admin",
+        )
+        .expect("grant orders query");
+
+    // Rule 2 on the SAME connection sr-prod: read-write (`query + dml`) on `sandbox`
+    let rule_sandbox = runtime
+        .iam
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "sr-prod".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: charlie.id.clone(),
+                all_databases: false,
+                databases: vec!["sandbox".to_string()],
+                perms: PermSet { can_query: true, can_dml: true, can_ddl: false, can_export: false, can_admin: false },
+            },
+            "admin",
+        )
+        .expect("grant sandbox query+dml");
+
+    assert_ne!(rule_orders.id, rule_sandbox.id);
+    let grants = runtime.iam.list_grants(Some("sr-prod")).expect("list grants");
+    assert_eq!(grants.len(), 2);
+
+    let charlie_principal = Arc::new(Principal {
+        user_id: charlie.id.clone(),
+        username: charlie.username.clone(),
+        display_name: charlie.display_name.clone(),
+        role: charlie.role,
+        session_id: "charlie-sess".to_string(),
+        client_ip: Some("10.10.2.8".to_string()),
+        user_agent: None,
+        is_system: false,
+    });
+    let sr_cfg = sample_starrocks_config();
+
+    with_principal(charlie_principal.clone(), async {
+        // SELECT on `orders` is allowed
+        let t1 = runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "orders",
+                None,
+                "SELECT * FROM t_orders",
+                "editor",
+                "user",
+                None,
+            )
+            .expect("select on orders allowed");
+        runtime.finish_ticket(
+            t1,
+            AuditFinishInput {
+                status: AuditStatus::Ok,
+                error_message: None,
+                affected_rows: None,
+                returned_rows: Some(5),
+                duration_ms_override: Some(3),
+            },
+        );
+
+        // DML on `orders` MUST be denied even though user has DML on `sandbox` on the same connection
+        let err_orders_dml = runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "orders",
+                None,
+                "DELETE FROM t_orders WHERE id = 1",
+                "editor",
+                "user",
+                None,
+            )
+            .expect_err("dml on orders must be denied");
+        assert!(err_orders_dml.contains("orders"));
+
+        // DML on `sandbox` is allowed
+        let t2 = runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "sandbox",
+                None,
+                "DELETE FROM scratch WHERE id = 1",
+                "editor",
+                "user",
+                None,
+            )
+            .expect("dml on sandbox allowed");
+        runtime.finish_ticket(
+            t2,
+            AuditFinishInput {
+                status: AuditStatus::Ok,
+                error_message: None,
+                affected_rows: Some(1),
+                returned_rows: None,
+                duration_ms_override: Some(4),
+            },
+        );
+
+        // Cross-DB DML referencing `orders.t_orders` while connected to `sandbox` MUST be denied
+        let err_cross_dml = runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "sandbox",
+                None,
+                "DELETE FROM orders.t_orders WHERE id = 1",
+                "editor",
+                "user",
+                None,
+            )
+            .expect_err("cross-db dml into read-only orders must be denied");
+        assert!(err_cross_dml.contains("orders"));
+    })
+    .await;
+
+    // Now adjust Rule 1 in-place by ID: add `analytics` database and enable `export`
+    let adjusted = runtime
+        .iam
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: Some(rule_orders.id.clone()),
+                connection_id: "sr-prod".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: charlie.id.clone(),
+                all_databases: false,
+                databases: vec!["orders".to_string(), "analytics".to_string()],
+                perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: true, can_admin: false },
+            },
+            "admin",
+        )
+        .expect("in-place adjust rule_orders");
+    assert_eq!(adjusted.id, rule_orders.id);
+    assert_eq!(runtime.iam.list_grants(Some("sr-prod")).expect("list after edit").len(), 2);
+
+    with_principal(charlie_principal, async {
+        runtime
+            .authorize_and_record_export("sr-prod", Some(&sr_cfg), Some("analytics"), "CSV", "EXPORT analytics")
+            .expect("export on newly added analytics db allowed");
+        let export_denied_sandbox = runtime
+            .authorize_and_record_export("sr-prod", Some(&sr_cfg), Some("sandbox"), "CSV", "EXPORT sandbox")
+            .expect_err("export on sandbox without export perm must still be denied");
+        assert!(export_denied_sandbox.contains("sandbox"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn legacy_unique_grants_table_migrates_seamlessly_preserving_existing_rows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let iam_path = dir.path().join("legacy_team.db");
+    {
+        let conn = rusqlite::Connection::open(&iam_path).expect("open legacy sqlite");
+        conn.execute_batch(
+            "CREATE TABLE team_connection_grants (
+                 id TEXT PRIMARY KEY,
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 connection_id TEXT NOT NULL,
+                 subject_type TEXT NOT NULL,
+                 subject_id TEXT NOT NULL,
+                 db_scope_json TEXT NOT NULL,
+                 can_query INTEGER NOT NULL DEFAULT 1,
+                 can_dml INTEGER NOT NULL DEFAULT 0,
+                 can_ddl INTEGER NOT NULL DEFAULT 0,
+                 can_export INTEGER NOT NULL DEFAULT 0,
+                 can_admin INTEGER NOT NULL DEFAULT 0,
+                 created_by TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 UNIQUE (connection_id, subject_type, subject_id)
+             );
+             INSERT INTO team_connection_grants (
+                 id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
+                 can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at
+             ) VALUES (
+                 'legacy-g1', 'default', 'mysql-1', 'user', 'u-1', '[\"db_a\"]',
+                 1, 0, 0, 0, 0, 'admin', 1700000000, 1700000000
+             );",
+        )
+        .expect("seed legacy schema");
+    }
+
+    let store = super::iam::TeamIamStore::open(&iam_path).await.expect("open and migrate TeamIamStore");
+    let after_open = store.list_grants(Some("mysql-1")).expect("list migrated grants");
+    assert_eq!(after_open.len(), 1);
+    assert_eq!(after_open[0].id, "legacy-g1");
+    assert_eq!(after_open[0].databases, vec!["db_a".to_string()]);
+
+    // Adding a second rule on the same connection for `db_b` with DML now succeeds without UNIQUE violation
+    store
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "mysql-1".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: "u-1".to_string(),
+                all_databases: false,
+                databases: vec!["db_b".to_string()],
+                perms: PermSet { can_query: true, can_dml: true, can_ddl: false, can_export: false, can_admin: false },
+            },
+            "admin",
+        )
+        .expect("insert second per-db rule after migration");
+    assert_eq!(store.list_grants(Some("mysql-1")).expect("list two rules").len(), 2);
+}
