@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 //! Public connection configs contain references, never saved credential values.
 use std::collections::HashMap;
 

@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 import { sqlDiagnosticsPolicy, sqlDiagnosticsModeForSwitch } from "@/lib/settings/sqlSemanticDiagnostics";
 import { normalizeUpdateDownloadSource } from "@/lib/updates/downloadSource";
 import { DEFAULT_TOOLBAR_ITEM_ORDER, normalizePinnedToolbarMenuItems, normalizeToolbarItemOrder, type ToolbarItemKey, type ToolbarMenuItemKey } from "@/lib/settings/toolbarCustomization";
@@ -2887,6 +2888,7 @@ export interface SettingsNavigationRequest {
 
 export const useSettingsStore = defineStore("settings", () => {
   const settingsPageActive = ref(false);
+  const isTeamMode = ref(false);
   const canManageServerAdmin = ref(true);
   const settingsNavigationRequest = ref<SettingsNavigationRequest | null>(null);
   const activeModel = ref<{ configId: string; modelId: string } | null>(null);
@@ -4046,6 +4048,7 @@ export const useSettingsStore = defineStore("settings", () => {
 
   return {
     settingsPageActive,
+    isTeamMode,
     canManageServerAdmin,
     settingsNavigationRequest,
     requestSettingsNavigation,

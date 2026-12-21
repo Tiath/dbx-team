@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 import { apiUrl } from "@/lib/common/webPath";
 
 export type TeamRole = "admin" | "auditor" | "member";

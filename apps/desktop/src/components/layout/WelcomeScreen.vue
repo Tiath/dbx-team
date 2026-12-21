@@ -1,4 +1,5 @@
 <script setup lang="ts">
+// Modified by Tiath for DBX Team Edition
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 import { ArrowRight, Code2, Database, DatabaseZap, Download, FilePlus2, History, Plus, Search, Settings2, ShieldCheck, Sparkles, Table2 } from "@lucide/vue";

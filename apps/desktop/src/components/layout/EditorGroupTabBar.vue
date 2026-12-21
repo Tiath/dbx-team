@@ -1,4 +1,5 @@
 <script lang="ts">
+// Modified by Tiath for DBX Team Edition
 import { reactive } from "vue";
 
 /**

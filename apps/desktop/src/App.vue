@@ -1,4 +1,5 @@
 <script setup lang="ts">
+// Modified by Tiath for DBX Team Edition
 import { blockingDesktopAiRunsForUpdate } from "@/lib/ai/desktopAiRunRegistry";
 import { setupUpdatePreparation, prepareUpdateWithDraftRecovery, isUpdatePreparationActive, UpdatePreparationError } from "@/lib/app/updatePreparation";
 import { describeConfigUpdateBlock, type UpdateBlockingConfigState, type UpdateConfigTranslator } from "@/lib/app/updatePreparationSurfaces";
@@ -516,8 +517,9 @@ const teamManagementActive = ref(false);
 const canManageConnections = computed(() => !teamMode.value || teamUser.value?.role === "admin");
 const ADMIN_ONLY_SETTINGS_TABS = new Set(["backups", "tunnels", "sync", "ai", "mcp", "updates", "security"]);
 watch(
-  canManageConnections,
-  (allowed) => {
+  [teamMode, canManageConnections],
+  ([teamActive, allowed]) => {
+    settingsStore.isTeamMode = teamActive;
     settingsStore.canManageServerAdmin = allowed;
     if (!allowed) {
       if (driverStoreTabOpen.value) closeDriverStorePage();
@@ -4367,7 +4369,7 @@ function changeActiveSchema(tabId: string, schema: string | undefined) {
 }
 
 function openGitHub() {
-  openUrl("https://github.com/t8y2/dbx");
+  openUrl(teamMode.value ? "https://github.com/Tiath/dbx-team" : "https://github.com/t8y2/dbx");
 }
 function openMcpGuide() {
   openUrl("https://dbxio.com/cn/docs/mcp");

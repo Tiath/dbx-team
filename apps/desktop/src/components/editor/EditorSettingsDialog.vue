@@ -1,4 +1,5 @@
 <script setup lang="ts">
+// Modified by Tiath for DBX Team Edition
 import { sqlDiagnosticsPolicy, sqlDiagnosticsModeForSwitch } from "@/lib/settings/sqlSemanticDiagnostics";
 import ToolbarSettingsList from "@/components/editor/ToolbarSettingsList.vue";
 import { TOOLBAR_SETTINGS_GROUPS, toolbarGroupOrder, replaceToolbarItemOrder, mergeToolbarItemOrder, type ToolbarSettingsGroup, type ToolbarItemKey, type ToolbarMenuItemKey } from "@/lib/settings/toolbarCustomization";
@@ -1234,6 +1235,8 @@ function toggleToolbarMenuPin(key: ToolbarMenuItemKey) {
 const ADMIN_ONLY_SETTINGS_CATEGORIES = new Set<string>(["backups", "tunnels", "sync", "ai", "mcp", "updates", "security"]);
 const ADMIN_ONLY_TOOLBAR_KEYS = new Set<ToolbarItemKey>(["newConnection", "driverManager", "pluginCenter", "databaseBackups", "mcpSettings", "checkUpdates", "immediateSync"]);
 const canManageServerSettings = computed(() => settingsStore.canManageServerAdmin);
+const openSourceRepoUrl = computed(() => (settingsStore.isTeamMode ? "https://github.com/Tiath/dbx-team" : "https://github.com/t8y2/dbx"));
+const openSourceRepoLabel = computed(() => (settingsStore.isTeamMode ? "github.com/Tiath/dbx-team" : "github.com/t8y2/dbx"));
 function resolveAllowedSettingsCategory(tab?: string): SettingsCategory {
   const resolved = resolveSettingsCategory(tab);
   return !canManageServerSettings.value && ADMIN_ONLY_SETTINGS_CATEGORIES.has(resolved) ? "appearance" : resolved;
@@ -15371,13 +15374,13 @@ LIMIT 100;</pre>
                   </div>
                   <div class="mt-1 text-sm text-primary">applink.feishu.cn</div>
                 </button>
-                <button type="button" class="rounded-lg border p-4 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="openExternalUrl('https://github.com/t8y2/dbx')">
+                <button type="button" class="rounded-lg border p-4 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="openExternalUrl(openSourceRepoUrl)">
                   <div class="flex items-center gap-2 text-sm font-medium">
                     <img src="https://cdn.simpleicons.org/github/181717" alt="GitHub" class="h-7 w-7 rounded-md bg-white p-1" />
                     {{ t("settings.openSource") }}
                     <ExternalLink class="ml-auto h-3.5 w-3.5 text-muted-foreground" />
                   </div>
-                  <div class="mt-1 text-sm text-primary">github.com/t8y2/dbx</div>
+                  <div class="mt-1 text-sm text-primary">{{ openSourceRepoLabel }}</div>
                 </button>
                 <button type="button" class="rounded-lg border p-4 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="openExternalUrl('https://dbxio.com')">
                   <div class="flex items-center gap-2 text-sm font-medium">

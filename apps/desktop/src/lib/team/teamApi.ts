@@ -1,3 +1,5 @@
+// Copyright 2026 Tiath — DBX Team Edition
+// SPDX-License-Identifier: Apache-2.0
 import { apiUrl } from "@/lib/common/webPath";
 import type { TeamRole } from "@/lib/startup/startupAuthentication";
 

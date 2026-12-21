@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+# Modified by Tiath for DBX Team Edition
 
 # Stage 1: Build frontend (native, no emulation)
 FROM --platform=$BUILDPLATFORM node:22-slim AS frontend
@@ -129,11 +130,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libfreetype6 \
     libssl3 \
     openjdk-17-jre-headless \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /app/data /app/audit /app/backups /app/static
 COPY --from=backend /out/${TARGETPLATFORM}/dbx-web /usr/local/bin/
 COPY --from=frontend /app/dist /app/static
+ARG DBX_TEAM_VERSION=0.6.83-team.1
+ENV DBX_TEAM_MODE=1
+ENV DBX_TEAM_VERSION=${DBX_TEAM_VERSION}
 ENV DBX_STATIC_DIR=/app/static
 ENV DBX_DATA_DIR=/app/data
+ENV DBX_AUDIT_DIR=/app/audit
 ENV DBX_BACKUP_ROOT=/app/backups
 ENV DBX_JAVA_BIN=/usr/bin/java
 EXPOSE 4224

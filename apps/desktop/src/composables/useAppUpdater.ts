@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 import { computed, ref, watch, onScopeDispose } from "vue";
 import { useI18n } from "vue-i18n";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
@@ -178,7 +179,18 @@ export function tagVersion(version: string): string {
   return trimmed.startsWith("v") ? trimmed : `v${trimmed}`;
 }
 
+const TEAM_EDITION_RELEASES_BASE = "https://github.com/Tiath/dbx-team/releases";
+
 export function resolveUpdateReleaseUrl(info: api.UpdateInfo | null, source: unknown, fallbackUrl: string): string {
+  if (info?.release_url?.includes("/dbx-team/")) {
+    return info.release_url;
+  }
+  if (fallbackUrl.includes("/dbx-team/")) {
+    if (info?.release_tag || info?.latest_version) {
+      return `${TEAM_EDITION_RELEASES_BASE}/tag/${encodeURIComponent(tagVersion(info.release_tag || info.latest_version))}`;
+    }
+    return info?.release_url || fallbackUrl;
+  }
   const normalizedSource = normalizeUpdateDownloadSource(source);
   // The user can switch sources while an update is cached.
   if (info?.release_tag || info?.latest_version) {
@@ -196,6 +208,9 @@ export function resolveUpdateReleaseUrl(info: api.UpdateInfo | null, source: unk
  */
 export function resolveReleaseTagUrl(tag: string, source: unknown): string {
   const normalizedTag = tagVersion(tag);
+  if (/-team\./i.test(normalizedTag)) {
+    return `${TEAM_EDITION_RELEASES_BASE}/tag/${encodeURIComponent(normalizedTag)}`;
+  }
   if (normalizeUpdateDownloadSource(source) === "cnb") {
     return `https://cnb.cool/dbxio.com/dbx/-/releases/tag/${encodeURIComponent(normalizedTag)}`;
   }
@@ -331,8 +346,11 @@ export function useAppUpdater(options: UseAppUpdaterOptions = {}) {
     if (isTauriRuntime()) void import("@tauri-apps/plugin-shell").then(({ open }) => open(url));
     else window.open(url, "_blank", "noopener,noreferrer");
   }
+  function resolveLatestReleaseFallbackUrl(): string {
+    return settingsStore.isTeamMode ? `${TEAM_EDITION_RELEASES_BASE}/latest` : latestReleaseUrl;
+  }
   function openLatestRelease() {
-    openUrl(resolveUpdateReleaseUrl(updateInfo.value, settingsStore.editorSettings.updateDownloadSource, latestReleaseUrl));
+    openUrl(resolveUpdateReleaseUrl(updateInfo.value, settingsStore.editorSettings.updateDownloadSource, resolveLatestReleaseFallbackUrl()));
   }
   function formatUpdateError(message: string): string {
     const lower = message.toLowerCase();
@@ -370,7 +388,7 @@ export function useAppUpdater(options: UseAppUpdaterOptions = {}) {
   }
   async function checkUpdates(checkOptions: CheckUpdatesOptions = {}) {
     if (updaterDisabled || disposed || isIgnoringUpdate.value) return;
-    if (checkOptions.silent && !updateEntryVisible.value) return;
+    if (checkOptions.silent && (!updateEntryVisible.value || settingsStore.isTeamMode)) return;
     if (shouldOpenUpdateDialog(checkOptions)) showUpdateDialog.value = true;
     // A downloaded-but-uninstalled update keeps the app in the ready phase; checks
     // continue so a newer release can replace the cached package.

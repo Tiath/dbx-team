@@ -1,0 +1,453 @@
+# Copyright 2026 Tiath — DBX Team Edition
+# SPDX-License-Identifier: Apache-2.0
+# Multi-arch (--release) container & standalone Linux release workflow for Tiath/dbx-team.
+#
+# Production release pipeline for DBX Team Edition:
+# 1. Compiles dbx-web with `--release` (LTO + strip + opt-level="s") and embedded frontend assets
+# 2. Cross-builds native linux/amd64 (x86_64) and linux/arm64 (aarch64) binaries & standalone tarballs
+# 3. Publishes multi-arch OCI container manifest to GHCR (and optional Docker Hub)
+# 4. Attaches version-pinned docker-compose.yml, Linux tarballs, and SHA256SUMS to GitHub Releases
+
+name: DBX Team Release (Multi-Arch & GitHub Release)
+
+on:
+  push:
+    tags:
+      - "v*-team.*"
+      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Semantic release tag (e.g. v0.6.83-team.1)"
+        required: true
+        default: "v0.6.83-team.1"
+        type: string
+      publish_github_release:
+        description: "Create/update GitHub Release with tarballs, docker-compose.yml, and SHA256SUMS"
+        required: false
+        default: true
+        type: boolean
+      push_latest_tag:
+        description: "Also tag multi-arch container image as :latest"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: team-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  prepare:
+    name: Resolve Release Version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      push_latest: ${{ steps.meta.outputs.push_latest }}
+      publish_release: ${{ steps.meta.outputs.publish_release }}
+    steps:
+      - name: Compute release tag and version
+        id: meta
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            raw_tag="${{ inputs.release_tag }}"
+            publish_release="${{ inputs.publish_github_release == true && 'true' || 'false' }}"
+            want_latest="${{ inputs.push_latest_tag == true && 'true' || 'false' }}"
+          else
+            raw_tag="${GITHUB_REF_NAME}"
+            publish_release="true"
+            want_latest="true"
+          fi
+
+          raw_tag="${raw_tag#refs/tags/}"
+          if [[ "$raw_tag" != v* ]]; then
+            raw_tag="v${raw_tag}"
+          fi
+          version="${raw_tag#v}"
+
+          # Pre-release tags (-beta.*, -rc.*, -alpha.*) do not overwrite :latest automatically on tag push
+          if [[ "${{ github.event_name }}" != "workflow_dispatch" && "$version" =~ -(alpha|beta|rc)\. ]]; then
+            want_latest="false"
+          fi
+
+          echo "tag=${raw_tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "push_latest=${want_latest}" >> "$GITHUB_OUTPUT"
+          echo "publish_release=${publish_release}" >> "$GITHUB_OUTPUT"
+          echo "Resolved DBX Team Release => tag=${raw_tag}, version=${version}, push_latest=${want_latest}, publish_release=${publish_release}"
+
+  frontend-release:
+    name: Build Production Frontend Bundle
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      NPM_CONFIG_LOGLEVEL: error
+      NODE_OPTIONS: --max-old-space-size=8192
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10.34.7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22.23.4
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm --filter dbx... install --frozen-lockfile
+
+      - name: Check generated connection types & typecheck
+        run: |
+          pnpm check:connection-types
+          pnpm exec vue-tsc --noEmit --project apps/desktop/tsconfig.json
+
+      - name: Build production frontend dist
+        run: pnpm build
+
+      - name: Upload production frontend dist
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-frontend-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
+  rust-release:
+    name: Release Compile (${{ matrix.arch }})
+    needs:
+      - prepare
+      - frontend-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            archive_arch: x86_64
+            rust_target: x86_64-unknown-linux-gnu
+          - arch: arm64
+            archive_arch: aarch64
+            rust_target: aarch64-unknown-linux-gnu
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_IDLE_TIMEOUT: "0"
+      DBX_TEAM_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download built frontend dist for embed-static
+        uses: actions/download-artifact@v8
+        with:
+          name: release-frontend-dist
+          path: dist
+
+      - name: Setup Rust toolchain (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install native build & cross-compile toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            mold perl pkg-config python3-pip
+          pip3 install --break-system-packages ziglang cargo-zigbuild
+
+      - name: Setup sccache compiler cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: "v0.16.0"
+
+      - name: Rust cargo registry cache
+        uses: swatinem/rust-cache@v2
+        with:
+          prefix-key: v2-team-release-reg
+          workspaces: "./ -> target"
+          shared-key: team-release-${{ matrix.rust_target }}
+          cache-targets: false
+          cache-on-failure: true
+
+      - name: Run Team IAM & Fail-Closed Audit test suite (amd64 gate)
+        if: matrix.arch == 'amd64'
+        run: |
+          mold -run cargo test --locked -p dbx-core \
+            --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher" \
+            --lib team::
+          mold -run cargo test --locked -p dbx-web \
+            --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher" \
+            --bin dbx-web team::
+
+      - name: Build optimized --release dbx-web binary (${{ matrix.rust_target }})
+        run: |
+          cargo zigbuild --release --locked -p dbx-web \
+            --target "${{ matrix.rust_target }}" \
+            --no-default-features \
+            --features "embed-static,duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher"
+          ls -lh "target/${{ matrix.rust_target }}/release/dbx-web"
+
+      - name: Package standalone Linux release tarball (${{ matrix.archive_arch }})
+        run: |
+          set -euo pipefail
+          tag="${{ needs.prepare.outputs.tag }}"
+          pkg_name="dbx-team-${tag}-linux-${{ matrix.archive_arch }}"
+          pkg_dir="release-out/${pkg_name}"
+          mkdir -p "${pkg_dir}/bin" "${pkg_dir}/data" "${pkg_dir}/audit" "${pkg_dir}/backups"
+
+          cp "target/${{ matrix.rust_target }}/release/dbx-web" "${pkg_dir}/bin/dbx-web"
+          chmod 0755 "${pkg_dir}/bin/dbx-web"
+          cp LICENSE NOTICE README.md README.zh-CN.md "${pkg_dir}/"
+
+          cat > "${pkg_dir}/dbx-team" <<'LAUNCHER'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          SOURCE="${BASH_SOURCE[0]}"
+          while [[ -h "$SOURCE" ]]; do
+            DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+            SOURCE="$(readlink "$SOURCE")"
+            [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+          done
+          ROOT="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+          export DBX_TEAM_MODE="${DBX_TEAM_MODE:-1}"
+          export DBX_DATA_DIR="${DBX_DATA_DIR:-$ROOT/data}"
+          export DBX_AUDIT_DIR="${DBX_AUDIT_DIR:-$ROOT/audit}"
+          export DBX_BACKUP_ROOT="${DBX_BACKUP_ROOT:-$ROOT/backups}"
+          port="${DBX_PORT:-4224}"
+          printf 'DBX Team Edition listening on http://0.0.0.0:%s (DBX_TEAM_MODE=%s)\n' "$port" "$DBX_TEAM_MODE"
+          cd "$ROOT"
+          exec "$ROOT/bin/dbx-web" "$@"
+          LAUNCHER
+          sed -i 's/^          //' "${pkg_dir}/dbx-team"
+          chmod 0755 "${pkg_dir}/dbx-team"
+
+          tar -C release-out -czf "release-out/${pkg_name}.tar.gz" "${pkg_name}"
+          ls -lh "release-out/${pkg_name}.tar.gz"
+
+      - name: Show sccache statistics
+        if: always()
+        continue-on-error: true
+        run: ${SCCACHE_PATH} --show-stats
+
+      - name: Upload container binary (${{ matrix.arch }})
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-bin-${{ matrix.arch }}
+          path: target/${{ matrix.rust_target }}/release/dbx-web
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload standalone release tarball (${{ matrix.archive_arch }})
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-tarball-${{ matrix.archive_arch }}
+          path: release-out/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Multi-Arch Container Manifest & GitHub Release
+    needs:
+      - prepare
+      - frontend-release
+      - rust-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download frontend dist & multi-arch binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: release-frontend-dist
+          path: artifacts/dist
+
+      - name: Download amd64 release binary
+        uses: actions/download-artifact@v8
+        with:
+          name: release-bin-amd64
+          path: artifacts/amd64
+
+      - name: Download arm64 release binary
+        uses: actions/download-artifact@v8
+        with:
+          name: release-bin-arm64
+          path: artifacts/arm64
+
+      - name: Download standalone release tarballs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-tarball-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Prepare executable permissions
+        run: |
+          chmod 0755 artifacts/amd64/dbx-web artifacts/arm64/dbx-web
+          ls -lh artifacts/amd64/dbx-web artifacts/arm64/dbx-web release-assets/
+
+      - name: Set up QEMU for multi-arch base layer assembly
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Smoke-test linux/amd64 release container before publishing
+        run: |
+          set -euo pipefail
+          version="${{ needs.prepare.outputs.version }}"
+          docker buildx build \
+            --load \
+            --platform linux/amd64 \
+            --build-arg DBX_TEAM_VERSION="${version}" \
+            --cache-from type=gha,scope=dbx-team-release-amd64 \
+            --cache-to type=gha,mode=max,scope=dbx-team-release-amd64 \
+            -f deploy/Dockerfile.team \
+            -t dbx-team:release-smoke \
+            .
+
+          docker run -d --name dbx-team-release-smoke \
+            -p 127.0.0.1:4224:4224 \
+            -e DBX_TEAM_MODE=1 \
+            -e DBX_ADMIN_USER=admin \
+            -e DBX_ADMIN_PASSWORD='ReleaseSmokeAdmin123!' \
+            dbx-team:release-smoke
+
+          trap 'docker logs dbx-team-release-smoke || true; docker rm -f dbx-team-release-smoke >/dev/null 2>&1 || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:4224/api/auth/check >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          cookie_jar="$(mktemp)"
+          curl -fsS -c "$cookie_jar" \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"admin","password":"ReleaseSmokeAdmin123!"}' \
+            http://127.0.0.1:4224/api/auth/login >/dev/null
+
+          ver_json="$(curl -fsS -b "$cookie_jar" http://127.0.0.1:4224/api/version)"
+          echo "version => $ver_json"
+          echo "$ver_json" | grep -q "\"version\":\"${version}\""
+
+          curl -fsS -b "$cookie_jar" http://127.0.0.1:4224/api/team/audit/verify | grep -q '"valid":true'
+
+      - name: Build and push multi-arch (linux/amd64 + linux/arm64) image to GHCR & optional Docker Hub
+        id: push_images
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
+          DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_PASS: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${{ needs.prepare.outputs.version }}"
+          push_latest="${{ needs.prepare.outputs.push_latest }}"
+          owner_lc="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          primary_repo="ghcr.io/${owner_lc}/dbx-team"
+          fallback_repo="ghcr.io/${owner_lc}/dbx-team-edition"
+
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+          build_and_push() {
+            local repo="$1"
+            local tags=(-t "${repo}:${version}")
+            if [[ "$push_latest" == "true" ]]; then
+              tags+=(-t "${repo}:latest")
+            fi
+            docker buildx build \
+              --push \
+              --platform linux/amd64,linux/arm64 \
+              --build-arg DBX_TEAM_VERSION="${version}" \
+              --cache-from type=gha,scope=dbx-team-release-multiarch \
+              --cache-to type=gha,mode=max,scope=dbx-team-release-multiarch \
+              -f deploy/Dockerfile.team \
+              "${tags[@]}" \
+              .
+          }
+
+          published_repo="$primary_repo"
+          if ! build_and_push "$primary_repo"; then
+            echo "::warning title=GHCR Package Access::Grant Write access to ${{ github.repository }} under https://github.com/users/${owner_lc}/packages/container/dbx-team/settings. Publishing multi-arch image to ${fallback_repo}."
+            published_repo="$fallback_repo"
+            build_and_push "$fallback_repo"
+          fi
+
+          if [[ -n "${DOCKERHUB_USER:-}" && -n "${DOCKERHUB_PASS:-}" ]]; then
+            echo "$DOCKERHUB_PASS" | docker login -u "$DOCKERHUB_USER" --password-stdin
+            build_and_push "${DOCKERHUB_USER}/dbx-team"
+          fi
+
+          echo "image_repo=${published_repo}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate version-pinned docker-compose.yml & SHA256SUMS
+        run: |
+          set -euo pipefail
+          version="${{ needs.prepare.outputs.version }}"
+          image_repo="${{ steps.push_images.outputs.image_repo }}"
+          sed "s|\${DBX_TEAM_IMAGE:-ghcr.io/tiath/dbx-team:latest}|${image_repo}:${version}|g" \
+            deploy/docker-compose.team.yml > release-assets/docker-compose.yml
+
+          (
+            cd release-assets
+            sha256sum dbx-team-*.tar.gz docker-compose.yml | tee SHA256SUMS
+          )
+
+      - name: Publish GitHub Release & upload deliverables
+        if: needs.prepare.outputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ needs.prepare.outputs.tag }}"
+          version="${{ needs.prepare.outputs.version }}"
+          image_repo="${{ steps.push_images.outputs.image_repo }}"
+          base_ver="${version%%-team.*}"
+
+          cat > /tmp/release-notes.md <<EOF
+          ## DBX Team Edition ${tag}
+
+          Community multi-tenant IAM, credential isolation, and Fail-Closed SHA-256 hash-chained unified execution audit gateway built on upstream [t8y2/dbx](https://github.com/t8y2/dbx) \`v${base_ver}\` (Apache-2.0).
+
+          ### Multi-Arch Docker Quick Start (\`linux/amd64\` & \`linux/arm64\`)
+
+          \`\`\`bash
+          curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${tag}/docker-compose.yml
+          DBX_ADMIN_PASSWORD='ChangeMe-StrongPassword!' docker compose up -d
+          \`\`\`
+
+          - **Container Image**: \`${image_repo}:${version}\`
+          - **Standalone Linux Packages**: Self-contained \`dbx-web\` binaries with embedded frontend assets for \`x86_64\` and \`aarch64\` (see attached \`.tar.gz\` archives and \`SHA256SUMS\`).
+          EOF
+          sed -i 's/^          //' /tmp/release-notes.md
+
+          prerelease_flag=()
+          if [[ "$version" =~ -(alpha|beta|rc)\. ]]; then
+            prerelease_flag+=(--prerelease)
+          fi
+
+          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$tag" release-assets/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$tag" release-assets/* \
+              --repo "${{ github.repository }}" \
+              --target "${GITHUB_SHA}" \
+              --title "DBX Team Edition ${tag}" \
+              --notes-file /tmp/release-notes.md \
+              "${prerelease_flag[@]}"
+          fi

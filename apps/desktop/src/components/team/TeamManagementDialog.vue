@@ -1,4 +1,6 @@
 <script setup lang="ts">
+// Copyright 2026 Tiath — DBX Team Edition
+// SPDX-License-Identifier: Apache-2.0
 import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { CheckCircle2, Download, KeyRound, Loader2, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Trash2, UserCheck, Users } from "@lucide/vue";

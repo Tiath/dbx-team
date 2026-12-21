@@ -1,3 +1,5 @@
+// Copyright 2026 Tiath — DBX Team Edition
+// SPDX-License-Identifier: Apache-2.0
 use crate::models::connection::DatabaseType;
 use crate::query_execution_sql::{is_write_sql_for_database, strip_sql_comments_and_literals};
 

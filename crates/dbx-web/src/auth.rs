@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 use std::sync::Arc;
 
 use argon2::password_hash::rand_core::OsRng;

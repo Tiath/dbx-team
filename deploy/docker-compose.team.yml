@@ -1,12 +1,15 @@
+# Copyright 2026 Tiath — DBX Team Edition
+# SPDX-License-Identifier: Apache-2.0
+#
 # Single-instance containerized deployment for DBX Team Multi-User & Unified Audit Gateway
-# Usage (pull prebuilt image from GitHub Container Registry):
+# Usage (pull prebuilt multi-arch image from GitHub Container Registry):
 #   DBX_ADMIN_PASSWORD='ChangeMeStrongPassword!' docker compose -f deploy/docker-compose.team.yml up -d
 # Usage (build from source via deploy/Dockerfile):
 #   DBX_ADMIN_PASSWORD='ChangeMeStrongPassword!' docker compose -f deploy/docker-compose.team.yml up -d --build
 
 services:
   dbx-team:
-    image: ghcr.io/tiath/dbx-team:latest
+    image: "${DBX_TEAM_IMAGE:-ghcr.io/tiath/dbx-team:latest}"
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -23,7 +26,7 @@ services:
       DBX_DATA_DIR: /app/data
       DBX_AUDIT_DIR: /app/audit
       DBX_BACKUP_ROOT: /app/backups
-      # Audit level: "execution" (default, records all user SQL/Redis/Mongo executions & exports) or "full" (includes metadata queries)
+      # Audit level: "execution" (default, records user logins, SQL/Redis/Mongo executions & exports) or "full"
       DBX_AUDIT_LEVEL: "${DBX_AUDIT_LEVEL:-execution}"
       # Session lifecycle policies
       DBX_SESSION_TTL_HOURS: "${DBX_SESSION_TTL_HOURS:-12}"

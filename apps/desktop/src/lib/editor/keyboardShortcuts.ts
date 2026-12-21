@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 import { isMacShortcutPlatform, parseShortcutParts } from "@/lib/editor/shortcutDisplay";
 import { readNormalizedShortcutSettings, DEFAULT_SHORTCUT_SETTINGS, type ShortcutActionId, type ShortcutSettings } from "@/lib/editor/shortcutRegistry";
 

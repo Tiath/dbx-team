@@ -50,3 +50,20 @@ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
 ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+DBX Team Edition — Multi-Tenant IAM & Unified Execution Audit Gateway
+
+Copyright 2026 Tiath and DBX Team Edition Contributors
+
+This product is a community derivative distribution based on DBX
+(https://github.com/t8y2/dbx), originally developed by t8y2 and contributors
+under the Apache License, Version 2.0.
+
+DBX Team Edition adds built-in multi-user and group management, server-side
+database credential custody and redaction, database-scoped 5-action RBAC
+authorization, and a Fail-Closed SHA-256 hash-chained unified SQL/NoSQL
+execution audit gateway under crates/dbx-core/src/team/,
+crates/dbx-web/src/team/, and apps/desktop/src/components/team/.
+
+These additions and modifications are distributed under the Apache License,
+Version 2.0. See LICENSE.

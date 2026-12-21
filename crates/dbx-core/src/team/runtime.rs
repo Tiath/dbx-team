@@ -1,3 +1,5 @@
+// Copyright 2026 Tiath — DBX Team Edition
+// SPDX-License-Identifier: Apache-2.0
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};

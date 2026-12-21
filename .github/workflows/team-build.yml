@@ -1,12 +1,17 @@
+# Copyright 2026 Tiath — DBX Team Edition
+# SPDX-License-Identifier: Apache-2.0
+# Continuous CI verification & GHCR image build for DBX Team Edition (Tiath/dbx-team).
+
 name: Team Multi-Tenant Build & Audit Gateway Verify
 
 on:
   pull_request:
     branches:
-      - "team/main"
       - main
+      - "team/main"
   push:
     branches:
+      - main
       - "team/main"
       - "team/**"
       - "feat/**"
@@ -45,17 +50,23 @@ jobs:
       - name: Detect changed paths and baseline image availability
         id: detect
         env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_TOKEN: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
           FORCE_FULL: ${{ inputs.full_rebuild == true && 'true' || 'false' }}
         run: |
           set -euo pipefail
           owner_lc="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
-          baseline_image="ghcr.io/${owner_lc}/dbx-team:latest"
+          primary_image="ghcr.io/${owner_lc}/dbx-team:latest"
+          fallback_image="ghcr.io/${owner_lc}/dbx-team-edition:latest"
+          baseline_image="$primary_image"
 
           baseline_ok="false"
           if [[ "$FORCE_FULL" != "true" && "${{ github.event_name }}" != "pull_request" ]]; then
             echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null 2>&1 || true
-            if docker manifest inspect "$baseline_image" >/dev/null 2>&1; then
+            if docker manifest inspect "$primary_image" >/dev/null 2>&1; then
+              baseline_image="$primary_image"
+              baseline_ok="true"
+            elif docker manifest inspect "$fallback_image" >/dev/null 2>&1; then
+              baseline_image="$fallback_image"
               baseline_ok="true"
             fi
           fi
@@ -108,7 +119,7 @@ jobs:
           echo "frontend=${build_frontend}" >> "$GITHUB_OUTPUT"
           echo "rust=${build_rust}" >> "$GITHUB_OUTPUT"
           echo "rust_core=${test_rust_core}" >> "$GITHUB_OUTPUT"
-          echo "Layer plan => baseline_ok=${baseline_ok}, frontend=${build_frontend}, rust=${build_rust}, rust_core=${test_rust_core}"
+          echo "Layer plan => baseline_ok=${baseline_ok} (${baseline_image}), frontend=${build_frontend}, rust=${build_rust}, rust_core=${test_rust_core}"
 
   frontend-verify:
     name: Frontend Typecheck, Lint & Build
@@ -372,12 +383,12 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: team-dbx-web-linux-amd64
-          path: artifacts
+          path: artifacts/amd64
 
       - name: Reuse unchanged artifacts from baseline GHCR image
         if: needs.frontend-verify.result != 'success' || needs.rust-verify.result != 'success'
         env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_TOKEN: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
           BASELINE_IMAGE: ${{ needs.changes.outputs.baseline_image }}
           NEED_FRONTEND: ${{ needs.frontend-verify.result != 'success' && 'true' || 'false' }}
           NEED_RUST: ${{ needs.rust-verify.result != 'success' && 'true' || 'false' }}
@@ -387,21 +398,21 @@ jobs:
           docker pull "$BASELINE_IMAGE"
           cid="$(docker create "$BASELINE_IMAGE")"
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
-          mkdir -p artifacts/dist
+          mkdir -p artifacts/dist artifacts/amd64
           if [[ "$NEED_FRONTEND" == "true" ]]; then
             echo "Reusing /app/static from $BASELINE_IMAGE"
             docker cp "${cid}:/app/static/." artifacts/dist/
           fi
           if [[ "$NEED_RUST" == "true" ]]; then
             echo "Reusing /usr/local/bin/dbx-web from $BASELINE_IMAGE"
-            docker cp "${cid}:/usr/local/bin/dbx-web" artifacts/dbx-web
+            docker cp "${cid}:/usr/local/bin/dbx-web" artifacts/amd64/dbx-web
           fi
 
       - name: Ensure stripped binary & inspect artifact sizes
         run: |
-          strip --strip-unneeded artifacts/dbx-web || true
-          chmod 0755 artifacts/dbx-web
-          ls -lh artifacts/dbx-web
+          strip --strip-unneeded artifacts/amd64/dbx-web || true
+          chmod 0755 artifacts/amd64/dbx-web
+          ls -lh artifacts/amd64/dbx-web
           du -sh artifacts/dist
 
       - name: Setup Docker Buildx
@@ -411,13 +422,14 @@ jobs:
         run: |
           docker buildx build \
             --load \
+            --platform linux/amd64 \
             --cache-from type=gha,scope=dbx-team-runtime \
             --cache-to type=gha,mode=max,scope=dbx-team-runtime \
             -f deploy/Dockerfile.team \
             -t dbx-team:ci \
             .
 
-      - name: Run live container smoke test (Team IAM + Audit Hash Chain)
+      - name: Run live container smoke test (Team IAM + Audit Hash Chain + Team Update Redirect)
         run: |
           set -euo pipefail
           docker run -d --name dbx-team-smoke \
@@ -448,6 +460,10 @@ jobs:
             -d '{"username":"admin","password":"TeamSmokeAdmin123!"}' \
             http://127.0.0.1:4224/api/auth/login >/dev/null
 
+          version_json="$(curl -fsS -b "$cookie_jar" http://127.0.0.1:4224/api/version)"
+          echo "version => $version_json"
+          echo "$version_json" | grep -q '"teamMode":true'
+
           me_json="$(curl -fsS -b "$cookie_jar" http://127.0.0.1:4224/api/team/me)"
           echo "team/me => $me_json"
           echo "$me_json" | grep -q '"role":"admin"'
@@ -459,14 +475,24 @@ jobs:
       - name: Push prebuilt container image to GHCR on push / dispatch
         if: github.event_name != 'pull_request'
         env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_TOKEN: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           owner_lc="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
-          image_repo="ghcr.io/${owner_lc}/dbx-team"
+          primary_repo="ghcr.io/${owner_lc}/dbx-team"
+          fallback_repo="ghcr.io/${owner_lc}/dbx-team-edition"
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+          image_repo="$primary_repo"
           docker tag dbx-team:ci "${image_repo}:sha-${GITHUB_SHA::12}"
-          docker push "${image_repo}:sha-${GITHUB_SHA::12}"
-          if [[ "${GITHUB_REF}" == "refs/heads/team/main" ]]; then
+          if ! docker push "${image_repo}:sha-${GITHUB_SHA::12}"; then
+            echo "::warning title=GHCR Package Access::Package ${primary_repo} is currently linked to another repo. Grant Write access to ${{ github.repository }} under https://github.com/users/${owner_lc}/packages/container/dbx-team/settings (Manage Actions access). Falling back to ${fallback_repo}."
+            image_repo="$fallback_repo"
+            docker tag dbx-team:ci "${image_repo}:sha-${GITHUB_SHA::12}"
+            docker push "${image_repo}:sha-${GITHUB_SHA::12}"
+          fi
+
+          if [[ "${GITHUB_REF}" == "refs/heads/team/main" || "${GITHUB_REF}" == "refs/heads/main" ]]; then
             docker tag dbx-team:ci "${image_repo}:latest"
             docker push "${image_repo}:latest"
           fi
