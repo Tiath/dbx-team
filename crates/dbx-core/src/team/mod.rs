@@ -33,3 +33,11 @@ pub use runtime::{
     team_begin_sql, team_begin_sql_batch, team_check_sql_permission_only, team_finish_batch_tickets, team_finish_ok,
     team_finish_result, TeamRuntime, TeamRuntimeConfig,
 };
+
+pub fn gunzip_bytes(data: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut decoder = flate2::read::GzDecoder::new(data);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out)?;
+    Ok(out)
+}

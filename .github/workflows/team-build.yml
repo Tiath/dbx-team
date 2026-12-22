@@ -201,6 +201,7 @@ jobs:
             exit 1
           fi
           echo "$out"
+          find dist -type f -name '*.map' -delete
 
       - name: Enforce zero frontend formatting drift
         if: steps.oxfmt.outputs.drift == 'true'
@@ -291,7 +292,7 @@ jobs:
       - name: Run dbx-core team IAM, classifier & Fail-Closed audit unit tests
         if: needs.changes.outputs.rust_core == 'true'
         run: |
-          if ! out="$(mold -run cargo test --locked -p dbx-core --lib team:: 2>&1)"; then
+          if ! out="$(mold -run cargo test --locked -p dbx-core --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher" --lib team:: 2>&1)"; then
             msg="${out: -3500}"
             msg="${msg//'%'/'%25'}"
             msg="${msg//$'\r'/''}"
@@ -304,7 +305,7 @@ jobs:
 
       - name: Run dbx-web team auth, route gate & role boundary integration tests
         run: |
-          if ! out="$(mold -run cargo test --locked -p dbx-web --bin dbx-web team:: 2>&1)"; then
+          if ! out="$(mold -run cargo test --locked -p dbx-web --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher" --bin dbx-web team:: 2>&1)"; then
             msg="${out: -3500}"
             msg="${msg//'%'/'%25'}"
             msg="${msg//$'\r'/''}"
@@ -317,7 +318,7 @@ jobs:
 
       - name: Compile and strip dbx-web server binary
         run: |
-          if ! out="$(mold -run cargo build --locked -p dbx-web 2>&1)"; then
+          if ! out="$(mold -run cargo build --locked -p dbx-web --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher" 2>&1)"; then
             msg="${out: -3500}"
             msg="${msg//'%'/'%25'}"
             msg="${msg//$'\r'/''}"
@@ -327,7 +328,7 @@ jobs:
             exit 1
           fi
           echo "$out"
-          strip --strip-unneeded target/debug/dbx-web
+          strip --strip-all target/debug/dbx-web
           ls -lh target/debug/dbx-web
 
       - name: Enforce zero Rust formatting drift
@@ -407,7 +408,7 @@ jobs:
 
       - name: Ensure stripped binary & inspect artifact sizes
         run: |
-          strip --strip-unneeded artifacts/amd64/dbx-web || true
+          strip --strip-all artifacts/amd64/dbx-web || true
           chmod 0755 artifacts/amd64/dbx-web
           ls -lh artifacts/amd64/dbx-web
           du -sh artifacts/dist
@@ -446,6 +447,7 @@ jobs:
             sleep 0.5
           done
 
+          docker exec dbx-team-smoke java -version
           check_json="$(curl -fsS http://127.0.0.1:4224/api/auth/check)"
           echo "auth/check => $check_json"
           echo "$check_json" | grep -q '"team_mode":true'

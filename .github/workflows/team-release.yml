@@ -3,7 +3,7 @@
 # Multi-arch (--release) container & standalone Linux release workflow for Tiath/dbx-team.
 #
 # Production release pipeline for DBX Team Edition:
-# 1. Compiles dbx-web with `--release` (LTO + strip + opt-level="s") and embedded frontend assets
+# 1. Compiles dbx-web with `--release` (fat LTO + strip + opt-level="z") and pre-compressed `gzip -9` embedded frontend assets
 # 2. Cross-builds native linux/amd64 (x86_64) and linux/arm64 (aarch64) binaries & standalone tarballs
 # 3. Publishes multi-arch OCI container manifest to GHCR (and optional Docker Hub)
 # 4. Attaches version-pinned docker-compose.yml, Linux tarballs, and SHA256SUMS to GitHub Releases
@@ -114,7 +114,10 @@ jobs:
           pnpm exec vue-tsc --noEmit --project apps/desktop/tsconfig.json
 
       - name: Build production frontend dist
-        run: pnpm build
+        run: |
+          pnpm build
+          find dist -type f -name '*.map' -delete
+          du -sh dist
 
       - name: Upload production frontend dist
         uses: actions/upload-artifact@v7
@@ -156,6 +159,18 @@ jobs:
           name: release-frontend-dist
           path: dist
 
+      - name: Pre-compress static assets (gzip -9) before embedding into binary
+        run: |
+          set -euo pipefail
+          echo "Frontend dist size before gzip -9 pre-compression:"
+          du -sh dist
+          find dist/assets -type f \( \
+            -name '*.js' -o -name '*.css' -o -name '*.svg' -o -name '*.json' \
+            -o -name '*.txt' -o -name '*.md' -o -name '*.wasm' \
+          \) -size +1024c -exec gzip -9 -n {} +
+          echo "Frontend dist size after gzip -9 pre-compression:"
+          du -sh dist
+
       - name: Setup Rust toolchain (${{ matrix.rust_target }})
         uses: dtolnay/rust-toolchain@1.97.1
         with:
@@ -193,13 +208,20 @@ jobs:
             --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher" \
             --bin dbx-web team::
 
-      - name: Build optimized --release dbx-web binary (${{ matrix.rust_target }})
+      - name: Build & strip size-optimized --release dbx-web binary (${{ matrix.rust_target }})
         run: |
+          set -euo pipefail
           cargo zigbuild --release --locked -p dbx-web \
             --target "${{ matrix.rust_target }}" \
             --no-default-features \
             --features "embed-static,duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher"
-          ls -lh "target/${{ matrix.rust_target }}/release/dbx-web"
+          bin_path="target/${{ matrix.rust_target }}/release/dbx-web"
+          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
+            aarch64-linux-gnu-strip --strip-all --remove-section=.comment --remove-section=.note "$bin_path" || aarch64-linux-gnu-strip --strip-all "$bin_path"
+          else
+            strip --strip-all --remove-section=.comment --remove-section=.note "$bin_path" || strip --strip-all "$bin_path"
+          fi
+          ls -lh "$bin_path"
 
       - name: Package standalone Linux release tarball (${{ matrix.archive_arch }})
         run: |
@@ -235,7 +257,7 @@ jobs:
           sed -i 's/^          //' "${pkg_dir}/dbx-team"
           chmod 0755 "${pkg_dir}/dbx-team"
 
-          tar -C release-out -czf "release-out/${pkg_name}.tar.gz" "${pkg_name}"
+          tar -C release-out -cf - "${pkg_name}" | gzip -9 -n > "release-out/${pkg_name}.tar.gz"
           ls -lh "release-out/${pkg_name}.tar.gz"
 
       - name: Show sccache statistics
@@ -270,11 +292,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Download frontend dist & multi-arch binaries
-        uses: actions/download-artifact@v8
-        with:
-          name: release-frontend-dist
-          path: artifacts/dist
+      - name: Prepare empty artifacts/dist (frontend is already pre-compressed inside embed-static binary)
+        run: mkdir -p artifacts/dist
 
       - name: Download amd64 release binary
         uses: actions/download-artifact@v8
@@ -335,6 +354,17 @@ jobs:
             fi
             sleep 0.5
           done
+
+          docker exec dbx-team-release-smoke java -version
+          docker images dbx-team:release-smoke
+
+          index_html="$(curl -fsS http://127.0.0.1:4224/)"
+          echo "$index_html" | grep -qi "<!doctype html>"
+          first_js="$(echo "$index_html" | grep -m 1 -oE 'assets/[^"]+\.js' || true)"
+          if [[ -n "$first_js" ]]; then
+            curl -fsSI -H 'Accept-Encoding: gzip' "http://127.0.0.1:4224/${first_js}" | grep -qi 'content-encoding: gzip'
+            curl -fsS "http://127.0.0.1:4224/${first_js}" >/dev/null
+          fi
 
           cookie_jar="$(mktemp)"
           curl -fsS -c "$cookie_jar" \

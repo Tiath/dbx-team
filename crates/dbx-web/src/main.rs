@@ -343,19 +343,61 @@ fn help_requested(args: &[String]) -> bool {
 #[folder = "../../dist"]
 struct EmbeddedStaticAssets;
 
-/// Serves an embedded static asset, falling back to `index.html` so that
-/// client-side (SPA) routes resolve like they do with the disk-based ServeDir.
 #[cfg(feature = "embed-static")]
-async fn serve_embedded_asset(uri: Uri) -> axum::response::Response {
+fn client_accepts_gzip(headers: &axum::http::HeaderMap) -> bool {
+    headers.get(axum::http::header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|enc| {
+        enc.split(',').any(|part| {
+            let mut tokens = part.trim().split(';');
+            let Some(coding) = tokens.next().map(str::trim) else {
+                return false;
+            };
+            if !coding.eq_ignore_ascii_case("gzip") && coding != "*" {
+                return false;
+            }
+            !tokens.any(|param| {
+                let p = param.trim();
+                p.strip_prefix("q=")
+                    .or_else(|| p.strip_prefix("Q="))
+                    .is_some_and(|q| q.trim().parse::<f32>().ok() == Some(0.0))
+            })
+        })
+    })
+}
+
+/// Serves an embedded static asset (supporting pre-compressed `.gz` entries),
+/// falling back to `index.html` so that client-side (SPA) routes resolve like
+/// they do with the disk-based ServeDir.
+#[cfg(feature = "embed-static")]
+async fn serve_embedded_asset(headers: axum::http::HeaderMap, uri: Uri) -> axum::response::Response {
     use axum::http::header;
 
     let path = uri.path().trim_start_matches('/');
-    if let Some(asset) = EmbeddedStaticAssets::get(path) {
+    let resolved = if !path.is_empty() {
+        if let Some(asset) = EmbeddedStaticAssets::get(path) {
+            Some((asset.data.into_owned(), false, false))
+        } else if let Some(gz_asset) = EmbeddedStaticAssets::get(&format!("{path}.gz")) {
+            if client_accepts_gzip(&headers) {
+                Some((gz_asset.data.into_owned(), true, true))
+            } else {
+                dbx_core::team::gunzip_bytes(gz_asset.data.as_ref()).ok().map(|raw| (raw, false, true))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((body_bytes, is_gzip, vary_encoding)) = resolved {
         let content_type = mime_guess::from_path(path).first_or_octet_stream();
-        let mut response = axum::response::Response::builder()
-            .header(header::CONTENT_TYPE, content_type.as_ref())
-            .body(axum::body::Body::from(asset.data.into_owned()))
-            .expect("valid embedded asset response");
+        let mut builder = axum::response::Response::builder().header(header::CONTENT_TYPE, content_type.as_ref());
+        if is_gzip {
+            builder = builder.header(header::CONTENT_ENCODING, "gzip");
+        }
+        if vary_encoding {
+            builder = builder.header(header::VARY, "Accept-Encoding");
+        }
+        let mut response = builder.body(axum::body::Body::from(body_bytes)).expect("valid embedded asset response");
         // Vite emits content-hashed, immutable files under assets/. The HTML
         // entry point must always revalidate so binary upgrades take effect;
         // other files (favicon, fonts) keep browser heuristic caching, which
@@ -1723,7 +1765,17 @@ async fn serve() -> Result<(), String> {
     );
     tracing::info!("DBX Web MCP endpoint is available at /mcp when enabled");
 
-    let static_dir = std::env::var_os("DBX_STATIC_DIR").map(std::path::PathBuf::from);
+    let static_dir = std::env::var_os("DBX_STATIC_DIR").map(std::path::PathBuf::from).filter(|dir| {
+        #[cfg(feature = "embed-static")]
+        {
+            dir.join("index.html").is_file()
+        }
+        #[cfg(not(feature = "embed-static"))]
+        {
+            let _ = dir;
+            true
+        }
+    });
     // DBX_STATIC_DIR always wins (frontend development); otherwise serve the
     // assets embedded into the binary when the embed-static feature is enabled.
     let static_source = {
