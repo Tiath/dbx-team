@@ -3,7 +3,9 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { Button } from "@/components/ui/button";
+import ErrorBanner from "@/components/ui/ErrorBanner.vue";
 import { Input } from "@/components/ui/input";
+import LightTooltip from "@/components/ui/LightTooltip.vue";
 import PasswordInput from "@/components/ui/PasswordInput.vue";
 import { Lock, Loader2, ShieldCheck, ShieldQuestion, User } from "@lucide/vue";
 import AppLogo from "@/components/icons/AppLogo.vue";
@@ -178,20 +180,14 @@ onMounted(() => {
             <ShieldQuestion class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
             <Input v-model="captchaCode" :placeholder="t('auth.captchaPlaceholder')" class="pl-10 h-11 uppercase tracking-[0.35em]" maxlength="5" autocomplete="off" data-testid="captcha-input" />
           </div>
-          <button
-            type="button"
-            class="relative h-11 w-[112px] shrink-0 overflow-hidden rounded-md border bg-muted/40 transition-opacity hover:opacity-80 disabled:opacity-60"
-            :title="t('auth.captchaRefresh')"
-            :aria-label="t('auth.captchaRefresh')"
-            data-testid="captcha-refresh"
-            :disabled="captchaLoading"
-            @click="refreshCaptcha"
-          >
-            <img v-if="captchaImage" :src="captchaImage" :alt="t('auth.captchaPlaceholder')" class="h-full w-full object-cover" data-testid="captcha-image" />
-            <Loader2 v-else class="absolute left-1/2 top-1/2 w-4 h-4 -translate-x-1/2 -translate-y-1/2 animate-spin text-muted-foreground" />
-          </button>
+          <LightTooltip :text="t('auth.captchaRefresh')">
+            <button type="button" class="relative h-11 w-[112px] shrink-0 overflow-hidden rounded-md border bg-muted/40 transition-opacity hover:opacity-80 disabled:opacity-60" :aria-label="t('auth.captchaRefresh')" data-testid="captcha-refresh" :disabled="captchaLoading" @click="refreshCaptcha">
+              <img v-if="captchaImage" :src="captchaImage" :alt="t('auth.captchaPlaceholder')" class="h-full w-full object-cover" data-testid="captcha-image" />
+              <Loader2 v-else class="absolute left-1/2 top-1/2 w-4 h-4 -translate-x-1/2 -translate-y-1/2 animate-spin text-muted-foreground" />
+            </button>
+          </LightTooltip>
         </div>
-        <p v-if="error" class="text-sm text-destructive text-center">{{ error }}</p>
+        <ErrorBanner v-if="error" variant="card" :title="t('auth.loginFailed')" :message="error" dismissible class="rounded-md border border-destructive/30" @dismiss="error = ''" />
         <Button type="submit" class="w-full h-11 text-sm font-medium" :disabled="loading || (teamMode && !username.trim()) || !password || (setupMode && !confirmPassword) || (!setupMode && captchaRequired && !captchaCode)">
           <Loader2 v-if="loading" class="w-4 h-4 animate-spin mr-2" />
           {{ loading ? t("auth.processing") : setupMode ? t("auth.setPassword") : t("auth.login") }}
