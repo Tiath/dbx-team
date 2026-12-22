@@ -6987,13 +6987,13 @@ impl ServerHandler for DbxMcpServer {
                     let cancellation = context.ct.clone();
                     let result: Result<CallToolResponse, rmcp::ErrorData> = if is_plugin_tool {
                         tokio::select! {
-                            result = self.call_plugin_tool_dispatch(&tool_name, args) => result.map(Into::into),
+                            result = Box::pin(self.call_plugin_tool_dispatch(&tool_name, args)) => result.map(Into::into),
                             _ = cancellation.cancelled() => Ok(tool_error("REQUEST_CANCELLED", "The MCP request was cancelled.").into()),
                         }
                     } else {
                         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
                         tokio::select! {
-                            result = self.tool_router.call(tcc) => result,
+                            result = Box::pin(self.tool_router.call(tcc)) => result,
                             _ = cancellation.cancelled() => Ok(tool_error("REQUEST_CANCELLED", "The MCP request was cancelled.").into()),
                         }
                     };
@@ -7181,15 +7181,16 @@ async fn run_with_principal<F, T>(principal: Option<Arc<dbx_core::team::Principa
 where
     F: std::future::Future<Output = T>,
 {
+    let pinned = Box::pin(future);
     if let Some(principal) = principal {
         let owner_scope = Some(principal.session_id.clone());
-        dbx_core::session_credentials::with_credential_owner(
+        Box::pin(dbx_core::session_credentials::with_credential_owner(
             owner_scope,
-            dbx_core::team::with_principal(principal, future),
-        )
+            dbx_core::team::with_principal(principal, pinned),
+        ))
         .await
     } else {
-        future.await
+        pinned.await
     }
 }
 

@@ -547,8 +547,15 @@ mod tests {
         (status, Some(parse_mcp_jsonrpc_body(&text)))
     }
 
-    #[tokio::test]
-    async fn team_mcp_http_enforces_user_and_group_modes_db_scope_and_records_audit_chain() {
+    #[test]
+    fn team_mcp_http_enforces_user_and_group_modes_db_scope_and_records_audit_chain() {
+        let runtime = dbx_core::scheduled_backup::worker_runtime().expect("build worker runtime");
+        runtime.block_on(async {
+            runtime.spawn(team_mcp_http_integration_scenario()).await.expect("team mcp http integration scenario")
+        });
+    }
+
+    async fn team_mcp_http_integration_scenario() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
         let storage = dbx_core::persistence::test_storage::open(&dir.path().join("dbx.db")).await.unwrap();
