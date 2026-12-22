@@ -61,11 +61,7 @@ import {
 
 type TeamTabId = "audit" | "users" | "groups" | "grants" | "sessions" | "profile";
 type PermFieldKey = keyof PermSet;
-type PendingDangerAction =
-  | { kind: "delete-user"; user: TeamUser }
-  | { kind: "delete-group"; group: TeamGroup }
-  | { kind: "delete-grant"; grant: ConnectionGrant }
-  | { kind: "revoke-session"; session: TeamSessionInfo };
+type PendingDangerAction = { kind: "delete-user"; user: TeamUser } | { kind: "delete-group"; group: TeamGroup } | { kind: "delete-grant"; grant: ConnectionGrant } | { kind: "revoke-session"; session: TeamSessionInfo };
 
 const props = defineProps<{
   open: boolean;
@@ -210,12 +206,7 @@ const availableTabs = computed<Array<{ id: TeamTabId; label: string }>>(() => {
     },
   ];
   if (isAdmin.value) {
-    list.push(
-      { id: "users", label: isZh.value ? "用户管理" : "Users" },
-      { id: "groups", label: isZh.value ? "用户组管理" : "Groups" },
-      { id: "grants", label: isZh.value ? "数据库与操作授权" : "Global Grants" },
-      { id: "sessions", label: isZh.value ? "在线会话" : "Active Sessions" },
-    );
+    list.push({ id: "users", label: isZh.value ? "用户管理" : "Users" }, { id: "groups", label: isZh.value ? "用户组管理" : "Groups" }, { id: "grants", label: isZh.value ? "数据库与操作授权" : "Global Grants" }, { id: "sessions", label: isZh.value ? "在线会话" : "Active Sessions" });
   }
   list.push({ id: "profile", label: isZh.value ? "我的权限与密码" : "My Access & Password" });
   return list;
@@ -592,12 +583,7 @@ function setMatrixWildcardCell(permKey: PermFieldKey, checked: boolean) {
 }
 
 function applyRowPreset(target: "wildcard" | string, preset: "readonly" | "readwrite" | "clear") {
-  const next: PermSet =
-    preset === "readonly"
-      ? { canQuery: true, canDml: false, canDdl: false, canExport: false, canAdmin: false }
-      : preset === "readwrite"
-        ? { canQuery: true, canDml: true, canDdl: false, canExport: true, canAdmin: false }
-        : emptyPermSet();
+  const next: PermSet = preset === "readonly" ? { canQuery: true, canDml: false, canDdl: false, canExport: false, canAdmin: false } : preset === "readwrite" ? { canQuery: true, canDml: true, canDdl: false, canExport: true, canAdmin: false } : emptyPermSet();
   if (target === "wildcard") {
     matrixWildcardPerms.value = next;
   } else {
@@ -1145,15 +1131,7 @@ async function handleCreateUser() {
     userPanelMode.value = "detail";
     await loadAdminData();
     hydrateMatrixDraft();
-    notifySuccess(
-      created.role === "member"
-        ? isZh.value
-          ? `用户 ${created.username} 已创建，可直接在下方矩阵开关数据库权限`
-          : `User ${created.username} created. Toggle database permissions below.`
-        : isZh.value
-          ? "用户创建成功"
-          : "User created",
-    );
+    notifySuccess(created.role === "member" ? (isZh.value ? `用户 ${created.username} 已创建，可直接在下方矩阵开关数据库权限` : `User ${created.username} created. Toggle database permissions below.`) : isZh.value ? "用户创建成功" : "User created");
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -2160,7 +2138,9 @@ async function handleChangeOwnPassword() {
                       :class="editGroupMemberIds.includes(u.id) ? 'dbx-choice-selected font-medium' : 'bg-background hover:bg-muted/40'"
                       @click="editGroupMemberIds = toggleArrayItem(editGroupMemberIds, u.id)"
                     >
-                      <span class="truncate">{{ u.displayName || u.username }} <span class="font-mono text-muted-foreground">(@{{ u.username }})</span></span>
+                      <span class="truncate"
+                        >{{ u.displayName || u.username }} <span class="font-mono text-muted-foreground">(@{{ u.username }})</span></span
+                      >
                       <Check v-if="editGroupMemberIds.includes(u.id)" class="h-3.5 w-3.5 shrink-0" />
                     </button>
                   </div>
