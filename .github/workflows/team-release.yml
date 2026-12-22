@@ -153,6 +153,27 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Free runner disk space & configure 16 GiB swap for fat-LTO link
+        run: |
+          set -euo pipefail
+          echo "=== Disk & memory before cleanup ==="
+          df -h /
+          free -h
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/share/swift \
+            /opt/hostedtoolcache/CodeQL || true
+          sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          echo "=== Disk & memory after cleanup + swap ==="
+          df -h /
+          free -h
+
       - name: Download built frontend dist for embed-static
         uses: actions/download-artifact@v8
         with:
@@ -207,6 +228,8 @@ jobs:
           mold -run cargo test --locked -p dbx-web \
             --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher" \
             --bin dbx-web team::
+          rm -rf target/debug
+          df -h /
 
       - name: Build & strip size-optimized --release dbx-web binary (${{ matrix.rust_target }})
         run: |
@@ -259,6 +282,7 @@ jobs:
 
           tar -C release-out -cf - "${pkg_name}" | gzip -9 -n > "release-out/${pkg_name}.tar.gz"
           ls -lh "release-out/${pkg_name}.tar.gz"
+          rm -rf "target/${{ matrix.rust_target }}/release/deps" "target/${{ matrix.rust_target }}/release/build" "target/${{ matrix.rust_target }}/release/incremental" || true
 
       - name: Show sccache statistics
         if: always()
