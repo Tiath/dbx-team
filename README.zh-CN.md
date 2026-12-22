@@ -13,6 +13,7 @@
     <img src="https://img.shields.io/badge/Upstream_Baseline-dbx_v0.6.84-0F172A" alt="Upstream Baseline v0.6.84" />
     <img src="https://img.shields.io/badge/Platform-linux%2Famd64_%7C_linux%2Farm64-2563EB" alt="Multi-arch Docker" />
     <img src="https://img.shields.io/badge/Audit_Gateway-SHA--256_Hash_Chain-059669" alt="SHA-256 Hash Chain" />
+    <img src="https://img.shields.io/badge/MCP_Gateway-Per--User_Token_%26_RBAC-7C3AED" alt="Multi-Tenant MCP Gateway" />
   </p>
 
   <p>
@@ -45,7 +46,7 @@
    - **三权分立角色模型**：
      - `admin`（管理员）：负责团队成员与分组维护、数据库连接统一配置、库级权限分配、系统级设置与审计核查。
      - `auditor`（审计员）：只读访问「团队与审计」工作台，检索执行审计日志与校验防篡改哈希链，不接触业务数据库连接。
-     - `member`（普通成员）：仅在被授权的数据库连接与库范围内工作，屏蔽驱动管理、插件中心、备份隧道等主机运维入口。
+     - `member`（普通成员）：仅在被授权的数据库连接与库范围内工作，屏蔽驱动管理、插件中心、备份隧道、全局 MCP 监听配置等主机运维入口；获授 MCP 权限的成员可在个人权限页自助管理个人专属 MCP Token。
    - 支持首次登录强制修改初始密码、账号启停用、会话最大有效期（TTL）与空闲超时自动注销。
 
 2. **连接凭据服务端托管与零明文泄露**
@@ -66,6 +67,18 @@
    - **独立审计存储（`audit.db`）+ SHA-256 防篡改哈希链**：每条审计记录通过 `prev_hash -> entry_hash` 严密串联；若审计库不可写则触发 **Fail-Closed** 阻断业务语句执行，确保“无审计、不执行”。
    - 内置全页式「团队与审计」工作台，支持多维筛选、SQL 全文回溯、JSONL 审计归档导出与在线一键哈希链完整性校验。
 
+5. **多租户 MCP 网关（用户/用户组独立权限、个人专属 Token 与全链路审计）**
+   - **用户与用户组独立 MCP 权限档位**：管理员可按用户或用户组分配独立的 MCP 访问档位（直授与多用户组权限自动取最高有效档位；独立审计员 `auditor` 永久锁定为禁用）：
+     - `disabled`（禁用）：禁止访问 `/mcp` 端点，不可签发个人 MCP Token。
+     - `read_only`（仅只读）：MCP 可见的数据库连接与指定库范围严格对齐该用户的有效授权，且通过 MCP 发起的所有工具调用与 SQL / NoSQL 语句**强制收敛为只读查询（`query`）**（即使该用户在 Web 页面拥有 `dml` / `ddl` 权限）。
+     - `inherit`（跟随用户权限）：MCP 可见的连接、库范围及允许的操作动作（`query` / `dml` / `ddl` / `export` / `admin`）与该用户的有效数据库授权矩阵保持一致；通过 MCP 新建、修改或删除连接仍严格限制仅 `admin` 可执行。
+   - **个人专属 Bearer Token（`dbx_mcp_*`）与客户端一键接入**：
+     - 摒弃单全局共享密钥模式，获授权成员可在 **「团队与审计 → 我的权限」** 自助签发多个带备注的个人专属 Token（`Authorization: Bearer dbx_mcp_<secret>`），并内置 **Claude Code、Cursor、VS Code、Windsurf、OpenCode、Antigravity** 等主流 AI 客户端的一键配置模板。
+     - 服务端 `team.db` 仅持久化 SHA-256 哈希与 16 位前缀，实时记录最近使用时间（`last_used_at`）；支持成员自助吊销及管理员全局巡检与强制吊销（吊销后立即驱逐对应 MCP 会话凭据）。
+   - **凭据脱敏与 Fail-Closed 统一审计闭环**：
+     - 所有 MCP 工具返回结果自动抹除连接密码与 SSH 私钥。
+     - Token 签发/吊销事件（`MCP:ISSUE_TOKEN` / `MCP:REVOKE_TOKEN` / `IAM:REVOKE_MCP_TOKEN`）以及通过 `/mcp` 执行的每一条 SQL 查询、Redis 命令、MongoDB 操作与越权拒绝请求，均精确归属至对应团队账号（`mcp:<token_id>`）并写入 **Fail-Closed SHA-256 防篡改哈希链审计库（`audit.db`）**。
+
 ---
 
 ## 与上游原版 DBX 的定位对比
@@ -77,7 +90,8 @@
 | **连接与凭据** | 登录即可新建/修改/查看连接配置 | 仅管理员统一配库，成员端连接与 AI 密钥全链路脱敏 |
 | **权限粒度** | 无多用户隔离 | 连接级 + 数据库级 + 5 类操作行为（`query`/`dml`/`ddl`/`export`/`admin`） |
 | **执行审计** | 本地历史记录（客户端可清理） | 服务端统一执行审计网关 + `audit.db` 独立卷 + SHA-256 哈希链 |
-| **系统安全边界** | 全部设置模块对当前用户开放 | 成员端自动锁定驱动/插件/备份/隧道/MCP 等主机级模块 |
+| **MCP AI 接入管控** | 单一全局共享 Token，拥有全部连接完整权限 | 用户/组独立档位（禁用 / 仅只读 / 跟随权限）+ 个人专属 `dbx_mcp_*` Token + 库级隔离与 SQL 审计 |
+| **系统安全边界** | 全部设置模块对当前用户开放 | 成员端自动锁定驱动/插件/备份/隧道及全局 `/mcp` 监听配置等主机级模块 |
 | **版本命名** | `v0.6.84` | `v0.6.84-team.2`（清晰对齐上游驱动基线版本） |
 
 ---
@@ -137,6 +151,33 @@ DBX_ADMIN_PASSWORD='ChangeMe-StrongPassword!' ./dbx-team
 
 ---
 
+## 团队 MCP 网关接入指南（Claude Code / Cursor / VS Code）
+
+DBX Team Edition 内置原生 Streamable HTTP MCP 服务端点（`/mcp`），让团队成员在严格遵循库级 RBAC 与统一审计的前提下，使用 AI 编程助手安全连接共享数据库：
+
+1. **开启全局 `/mcp` HTTP 接入点（管理员 `admin`）**
+   - 进入 **「设置 → MCP」**，开启 Web MCP HTTP 服务并配置允许访问的 `Host` 白名单（例如 `dbx.example.com, 127.0.0.1:4224`，用于防范 DNS 重绑定攻击）；也可通过环境变量 `DBX_WEB_MCP_ENABLED=1` 与 `DBX_WEB_MCP_ALLOWED_HOSTS` 声明式托管。
+2. **为用户或用户组分配 MCP 权限档位（管理员 `admin`）**
+   - 在 **「团队与审计 → 用户管理 / 用户组」** 中，将目标成员或用户组的 MCP 权限设为 **「仅只读（`read_only`）」** 或 **「跟随用户权限（`inherit`）」**。
+3. **签发个人专属 Token 并接入 AI 客户端（成员 / 管理员）**
+   - 登录账号后打开 **「团队与审计 → 我的权限」**，点击 **「生成个人 Token」** 获取 `dbx_mcp_...` 专属密钥（仅首次明文展示），点击 **「查看客户端接入配置」** 即可一键复制 **Claude Code、Cursor、VS Code、Windsurf、OpenCode、Antigravity** 配置片段：
+
+```json
+{
+  "mcpServers": {
+    "dbx": {
+      "type": "http",
+      "url": "http://<服务器IP>:4224/mcp",
+      "headers": {
+        "Authorization": "Bearer ${DBX_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+---
+
 ## 环境变量说明
 
 | 环境变量 | 默认值 | 说明 |
@@ -153,6 +194,9 @@ DBX_ADMIN_PASSWORD='ChangeMe-StrongPassword!' ./dbx-team
 | `DBX_SESSION_IDLE_MINUTES` | `60` | 会话无操作空闲自动过期时间（分钟） |
 | `DBX_WEB_COOKIE_SECURE` | `0` | 部署在 HTTPS 反向代理后时建议设为 `1`，启用 `Secure` Cookie |
 | `DBX_PUBLIC_BASE_PATH` | `/` | 反向代理子路径前缀（如 `/dbx`） |
+| `DBX_WEB_MCP_ENABLED` | 未设置（由 Web 设置页管理） | 可选声明式开关（`1` / `0`），通过环境变量开启或锁定全局 `/mcp` HTTP 接入点 |
+| `DBX_WEB_MCP_ALLOWED_HOSTS` | 空 | 当 `DBX_WEB_MCP_ENABLED=1` 时必填，允许访问 `/mcp` 的 `Host` 白名单（逗号分隔，如 `dbx.example.com,127.0.0.1:4224`） |
+| `DBX_WEB_MCP_ALLOWED_ORIGINS` | 空 | 可选允许跨域访问 `/mcp` 的浏览器 `Origin` 白名单（逗号分隔） |
 | `DBX_TEAM_UPDATE_REPO` | `Tiath/dbx-team` | 管理员在线检查更新时查询的 GitHub Release 仓库 |
 
 ---

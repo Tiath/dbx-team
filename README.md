@@ -13,6 +13,7 @@
     <img src="https://img.shields.io/badge/Upstream_Baseline-dbx_v0.6.84-0F172A" alt="Upstream Baseline v0.6.84" />
     <img src="https://img.shields.io/badge/Platform-linux%2Famd64_%7C_linux%2Farm64-2563EB" alt="Multi-arch Docker" />
     <img src="https://img.shields.io/badge/Audit_Gateway-SHA--256_Hash_Chain-059669" alt="SHA-256 Hash Chain" />
+    <img src="https://img.shields.io/badge/MCP_Gateway-Per--User_Token_%26_RBAC-7C3AED" alt="Multi-Tenant MCP Gateway" />
   </p>
 
   <p>
@@ -45,7 +46,7 @@ Upstream DBX provides a fast, modern workbench supporting 100+ databases. **DBX 
    - **Three-tier Role Model**:
      - `admin`: Manages users, groups, shared database connections, database-level grants, server settings, and audit verification.
      - `auditor`: Read-only access to the **Team & Audit** workspace page to inspect execution logs and verify cryptographic hash chains without database access.
-     - `member`: Scoped strictly to granted connections and databases; host-level admin modules (Driver Store, Plugin Center, Backups, SSH Tunnels, MCP, Security) are locked down across both API routes and UI.
+     - `member`: Scoped strictly to granted connections and databases; host-level admin modules (Driver Store, Plugin Center, Backups, SSH Tunnels, global MCP listener settings, Security) are locked down across both API routes and UI, while MCP-authorized members can self-manage their own personal MCP tokens.
    - Enforces mandatory password change on first login, account activation toggles, session max TTL, and idle timeout eviction.
 
 2. **Server-Side Credential Custody & Secret Redaction**
@@ -66,6 +67,18 @@ Upstream DBX provides a fast, modern workbench supporting 100+ databases. **DBX 
    - **Dedicated `audit.db` + SHA-256 Tamper-Evident Hash Chain**: Every entry links `prev_hash -> entry_hash`. If the audit store fails to persist an entry, the gateway **fails closed** and aborts the database operation.
    - Includes a full-page **Team & Audit** workspace tab with multi-dimensional filtering, full statement inspection, JSONL export, and one-click hash-chain integrity verification.
 
+5. **Multi-Tenant MCP Gateway (User/Group Modes, Personal Tokens & Audited AI Access)**
+   - **Standalone User & Group MCP Modes**: Administrators grant MCP permissions independently to users or Team Groups (effective mode resolves to the highest tier across direct user settings and group memberships; `auditor` accounts are permanently locked to `disabled`):
+     - `disabled`: Blocks `/mcp` access and personal token issuance.
+     - `read_only`: Restricts visible connections and databases to the user's effective grants while capping **all** MCP tool calls and SQL/NoSQL statements at read-only `query` execution—even if the user holds `dml` or `ddl` permissions in the Web workbench.
+     - `inherit` (*Follow User Perms*): Mirrors the user's effective connection, database, and 5-action authorization matrix (`query` / `dml` / `ddl` / `export` / `admin`); creating, editing, or deleting connections over MCP remains restricted to `admin`.
+   - **Per-User Personal Bearer Tokens (`dbx_mcp_*`)**:
+     - Replaces shared global MCP tokens with user-bound personal tokens (`Authorization: Bearer dbx_mcp_<secret>`) self-issued in **Team & Audit → My Access**, with one-click Streamable HTTP client configs for **Claude Code, Cursor, VS Code, Windsurf, OpenCode, and Antigravity**.
+     - Stores only SHA-256 token hashes and prefixes in `team.db` with `last_used_at` tracking; supports user self-revocation and instant administrator force-revocation (immediately evicting active MCP session credentials).
+   - **Secret Redaction & Unified Fail-Closed MCP Auditing**:
+     - Connection passwords and SSH keys remain redacted from all MCP tool responses.
+     - Token lifecycle events (`MCP:ISSUE_TOKEN`, `MCP:REVOKE_TOKEN`, `IAM:REVOKE_MCP_TOKEN`) and every SQL query, Redis command, MongoDB operation, or denied tool call executed via `/mcp` are attributed to the token owner (`mcp:<token_id>`) and persisted into the **Fail-Closed SHA-256 hash-chained `audit.db`**.
+
 ---
 
 ## Comparison with Upstream DBX
@@ -77,7 +90,8 @@ Upstream DBX provides a fast, modern workbench supporting 100+ databases. **DBX 
 | **Connection Secrets** | Editable by any logged-in session | Admin-configured only; secrets & AI keys redacted for members |
 | **Authorization** | Full access once authenticated | Connection + Database scope + 5 action permissions (`query`/`dml`/`ddl`/`export`/`admin`) |
 | **Execution Auditing** | User-mutable query history | Fail-Closed unified audit gateway (`audit.db`) + SHA-256 hash chain |
-| **Host Admin Boundary** | All settings tabs open | Non-admin users locked out of Drivers, Plugins, Backups, Tunnels & MCP |
+| **MCP AI Gateway** | Single shared global token with full connection access | User/Group MCP modes (`disabled`/`read_only`/`inherit`), personal `dbx_mcp_*` tokens, DB-scoped RBAC & SQL audit |
+| **Host Admin Boundary** | All settings tabs open | Non-admin users locked out of Drivers, Plugins, Backups, Tunnels & global MCP settings |
 | **Versioning** | `v0.6.84` | `v0.6.84-team.2` (tracks upstream driver baseline explicitly) |
 
 ---
@@ -137,6 +151,33 @@ DBX_ADMIN_PASSWORD='ChangeMe-StrongPassword!' ./dbx-team
 
 ---
 
+## Team MCP Gateway Setup (Claude Code / Cursor / VS Code)
+
+DBX Team Edition exposes a built-in Streamable HTTP MCP endpoint (`/mcp`) governed by Team IAM and the unified audit gateway:
+
+1. **Enable the `/mcp` HTTP Listener (`admin`)**
+   - In **Settings → MCP**, enable the Web MCP HTTP endpoint and configure the **Allowed Hosts** list (e.g., `dbx.example.com, 127.0.0.1:4224`) for DNS-rebinding protection; **or** configure it declaratively via `DBX_WEB_MCP_ENABLED=1` and `DBX_WEB_MCP_ALLOWED_HOSTS`.
+2. **Assign User or Group MCP Permissions (`admin`)**
+   - Open **Team & Audit → Users** (or **Groups**) and set the target user or group's MCP mode to **Read-only (`read_only`)** or **Follow User Perms (`inherit`)**.
+3. **Generate a Personal Token & Connect Your AI Client (`member` / `admin`)**
+   - Open **Team & Audit → My Access**, generate a labeled personal token (`dbx_mcp_...`, shown in plaintext once), and click **Client Setup Config** to copy ready-to-use snippets for **Claude Code**, **Cursor**, **VS Code**, **Windsurf**, **OpenCode**, or **Antigravity**:
+
+```json
+{
+  "mcpServers": {
+    "dbx": {
+      "type": "http",
+      "url": "http://<server-ip>:4224/mcp",
+      "headers": {
+        "Authorization": "Bearer ${DBX_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+---
+
 ## Environment Variables
 
 | Variable | Default | Description |
@@ -153,6 +194,9 @@ DBX_ADMIN_PASSWORD='ChangeMe-StrongPassword!' ./dbx-team
 | `DBX_SESSION_IDLE_MINUTES` | `60` | Session idle timeout in minutes |
 | `DBX_WEB_COOKIE_SECURE` | `0` | Set to `1` behind an HTTPS reverse proxy to enforce `Secure` session cookies |
 | `DBX_PUBLIC_BASE_PATH` | `/` | Optional URL path prefix when hosted under a reverse-proxy subpath |
+| `DBX_WEB_MCP_ENABLED` | *(unset — Web UI managed)* | Optional declarative toggle (`1` / `0`) to manage and lock the `/mcp` HTTP endpoint via environment |
+| `DBX_WEB_MCP_ALLOWED_HOSTS` | *(empty)* | Comma-separated `Host` allowlist required when `DBX_WEB_MCP_ENABLED=1` (e.g., `dbx.example.com,127.0.0.1:4224`) |
+| `DBX_WEB_MCP_ALLOWED_ORIGINS` | *(empty)* | Optional comma-separated `Origin` allowlist for browser-based MCP clients |
 | `DBX_TEAM_UPDATE_REPO` | `Tiath/dbx-team` | GitHub repository queried by administrators for Team Edition release checks |
 
 ---
