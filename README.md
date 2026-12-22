@@ -1,5 +1,11 @@
 <div align="center">
-  <h1>DBX Team Edition</h1>
+  <p>
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/brand/svg/dbx-team-lockup-badge-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="docs/brand/svg/dbx-team-lockup-badge-light.svg" />
+      <img alt="DBX Team Edition" src="docs/brand/svg/dbx-team-lockup-badge-light.svg" width="400" />
+    </picture>
+  </p>
   <p><strong>Multi-Tenant Database Web Workbench &amp; Fail-Closed Unified Execution Audit Gateway</strong></p>
 
   <p>

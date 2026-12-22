@@ -1237,6 +1237,12 @@ const ADMIN_ONLY_TOOLBAR_KEYS = new Set<ToolbarItemKey>(["newConnection", "drive
 const canManageServerSettings = computed(() => settingsStore.canManageServerAdmin);
 const openSourceRepoUrl = computed(() => (settingsStore.isTeamMode ? "https://github.com/Tiath/dbx-team" : "https://github.com/t8y2/dbx"));
 const openSourceRepoLabel = computed(() => (settingsStore.isTeamMode ? "github.com/Tiath/dbx-team" : "github.com/t8y2/dbx"));
+const isZhLocale = computed(() => currentLocale().toLowerCase().startsWith("zh"));
+const teamComplianceNotice = computed(() =>
+  isZhLocale.value
+    ? "DBX Team Edition (Tiath/dbx-team) 是基于开源项目 t8y2/dbx (Apache License 2.0) 构建的社区多租户与统一执行审计发行版，由社区独立维护，非上游官方出品。涉及团队账号 (IAM)、库级权限 (RBAC) 或执行审计网关的问题请提交至 Tiath/dbx-team，请勿误报至上游社区渠道。"
+    : "DBX Team Edition (Tiath/dbx-team) is an independent, community-maintained multi-tenant and unified audit distribution built upon open-source t8y2/dbx (Apache-2.0). Unaffiliated with upstream t8y2/dbx; please report Team IAM, RBAC, or audit gateway issues to Tiath/dbx-team.",
+);
 function resolveAllowedSettingsCategory(tab?: string): SettingsCategory {
   const resolved = resolveSettingsCategory(tab);
   return !canManageServerSettings.value && ADMIN_ONLY_SETTINGS_CATEGORIES.has(resolved) ? "appearance" : resolved;
@@ -10494,7 +10500,7 @@ onUnmounted(() => {
                 <div class="settings-appearance-choice-grid settings-icon-theme-grid">
                   <Button type="button" variant="outline" class="settings-choice-card h-auto min-w-0 justify-start overflow-hidden whitespace-normal border p-3" :class="editIconTheme === 'default' ? 'dbx-choice-selected' : ''" @click="setIconTheme('default')">
                     <div class="flex w-full min-w-0 items-center gap-3 text-left">
-                      <img :src="webPath('/icon-preview-default.png')" alt="DBX" class="h-12 w-12 shrink-0" />
+                      <img :src="webPath('/icon-preview-default.png')" alt="DBX Team" class="h-12 w-12 shrink-0" />
                       <div class="min-w-0 text-left">
                         <div class="text-sm font-medium">
                           {{ t("settings.iconThemeDefault") }}
@@ -10507,7 +10513,7 @@ onUnmounted(() => {
                   </Button>
                   <Button type="button" variant="outline" class="settings-choice-card h-auto min-w-0 justify-start overflow-hidden whitespace-normal border p-3" :class="editIconTheme === 'black' ? 'dbx-choice-selected' : ''" @click="setIconTheme('black')">
                     <div class="flex w-full min-w-0 items-center gap-3 text-left">
-                      <img :src="webPath('/icon-preview-black.png')" alt="DBX" class="h-12 w-12 shrink-0" />
+                      <img :src="webPath('/icon-preview-black.png')" alt="DBX Team" class="h-12 w-12 shrink-0" />
                       <div class="min-w-0 text-left">
                         <div class="text-sm font-medium">
                           {{ t("settings.iconThemeBlack") }}
@@ -15239,6 +15245,32 @@ LIMIT 100;</pre>
             </section>
 
             <section v-else-if="activeSettingsTab === 'about'" data-settings-search-id="about" :class="['flex flex-col gap-5 py-2', settingsSearchTargetClass('about')]">
+              <div class="rounded-lg border bg-muted/15 p-4">
+                <div class="flex flex-col gap-3 sm:flex-row sm:items-start">
+                  <AppLogo variant="tile" class="h-12 w-12 shrink-0 rounded-xl shadow-sm" />
+                  <div class="min-w-0 flex-1 space-y-1.5">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="text-sm font-bold tracking-tight">DBX Team Edition</span>
+                      <span class="rounded border border-[#2B4ACB]/70 bg-[#2B4ACB]/8 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-[#2B4ACB] dark:border-[#22D3EE]/75 dark:bg-[#0F172A] dark:text-[#22D3EE]">COMMUNITY · APACHE-2.0</span>
+                    </div>
+                    <p class="text-xs leading-relaxed text-muted-foreground">
+                      {{ teamComplianceNotice }}
+                    </p>
+                    <div class="flex flex-wrap items-center gap-3 pt-0.5 text-xs">
+                      <button type="button" class="inline-flex items-center gap-1 font-medium text-primary hover:underline" @click="openExternalUrl('https://github.com/Tiath/dbx-team')">
+                        <span>Tiath/dbx-team</span>
+                        <ExternalLink class="h-3 w-3" />
+                      </button>
+                      <span class="text-muted-foreground/50">·</span>
+                      <button type="button" class="inline-flex items-center gap-1 text-muted-foreground hover:text-foreground hover:underline" @click="openExternalUrl('https://github.com/t8y2/dbx')">
+                        <span>{{ isZhLocale ? "上游开源项目 t8y2/dbx" : "Upstream Project t8y2/dbx" }}</span>
+                        <ExternalLink class="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               <div class="rounded-lg border p-4">
                 <div class="settings-about-section-header flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                   <div class="min-w-0 space-y-1">
@@ -15384,7 +15416,7 @@ LIMIT 100;</pre>
                 </button>
                 <button type="button" class="rounded-lg border p-4 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="openExternalUrl('https://dbxio.com')">
                   <div class="flex items-center gap-2 text-sm font-medium">
-                    <AppLogo class="h-7 w-7" />
+                    <AppLogo variant="mark" class="h-7 w-7" />
                     {{ t("settings.officialDocs") }}
                     <ExternalLink class="ml-auto h-3.5 w-3.5 text-muted-foreground" />
                   </div>

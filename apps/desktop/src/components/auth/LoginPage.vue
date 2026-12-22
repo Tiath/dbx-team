@@ -149,9 +149,13 @@ onMounted(() => {
   <div class="flex items-center justify-center h-screen bg-gradient-to-br from-background via-background to-blue-950/20">
     <div class="w-[360px] space-y-8">
       <div class="flex flex-col items-center gap-4">
-        <AppLogo class="w-20 h-20 rounded-2xl shadow-lg shadow-blue-500/20" />
+        <AppLogo variant="tile" class="w-20 h-20 rounded-2xl shadow-lg shadow-cyan-500/15" />
         <div class="text-center">
-          <h1 class="text-2xl font-bold tracking-tight">DBX</h1>
+          <h1 class="inline-flex items-center justify-center gap-2 text-2xl font-bold tracking-tight">
+            <span>DBX</span>
+            <span class="h-5 w-px bg-border" aria-hidden="true" />
+            <span class="text-lg font-bold tracking-[0.18em] text-[#2B4ACB] dark:text-[#22D3EE]">TEAM</span>
+          </h1>
           <p class="text-sm text-muted-foreground mt-1">
             {{ teamMode ? (setupMode ? (isZh ? "初始化团队管理员账号" : "Initialize Team Administrator") : isZh ? "使用团队内置账号登录" : "Sign in with your team account") : setupMode ? t("auth.setupDescription") : t("auth.loginDescription") }}
           </p>
@@ -194,7 +198,18 @@ onMounted(() => {
         </Button>
       </form>
 
-      <p class="text-center text-xs text-muted-foreground/50">Powered by DBX</p>
+      <div class="space-y-1 text-center text-[11px] leading-relaxed text-muted-foreground/55">
+        <div class="flex flex-wrap items-center justify-center gap-1">
+          <span>{{ isZh ? "DBX Team 社区多租户版 · 基于开源项目" : "DBX Team Community Edition · Built on open-source" }}</span>
+          <a href="https://github.com/t8y2/dbx" target="_blank" rel="noopener noreferrer" class="underline decoration-muted-foreground/30 underline-offset-2 hover:text-foreground">t8y2/dbx</a>
+          <span>(Apache-2.0)</span>
+        </div>
+        <div class="flex flex-wrap items-center justify-center gap-1 text-[10px] text-muted-foreground/45">
+          <span>{{ isZh ? "由社区独立维护 ·" : "Independently maintained ·" }}</span>
+          <a href="https://github.com/Tiath/dbx-team" target="_blank" rel="noopener noreferrer" class="hover:text-foreground">Tiath/dbx-team</a>
+          <span>{{ isZh ? "· 非上游官方出品" : "· Unaffiliated with upstream" }}</span>
+        </div>
+      </div>
     </div>
   </div>
 </template>
