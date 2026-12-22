@@ -10,7 +10,7 @@
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="Apache-2.0 License" /></a>
-    <img src="https://img.shields.io/badge/Upstream_Baseline-dbx_v0.6.83-0F172A" alt="Upstream Baseline v0.6.83" />
+    <img src="https://img.shields.io/badge/Upstream_Baseline-dbx_v0.6.84-0F172A" alt="Upstream Baseline v0.6.84" />
     <img src="https://img.shields.io/badge/Platform-linux%2Famd64_%7C_linux%2Farm64-2563EB" alt="Multi-arch Docker" />
     <img src="https://img.shields.io/badge/Audit_Gateway-SHA--256_Hash_Chain-059669" alt="SHA-256 Hash Chain" />
   </p>
@@ -78,7 +78,7 @@ Upstream DBX provides a fast, modern workbench supporting 100+ databases. **DBX 
 | **Authorization** | Full access once authenticated | Connection + Database scope + 5 action permissions (`query`/`dml`/`ddl`/`export`/`admin`) |
 | **Execution Auditing** | User-mutable query history | Fail-Closed unified audit gateway (`audit.db`) + SHA-256 hash chain |
 | **Host Admin Boundary** | All settings tabs open | Non-admin users locked out of Drivers, Plugins, Backups, Tunnels & MCP |
-| **Versioning** | `v0.6.83` | `v0.6.83-team.1` (tracks upstream driver baseline explicitly) |
+| **Versioning** | `v0.6.84` | `v0.6.84-team.2` (tracks upstream driver baseline explicitly) |
 
 ---
 
@@ -130,8 +130,8 @@ Open `http://<server-ip>:4224`, sign in as `admin`, and open **Team & Audit** fr
 Download the prebuilt archive (with embedded frontend assets) for `x86_64` or `aarch64` from [GitHub Releases](https://github.com/Tiath/dbx-team/releases):
 
 ```bash
-tar -xzf dbx-team-v0.6.83-team.1-linux-x86_64.tar.gz
-cd dbx-team-v0.6.83-team.1-linux-x86_64
+tar -xzf dbx-team-v0.6.84-team.2-linux-x86_64.tar.gz
+cd dbx-team-v0.6.84-team.2-linux-x86_64
 DBX_ADMIN_PASSWORD='ChangeMe-StrongPassword!' ./dbx-team
 ```
 
@@ -159,7 +159,7 @@ DBX_ADMIN_PASSWORD='ChangeMe-StrongPassword!' ./dbx-team
 
 ## Versioning & Upstream Synchronization
 
-- **Version Scheme**: `v<upstream-baseline>-team.<revision>` (e.g., `v0.6.83-team.1`), making both the upstream database driver baseline and the Team Edition iteration immediately clear.
+- **Version Scheme**: `v<upstream-baseline>-team.<revision>` (e.g., `v0.6.84-team.2`), making both the upstream database driver baseline and the Team Edition iteration immediately clear.
 - **Branch Strategy**:
   - `main`: Default primary branch for DBX Team Edition releases and continuous development.
   - `upstream-main`: Mirrors upstream `https://github.com/t8y2/dbx.git` (`main`). Because Team IAM and the audit gateway live in isolated `team/` modules (`crates/dbx-core/src/team/`, `crates/dbx-web/src/team/`, `apps/desktop/src/components/team/`), upstream driver and editor improvements can be merged cleanly via `git merge upstream-main`.

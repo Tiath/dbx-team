@@ -9,7 +9,7 @@
 FROM ubuntu:24.04
 LABEL org.opencontainers.image.source="https://github.com/Tiath/dbx-team"
 ARG TARGETARCH
-ARG DBX_TEAM_VERSION=0.6.83-team.1
+ARG DBX_TEAM_VERSION=0.6.84-team.2
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

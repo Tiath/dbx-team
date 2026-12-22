@@ -10,7 +10,7 @@
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="Apache-2.0 License" /></a>
-    <img src="https://img.shields.io/badge/Upstream_Baseline-dbx_v0.6.83-0F172A" alt="Upstream Baseline v0.6.83" />
+    <img src="https://img.shields.io/badge/Upstream_Baseline-dbx_v0.6.84-0F172A" alt="Upstream Baseline v0.6.84" />
     <img src="https://img.shields.io/badge/Platform-linux%2Famd64_%7C_linux%2Farm64-2563EB" alt="Multi-arch Docker" />
     <img src="https://img.shields.io/badge/Audit_Gateway-SHA--256_Hash_Chain-059669" alt="SHA-256 Hash Chain" />
   </p>
@@ -78,7 +78,7 @@
 | **权限粒度** | 无多用户隔离 | 连接级 + 数据库级 + 5 类操作行为（`query`/`dml`/`ddl`/`export`/`admin`） |
 | **执行审计** | 本地历史记录（客户端可清理） | 服务端统一执行审计网关 + `audit.db` 独立卷 + SHA-256 哈希链 |
 | **系统安全边界** | 全部设置模块对当前用户开放 | 成员端自动锁定驱动/插件/备份/隧道/MCP 等主机级模块 |
-| **版本命名** | `v0.6.83` | `v0.6.83-team.1`（清晰对齐上游驱动基线版本） |
+| **版本命名** | `v0.6.84` | `v0.6.84-team.2`（清晰对齐上游驱动基线版本） |
 
 ---
 
@@ -130,8 +130,8 @@ docker compose up -d
 从 [GitHub Releases](https://github.com/Tiath/dbx-team/releases) 下载对应架构的预编译包（已内嵌前端静态资源，单二进制即可运行）：
 
 ```bash
-tar -xzf dbx-team-v0.6.83-team.1-linux-x86_64.tar.gz
-cd dbx-team-v0.6.83-team.1-linux-x86_64
+tar -xzf dbx-team-v0.6.84-team.2-linux-x86_64.tar.gz
+cd dbx-team-v0.6.84-team.2-linux-x86_64
 DBX_ADMIN_PASSWORD='ChangeMe-StrongPassword!' ./dbx-team
 ```
 
@@ -159,7 +159,7 @@ DBX_ADMIN_PASSWORD='ChangeMe-StrongPassword!' ./dbx-team
 
 ## 版本命名与上游同步机制
 
-- **版本规范**：采用 `v<上游基线版本>-team.<修订号>`（例如 `v0.6.83-team.1`），既清晰标识对齐的上游数据库驱动基线版本，又独立追踪 Team 多租户特性的演进版本。
+- **版本规范**：采用 `v<上游基线版本>-team.<修订号>`（例如 `v0.6.84-team.2`），既清晰标识对齐的上游数据库驱动基线版本，又独立追踪 Team 多租户特性的演进版本。
 - **分支模型**：
   - `main`：多租户与统一审计发行版主分支（仓库默认分支）。
   - `upstream-main`：只读跟踪上游 `https://github.com/t8y2/dbx.git` 的 `main` 分支；多租户核心实现解耦在 `crates/dbx-core/src/team/`、`crates/dbx-web/src/team/` 与 `apps/desktop/src/components/team/` 独立模块中，可定期平滑合并上游新增数据库驱动与工作台特性。
