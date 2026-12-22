@@ -592,7 +592,7 @@ fn add_mq_routes(router: Router<Arc<WebState>>) -> Router<Arc<WebState>> {
     router
 }
 
-fn main() -> ExitCode {
+pub fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if help_requested(&args) {
         print!("{HELP_TEXT}");

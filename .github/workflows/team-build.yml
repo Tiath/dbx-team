@@ -39,6 +39,8 @@ jobs:
     outputs:
       baseline_image: ${{ steps.detect.outputs.baseline_image }}
       baseline_ok: ${{ steps.detect.outputs.baseline_ok }}
+      sha_image: ${{ steps.detect.outputs.sha_image }}
+      sha_verified: ${{ steps.detect.outputs.sha_verified }}
       frontend: ${{ steps.detect.outputs.frontend }}
       rust: ${{ steps.detect.outputs.rust }}
       rust_core: ${{ steps.detect.outputs.rust_core }}
@@ -55,11 +57,17 @@ jobs:
         run: |
           set -euo pipefail
           owner_lc="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
-          baseline_image="ghcr.io/${owner_lc}/dbx-team:latest"
+          image_repo="ghcr.io/${owner_lc}/dbx-team"
+          baseline_image="${image_repo}:latest"
+          sha_image="${image_repo}:sha-${GITHUB_SHA::12}"
 
           baseline_ok="false"
+          sha_verified="false"
           if [[ "$FORCE_FULL" != "true" && "${{ github.event_name }}" != "pull_request" ]]; then
             echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null 2>&1 || true
+            if docker manifest inspect "$sha_image" >/dev/null 2>&1; then
+              sha_verified="true"
+            fi
             if docker manifest inspect "$baseline_image" >/dev/null 2>&1; then
               baseline_ok="true"
             fi
@@ -69,7 +77,12 @@ jobs:
           build_rust="true"
           test_rust_core="true"
 
-          if [[ "$FORCE_FULL" != "true" && "$baseline_ok" == "true" ]]; then
+          if [[ "$sha_verified" == "true" ]]; then
+            echo "Found pre-verified GHCR image for commit ${GITHUB_SHA}: ${sha_image} — skipping duplicate compile jobs"
+            build_frontend="false"
+            build_rust="false"
+            test_rust_core="false"
+          elif [[ "$FORCE_FULL" != "true" && "$baseline_ok" == "true" ]]; then
             diff_files=""
             if [[ "${{ github.ref }}" != "refs/heads/main" && "${{ github.ref }}" != "refs/heads/team/main" ]]; then
               git fetch --no-tags --depth=1 origin main >/dev/null 2>&1 || true
@@ -113,10 +126,12 @@ jobs:
 
           echo "baseline_image=${baseline_image}" >> "$GITHUB_OUTPUT"
           echo "baseline_ok=${baseline_ok}" >> "$GITHUB_OUTPUT"
+          echo "sha_image=${sha_image}" >> "$GITHUB_OUTPUT"
+          echo "sha_verified=${sha_verified}" >> "$GITHUB_OUTPUT"
           echo "frontend=${build_frontend}" >> "$GITHUB_OUTPUT"
           echo "rust=${build_rust}" >> "$GITHUB_OUTPUT"
           echo "rust_core=${test_rust_core}" >> "$GITHUB_OUTPUT"
-          echo "Layer plan => baseline_ok=${baseline_ok} (${baseline_image}), frontend=${build_frontend}, rust=${build_rust}, rust_core=${test_rust_core}"
+          echo "Layer plan => sha_verified=${sha_verified} (${sha_image}), baseline_ok=${baseline_ok} (${baseline_image}), frontend=${build_frontend}, rust=${build_rust}, rust_core=${test_rust_core}"
 
   frontend-verify:
     name: Frontend Typecheck, Lint & Build
@@ -280,19 +295,20 @@ jobs:
           echo "CC=${SCCACHE_PATH} cc" >> "$GITHUB_ENV"
           echo "CXX=${SCCACHE_PATH} c++" >> "$GITHUB_ENV"
 
-      - name: Rust cargo registry cache
+      - name: Rust cargo & dependency target cache
         uses: swatinem/rust-cache@v2
         with:
-          prefix-key: v2-team-cargo-reg
+          prefix-key: v3-team-cargo-deps
           workspaces: "./ -> target"
-          shared-key: team-cargo-reg-linux-x86_64
-          cache-targets: false
-          cache-on-failure: true
+          shared-key: team-cargo-deps-linux-x86_64
+          cache-targets: true
+          cache-workspace-crates: false
+          cache-on-failure: false
 
       - name: Run dbx-core team IAM, classifier & Fail-Closed audit unit tests
         if: needs.changes.outputs.rust_core == 'true'
         run: |
-          if ! out="$(mold -run cargo test --locked -p dbx-core --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher" --lib team:: 2>&1)"; then
+          if ! out="$(mold -run cargo test --locked -p dbx-core --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,openapi,sqlite-sqlcipher" --lib team:: 2>&1)"; then
             msg="${out: -3500}"
             msg="${msg//'%'/'%25'}"
             msg="${msg//$'\r'/''}"
@@ -305,7 +321,7 @@ jobs:
 
       - name: Run dbx-web team auth, route gate & role boundary integration tests
         run: |
-          if ! out="$(mold -run cargo test --locked -p dbx-web --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher" --bin dbx-web team:: 2>&1)"; then
+          if ! out="$(mold -run cargo test --locked -p dbx-web --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher" --lib team:: 2>&1)"; then
             msg="${out: -3500}"
             msg="${msg//'%'/'%25'}"
             msg="${msg//$'\r'/''}"
@@ -318,7 +334,7 @@ jobs:
 
       - name: Compile and strip dbx-web server binary
         run: |
-          if ! out="$(mold -run cargo build --locked -p dbx-web --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher" 2>&1)"; then
+          if ! out="$(mold -run cargo build --locked -p dbx-web --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher" --bin dbx-web 2>&1)"; then
             msg="${out: -3500}"
             msg="${msg//'%'/'%25'}"
             msg="${msg//$'\r'/''}"
@@ -383,8 +399,20 @@ jobs:
           name: team-dbx-web-linux-amd64
           path: artifacts/amd64
 
+      - name: Pull pre-verified same-SHA container image from GHCR
+        if: needs.changes.outputs.sha_verified == 'true'
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
+          SHA_IMAGE: ${{ needs.changes.outputs.sha_image }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null 2>&1 || true
+          echo "Reusing pre-verified image for commit ${GITHUB_SHA}: ${SHA_IMAGE}"
+          docker pull "$SHA_IMAGE"
+          docker tag "$SHA_IMAGE" dbx-team:ci
+
       - name: Reuse unchanged artifacts from baseline GHCR image
-        if: needs.frontend-verify.result != 'success' || needs.rust-verify.result != 'success'
+        if: needs.changes.outputs.sha_verified != 'true' && (needs.frontend-verify.result != 'success' || needs.rust-verify.result != 'success')
         env:
           GHCR_TOKEN: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
           BASELINE_IMAGE: ${{ needs.changes.outputs.baseline_image }}
@@ -407,6 +435,7 @@ jobs:
           fi
 
       - name: Ensure stripped binary & inspect artifact sizes
+        if: needs.changes.outputs.sha_verified != 'true'
         run: |
           strip --strip-all artifacts/amd64/dbx-web || true
           chmod 0755 artifacts/amd64/dbx-web
@@ -414,9 +443,11 @@ jobs:
           du -sh artifacts/dist
 
       - name: Setup Docker Buildx
+        if: needs.changes.outputs.sha_verified != 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: Build single-instance dbx-team Docker image with GHA layer cache
+        if: needs.changes.outputs.sha_verified != 'true'
         run: |
           docker buildx build \
             --load \
