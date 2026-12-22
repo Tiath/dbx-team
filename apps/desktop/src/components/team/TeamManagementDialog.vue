@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import PasswordInput from "@/components/ui/PasswordInput.vue";
 import { SearchableSelect } from "@/components/ui/searchable-select";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import type { AuthenticatedTeamUser, TeamRole } from "@/lib/startup/startupAuthentication";
 import { buildAuditConnectionOptions, buildAuditEngineOptions, normalizeAuditDbType, resolveAuditEngineLabel, type AuditConnectionOption, type AuditEngineOption } from "@/lib/team/auditFilterOptions";
 import {
@@ -273,11 +274,77 @@ function handleAuditConnectionChange(nextConnectionId: string) {
   void loadAuditPage(true);
 }
 
+const ALL_SELECT_VALUE = "__all__";
+const teamSelectTriggerClass = "cursor-pointer gap-2 pr-2.5 text-xs [&>svg]:size-3.5 [&[data-state=open]>svg]:rotate-180 [&>svg]:transition-transform [&>svg]:duration-150";
+const teamSearchableTriggerClass = "cursor-pointer gap-2 pr-2.5 text-xs [&[data-state=open]>svg]:rotate-180 [&>svg]:transition-transform [&>svg]:duration-150";
+
+const activeConnectionMap = computed(() => new Map(connections.value.map((c) => [c.id, c])));
+const activeConnectionOptionValues = computed<string[]>(() => connections.value.map((c) => c.id));
+const grantSubjectOptionValues = computed<string[]>(() => (grantSubjectType.value === "user" ? users.value.map((u) => u.id) : groups.value.map((g) => g.id)));
+const grantFilterSubjectValues = computed<string[]>(() => ["", ...users.value.map((u) => `user:${u.id}`), ...groups.value.map((g) => `group:${g.id}`)]);
+const grantFilterConnectionValues = computed<string[]>(() => ["", ...connections.value.map((c) => c.id)]);
+
+function activeConnectionOptionText(id: string): string {
+  if (!id) return isZh.value ? "请选择数据库连接" : "Select connection";
+  const conn = activeConnectionMap.value.get(id);
+  return conn ? `${conn.name} [${engineLabel(conn.dbType)}]` : id;
+}
+
+function grantSubjectOptionText(id: string): string {
+  if (!id) return grantSubjectType.value === "user" ? (isZh.value ? "请选择团队用户" : "Select user") : isZh.value ? "请选择用户组" : "Select group";
+  if (grantSubjectType.value === "user") {
+    const u = users.value.find((item) => item.id === id);
+    return u ? `${u.displayName || u.username} (@${u.username} · ${u.role})` : id;
+  }
+  const g = groups.value.find((item) => item.id === id);
+  return g ? `${g.name} (${g.memberUserIds.length})` : id;
+}
+
+function grantFilterSubjectText(key: string): string {
+  if (!key) return isZh.value ? "全部用户与分组" : "All Users & Groups";
+  if (key.startsWith("user:")) {
+    return subjectLabel("user", key.slice(5));
+  }
+  if (key.startsWith("group:")) {
+    return subjectLabel("group", key.slice(6));
+  }
+  return key;
+}
+
+function grantFilterConnectionText(id: string): string {
+  if (!id) return isZh.value ? "全部数据库连接" : "All Connections";
+  return activeConnectionOptionText(id);
+}
+
 function handleAuditCategoryChange() {
   if (isNonDbAuditCategory.value) {
     auditFilterDbType.value = "";
     auditFilterConnectionId.value = "";
   }
+  void loadAuditPage(true);
+}
+
+function onSelectAuditCategory(val: unknown) {
+  const next = String(val ?? "");
+  auditFilterCategory.value = next === ALL_SELECT_VALUE ? "" : next;
+  handleAuditCategoryChange();
+}
+
+function onSelectAuditPerm(val: unknown) {
+  const next = String(val ?? "");
+  auditFilterPerm.value = next === ALL_SELECT_VALUE ? "" : next;
+  void loadAuditPage(true);
+}
+
+function onSelectAuditDecision(val: unknown) {
+  const next = String(val ?? "");
+  auditFilterDecision.value = next === ALL_SELECT_VALUE ? "" : next;
+  void loadAuditPage(true);
+}
+
+function onSelectAuditStatus(val: unknown) {
+  const next = String(val ?? "");
+  auditFilterStatus.value = next === ALL_SELECT_VALUE ? "" : next;
   void loadAuditPage(true);
 }
 
@@ -1058,7 +1125,8 @@ async function handleChangeOwnPassword() {
                   :disabled="isNonDbAuditCategory || auditEngineOptions.length === 0"
                   clearable
                   clear-selected-option
-                  trigger-class="h-8 text-xs"
+                  :trigger-class="`h-8 ${teamSearchableTriggerClass}`"
+                  trigger-icon-class="size-3.5 text-muted-foreground"
                   list-class="w-60"
                   item-class="text-xs"
                   @update:model-value="handleAuditEngineChange"
@@ -1108,7 +1176,8 @@ async function handleChangeOwnPassword() {
                   :disabled="isNonDbAuditCategory || auditConnectionOptions.length === 0"
                   clearable
                   clear-selected-option
-                  trigger-class="h-8 text-xs"
+                  :trigger-class="`h-8 ${teamSearchableTriggerClass}`"
+                  trigger-icon-class="size-3.5 text-muted-foreground"
                   list-class="w-72"
                   item-class="text-xs"
                   @update:model-value="handleAuditConnectionChange"
@@ -1147,33 +1216,45 @@ async function handleChangeOwnPassword() {
                   </template>
                 </SearchableSelect>
               </div>
-              <select v-model="auditFilterCategory" class="h-8 rounded-md border border-input bg-background px-2 text-xs" @change="handleAuditCategoryChange">
-                <option value="">{{ isZh ? "全部事件类别" : "All Categories" }}</option>
-                <option value="execution">{{ isZh ? "数据库执行" : "DB Execution" }}</option>
-                <option value="export">{{ isZh ? "数据导出" : "Data Export" }}</option>
-                <option value="auth">{{ isZh ? "登录认证" : "Auth" }}</option>
-                <option value="management">{{ isZh ? "权限管理" : "IAM Admin" }}</option>
-              </select>
-              <select v-model="auditFilterPerm" class="h-8 rounded-md border border-input bg-background px-2 text-xs" @change="loadAuditPage(true)">
-                <option value="">{{ isZh ? "全部操作类型" : "All Actions" }}</option>
-                <option value="query">{{ isZh ? "数据查询 (query)" : "Query" }}</option>
-                <option value="dml">{{ isZh ? "数据变更 (dml)" : "DML" }}</option>
-                <option value="ddl">{{ isZh ? "结构变更 (ddl)" : "DDL" }}</option>
-                <option value="export">{{ isZh ? "数据导出 (export)" : "Export" }}</option>
-                <option value="admin">{{ isZh ? "高危运维 (admin)" : "Admin" }}</option>
-              </select>
-              <select v-model="auditFilterDecision" class="h-8 rounded-md border border-input bg-background px-2 text-xs" @change="loadAuditPage(true)">
-                <option value="">{{ isZh ? "全部决策" : "All Decisions" }}</option>
-                <option value="allowed">{{ isZh ? "放行 (allowed)" : "Allowed" }}</option>
-                <option value="denied">{{ isZh ? "拒绝执行 (denied)" : "Denied" }}</option>
-              </select>
-              <select v-model="auditFilterStatus" class="h-8 rounded-md border border-input bg-background px-2 text-xs" @change="loadAuditPage(true)">
-                <option value="">{{ isZh ? "全部状态" : "All Status" }}</option>
-                <option value="ok">OK</option>
-                <option value="error">Error</option>
-                <option value="denied">Denied</option>
-                <option value="cancelled">Cancelled</option>
-              </select>
+              <Select :model-value="auditFilterCategory || ALL_SELECT_VALUE" @update:model-value="onSelectAuditCategory">
+                <SelectTrigger :class="`h-8 min-w-[120px] ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem :value="ALL_SELECT_VALUE" class="text-xs">{{ isZh ? "全部事件类别" : "All Categories" }}</SelectItem>
+                  <SelectItem value="execution" class="text-xs">{{ isZh ? "数据库执行" : "DB Execution" }}</SelectItem>
+                  <SelectItem value="export" class="text-xs">{{ isZh ? "数据导出" : "Data Export" }}</SelectItem>
+                  <SelectItem value="auth" class="text-xs">{{ isZh ? "登录认证" : "Auth" }}</SelectItem>
+                  <SelectItem value="management" class="text-xs">{{ isZh ? "权限管理" : "IAM Admin" }}</SelectItem>
+                </SelectContent>
+              </Select>
+              <Select :model-value="auditFilterPerm || ALL_SELECT_VALUE" @update:model-value="onSelectAuditPerm">
+                <SelectTrigger :class="`h-8 min-w-[132px] ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem :value="ALL_SELECT_VALUE" class="text-xs">{{ isZh ? "全部操作类型" : "All Actions" }}</SelectItem>
+                  <SelectItem value="query" class="text-xs">{{ isZh ? "数据查询 (query)" : "Query" }}</SelectItem>
+                  <SelectItem value="dml" class="text-xs">{{ isZh ? "数据变更 (dml)" : "DML" }}</SelectItem>
+                  <SelectItem value="ddl" class="text-xs">{{ isZh ? "结构变更 (ddl)" : "DDL" }}</SelectItem>
+                  <SelectItem value="export" class="text-xs">{{ isZh ? "数据导出 (export)" : "Export" }}</SelectItem>
+                  <SelectItem value="admin" class="text-xs">{{ isZh ? "高危运维 (admin)" : "Admin" }}</SelectItem>
+                </SelectContent>
+              </Select>
+              <Select :model-value="auditFilterDecision || ALL_SELECT_VALUE" @update:model-value="onSelectAuditDecision">
+                <SelectTrigger :class="`h-8 min-w-[108px] ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem :value="ALL_SELECT_VALUE" class="text-xs">{{ isZh ? "全部决策" : "All Decisions" }}</SelectItem>
+                  <SelectItem value="allowed" class="text-xs">{{ isZh ? "放行 (allowed)" : "Allowed" }}</SelectItem>
+                  <SelectItem value="denied" class="text-xs">{{ isZh ? "拒绝执行 (denied)" : "Denied" }}</SelectItem>
+                </SelectContent>
+              </Select>
+              <Select :model-value="auditFilterStatus || ALL_SELECT_VALUE" @update:model-value="onSelectAuditStatus">
+                <SelectTrigger :class="`h-8 min-w-[104px] ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem :value="ALL_SELECT_VALUE" class="text-xs">{{ isZh ? "全部状态" : "All Status" }}</SelectItem>
+                  <SelectItem value="ok" class="text-xs">OK</SelectItem>
+                  <SelectItem value="error" class="text-xs">Error</SelectItem>
+                  <SelectItem value="denied" class="text-xs">Denied</SelectItem>
+                  <SelectItem value="cancelled" class="text-xs">Cancelled</SelectItem>
+                </SelectContent>
+              </Select>
               <Input data-team-audit-search v-model="auditFilterKeyword" :placeholder="isZh ? '检索 SQL / 命令关键字...' : 'Search SQL / command...'" class="h-8 w-52 text-xs" @keydown.enter="loadAuditPage(true)" />
               <Button size="sm" class="h-8 text-xs" :disabled="loading" @click="loadAuditPage(true)">
                 <RefreshCw class="h-3.5 w-3.5 mr-1" :class="{ 'animate-spin': loading }" />
@@ -1366,22 +1447,58 @@ async function handleChangeOwnPassword() {
 
               <div class="space-y-1.5">
                 <label class="text-xs font-medium text-muted-foreground">{{ grantSubjectType === "user" ? (isZh ? "选择团队用户" : "Select User") : isZh ? "选择用户组" : "Select Group" }}</label>
-                <select v-model="grantSubjectId" class="h-8 w-full rounded-md border border-input bg-background px-2.5 text-xs">
-                  <template v-if="grantSubjectType === 'user'">
-                    <option v-for="u in users" :key="u.id" :value="u.id">{{ u.displayName || u.username }} (@{{ u.username }} · {{ u.role }})</option>
-                  </template>
-                  <template v-else>
-                    <option v-for="g in groups" :key="g.id" :value="g.id">{{ g.name }} ({{ g.memberUserIds.length }})</option>
-                  </template>
-                </select>
+                <SearchableSelect
+                  v-model="grantSubjectId"
+                  :options="grantSubjectOptionValues"
+                  :placeholder="grantSubjectType === 'user' ? (isZh ? '请选择团队用户' : 'Select user') : isZh ? '请选择用户组' : 'Select group'"
+                  :search-placeholder="grantSubjectType === 'user' ? (isZh ? '搜索用户名或姓名...' : 'Search user...') : isZh ? '搜索用户组名称...' : 'Search group...'"
+                  :empty-text="grantSubjectType === 'user' ? (isZh ? '暂无匹配的团队用户' : 'No matching users') : isZh ? '暂无用户组，请先在「用户组管理」创建' : 'No user groups yet'"
+                  :display-name="grantSubjectOptionText"
+                  :disabled="grantSubjectOptionValues.length === 0"
+                  :trigger-class="`h-8 w-full ${teamSearchableTriggerClass}`"
+                  trigger-icon-class="size-3.5 text-muted-foreground"
+                  list-class="w-72"
+                  item-class="text-xs"
+                />
               </div>
 
               <div class="space-y-1.5">
                 <label class="text-xs font-medium text-muted-foreground">{{ isZh ? "2. 选择管理员已配置的数据库连接" : "2. Select Admin-Configured Connection" }}</label>
-                <select v-model="grantConnectionId" class="h-8 w-full rounded-md border border-input bg-background px-2.5 text-xs">
-                  <option v-if="connections.length === 0" value="">{{ isZh ? "暂无连接，请先以管理员身份新建连接" : "No connections configured yet" }}</option>
-                  <option v-for="conn in connections" :key="conn.id" :value="conn.id">{{ conn.name }} [{{ engineLabel(conn.dbType) }}]</option>
-                </select>
+                <SearchableSelect
+                  v-model="grantConnectionId"
+                  :options="activeConnectionOptionValues"
+                  :placeholder="connections.length === 0 ? (isZh ? '暂无连接，请先以管理员身份新建连接' : 'No connections configured yet') : isZh ? '请选择数据库连接' : 'Select connection'"
+                  :search-placeholder="isZh ? '搜索数据库连接或引擎...' : 'Search connection or engine...'"
+                  :empty-text="isZh ? '暂无匹配的数据库连接' : 'No matching connections'"
+                  :display-name="activeConnectionOptionText"
+                  :disabled="connections.length === 0"
+                  :trigger-class="`h-8 w-full ${teamSearchableTriggerClass}`"
+                  trigger-icon-class="size-3.5 text-muted-foreground"
+                  list-class="w-72"
+                  item-class="text-xs"
+                >
+                  <template #trigger-label="{ value, label }">
+                    <span v-if="!value || !activeConnectionMap.get(value)" class="truncate text-left flex-1">{{ label }}</span>
+                    <span v-else class="flex items-center gap-1.5 min-w-0 flex-1">
+                      <span class="flex h-3.5 w-3.5 shrink-0 items-center justify-center overflow-hidden">
+                        <DatabaseIcon :dbType="activeConnectionMap.get(value)?.dbType" class="h-3.5 w-3.5" />
+                      </span>
+                      <span class="truncate">{{ activeConnectionMap.get(value)?.name }}</span>
+                      <span class="rounded bg-muted px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground shrink-0">{{ engineLabel(activeConnectionMap.get(value)?.dbType) }}</span>
+                    </span>
+                  </template>
+                  <template #option-label="{ option }">
+                    <span class="flex items-center justify-between gap-2 min-w-0">
+                      <span class="flex items-center gap-1.5 min-w-0">
+                        <span class="flex h-3.5 w-3.5 shrink-0 items-center justify-center overflow-hidden">
+                          <DatabaseIcon :dbType="activeConnectionMap.get(option)?.dbType" class="h-3.5 w-3.5" />
+                        </span>
+                        <span class="truncate">{{ activeConnectionMap.get(option)?.name || option }}</span>
+                      </span>
+                      <span class="rounded bg-muted px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground shrink-0">{{ engineLabel(activeConnectionMap.get(option)?.dbType) }}</span>
+                    </span>
+                  </template>
+                </SearchableSelect>
               </div>
 
               <div class="space-y-2">
@@ -1479,19 +1596,66 @@ async function handleChangeOwnPassword() {
 
             <div class="col-span-7 border rounded-lg flex flex-col min-h-0 overflow-hidden">
               <div class="flex flex-wrap items-center gap-2 border-b bg-muted/30 px-3 py-2 shrink-0 text-xs">
-                <select v-model="grantFilterSubjectKey" class="h-7 rounded border border-input bg-background px-2 text-xs">
-                  <option value="">{{ isZh ? "全部用户与分组" : "All Users & Groups" }}</option>
-                  <optgroup :label="isZh ? '团队用户' : 'Users'">
-                    <option v-for="u in users" :key="`user:${u.id}`" :value="`user:${u.id}`">{{ u.displayName || u.username }} (@{{ u.username }})</option>
-                  </optgroup>
-                  <optgroup v-if="groups.length > 0" :label="isZh ? '用户组' : 'Groups'">
-                    <option v-for="grp in groups" :key="`group:${grp.id}`" :value="`group:${grp.id}`">{{ grp.name }}</option>
-                  </optgroup>
-                </select>
-                <select v-model="grantFilterConnectionId" class="h-7 rounded border border-input bg-background px-2 text-xs">
-                  <option value="">{{ isZh ? "全部数据库连接" : "All Connections" }}</option>
-                  <option v-for="conn in connections" :key="conn.id" :value="conn.id">{{ conn.name }} [{{ conn.dbType }}]</option>
-                </select>
+                <div class="w-52 shrink-0">
+                  <SearchableSelect
+                    v-model="grantFilterSubjectKey"
+                    :options="grantFilterSubjectValues"
+                    :placeholder="isZh ? '全部用户与分组' : 'All Users & Groups'"
+                    :search-placeholder="isZh ? '搜索用户或分组...' : 'Search user or group...'"
+                    :empty-text="isZh ? '暂无匹配的用户或分组' : 'No matching users or groups'"
+                    :display-name="grantFilterSubjectText"
+                    clear-selected-option
+                    :trigger-class="`h-7 w-full ${teamSearchableTriggerClass}`"
+                    trigger-icon-class="size-3.5 text-muted-foreground"
+                    list-class="w-64"
+                    item-class="text-xs"
+                  >
+                    <template #option-label="{ option, label }">
+                      <span v-if="!option" class="block truncate font-medium">{{ isZh ? "全部用户与分组" : "All Users & Groups" }}</span>
+                      <span v-else class="flex items-center justify-between gap-2 min-w-0">
+                        <span class="truncate">{{ label }}</span>
+                        <span class="rounded bg-muted px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground shrink-0">{{ option.startsWith("user:") ? (isZh ? "用户" : "User") : isZh ? "分组" : "Group" }}</span>
+                      </span>
+                    </template>
+                  </SearchableSelect>
+                </div>
+                <div class="w-52 shrink-0">
+                  <SearchableSelect
+                    v-model="grantFilterConnectionId"
+                    :options="grantFilterConnectionValues"
+                    :placeholder="isZh ? '全部数据库连接' : 'All Connections'"
+                    :search-placeholder="isZh ? '搜索数据库连接或引擎...' : 'Search connection or engine...'"
+                    :empty-text="isZh ? '暂无匹配的数据库连接' : 'No matching connections'"
+                    :display-name="grantFilterConnectionText"
+                    clear-selected-option
+                    :trigger-class="`h-7 w-full ${teamSearchableTriggerClass}`"
+                    trigger-icon-class="size-3.5 text-muted-foreground"
+                    list-class="w-72"
+                    item-class="text-xs"
+                  >
+                    <template #trigger-label="{ value, label }">
+                      <span v-if="!value || !activeConnectionMap.get(value)" class="truncate text-left flex-1">{{ label }}</span>
+                      <span v-else class="flex items-center gap-1.5 min-w-0 flex-1">
+                        <span class="flex h-3.5 w-3.5 shrink-0 items-center justify-center overflow-hidden">
+                          <DatabaseIcon :dbType="activeConnectionMap.get(value)?.dbType" class="h-3.5 w-3.5" />
+                        </span>
+                        <span class="truncate">{{ activeConnectionMap.get(value)?.name }}</span>
+                      </span>
+                    </template>
+                    <template #option-label="{ option }">
+                      <span v-if="!option" class="block truncate font-medium">{{ isZh ? "全部数据库连接" : "All Connections" }}</span>
+                      <span v-else class="flex items-center justify-between gap-2 min-w-0">
+                        <span class="flex items-center gap-1.5 min-w-0">
+                          <span class="flex h-3.5 w-3.5 shrink-0 items-center justify-center overflow-hidden">
+                            <DatabaseIcon :dbType="activeConnectionMap.get(option)?.dbType" class="h-3.5 w-3.5" />
+                          </span>
+                          <span class="truncate">{{ activeConnectionMap.get(option)?.name || option }}</span>
+                        </span>
+                        <span class="rounded bg-muted px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground shrink-0">{{ engineLabel(activeConnectionMap.get(option)?.dbType) }}</span>
+                      </span>
+                    </template>
+                  </SearchableSelect>
+                </div>
                 <Button v-if="grantFilterSubjectKey || grantFilterConnectionId" size="sm" variant="ghost" class="h-7 px-2 text-xs" @click="clearGrantFilters">
                   {{ isZh ? "清除筛选" : "Clear" }}
                 </Button>
@@ -1557,11 +1721,14 @@ async function handleChangeOwnPassword() {
               </div>
               <div class="space-y-1">
                 <label class="text-xs text-muted-foreground">{{ isZh ? "平台角色" : "Platform Role" }}</label>
-                <select v-model="newUserRole" class="h-8 w-full rounded-md border border-input bg-background px-2 text-xs">
-                  <option value="member">{{ isZh ? "普通成员 (member - 按授权访问数据库)" : "Member (access granted DBs)" }}</option>
-                  <option value="auditor">{{ isZh ? "审计员 (auditor - 仅查看全量审计，无库权限)" : "Auditor (audit view only)" }}</option>
-                  <option value="admin">{{ isZh ? "管理员 (admin - 配置连接与分配权限)" : "Admin (manage connections & IAM)" }}</option>
-                </select>
+                <Select :model-value="newUserRole" @update:model-value="(val) => (newUserRole = String(val) as TeamRole)">
+                  <SelectTrigger :class="`h-8 w-full ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="member" class="text-xs">{{ isZh ? "普通成员 (member - 按授权访问数据库)" : "Member (access granted DBs)" }}</SelectItem>
+                    <SelectItem value="auditor" class="text-xs">{{ isZh ? "审计员 (auditor - 仅查看全量审计，无库权限)" : "Auditor (audit view only)" }}</SelectItem>
+                    <SelectItem value="admin" class="text-xs">{{ isZh ? "管理员 (admin - 配置连接与分配权限)" : "Admin (manage connections & IAM)" }}</SelectItem>
+                  </SelectContent>
+                </Select>
               </div>
               <div v-if="groups.length > 0" class="space-y-1">
                 <label class="text-xs text-muted-foreground">{{ isZh ? "加入用户组" : "Assign Groups" }}</label>
@@ -1605,11 +1772,14 @@ async function handleChangeOwnPassword() {
                         <div class="text-muted-foreground font-mono">@{{ u.username }}</div>
                       </td>
                       <td class="px-3 py-2.5">
-                        <select class="h-7 rounded border border-input bg-background px-1.5 text-xs" :value="u.role" :disabled="u.id === currentUser?.id || loading" @change="handleChangeUserRole(u, ($event.target as HTMLSelectElement).value)">
-                          <option value="member">member</option>
-                          <option value="auditor">auditor</option>
-                          <option value="admin">admin</option>
-                        </select>
+                        <Select :model-value="u.role" :disabled="u.id === currentUser?.id || loading" @update:model-value="(val) => handleChangeUserRole(u, String(val))">
+                          <SelectTrigger size="sm" :class="`h-7 w-28 ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="member" class="text-xs">member</SelectItem>
+                            <SelectItem value="auditor" class="text-xs">auditor</SelectItem>
+                            <SelectItem value="admin" class="text-xs">admin</SelectItem>
+                          </SelectContent>
+                        </Select>
                       </td>
                       <td class="px-3 py-2.5">
                         <div v-if="editingUserGroupsId === u.id" class="space-y-1.5">
@@ -1762,10 +1932,41 @@ async function handleChangeOwnPassword() {
                               <div class="grid grid-cols-12 gap-3">
                                 <div class="col-span-6 space-y-1">
                                   <label class="text-[11px] font-medium text-muted-foreground">{{ isZh ? "数据库连接" : "Database Connection" }}</label>
-                                  <select v-model="userGrantConnectionId" class="h-8 w-full rounded-md border border-input bg-background px-2 text-xs">
-                                    <option v-if="connections.length === 0" value="">{{ isZh ? "暂无连接，请先新建连接" : "No connections configured" }}</option>
-                                    <option v-for="conn in connections" :key="conn.id" :value="conn.id">{{ conn.name }} [{{ conn.dbType }}]</option>
-                                  </select>
+                                  <SearchableSelect
+                                    v-model="userGrantConnectionId"
+                                    :options="activeConnectionOptionValues"
+                                    :placeholder="connections.length === 0 ? (isZh ? '暂无连接，请先新建连接' : 'No connections configured') : isZh ? '请选择数据库连接' : 'Select connection'"
+                                    :search-placeholder="isZh ? '搜索数据库连接或引擎...' : 'Search connection or engine...'"
+                                    :empty-text="isZh ? '暂无匹配的数据库连接' : 'No matching connections'"
+                                    :display-name="activeConnectionOptionText"
+                                    :disabled="connections.length === 0"
+                                    :trigger-class="`h-8 w-full ${teamSearchableTriggerClass}`"
+                                    trigger-icon-class="size-3.5 text-muted-foreground"
+                                    list-class="w-72"
+                                    item-class="text-xs"
+                                  >
+                                    <template #trigger-label="{ value, label }">
+                                      <span v-if="!value || !activeConnectionMap.get(value)" class="truncate text-left flex-1">{{ label }}</span>
+                                      <span v-else class="flex items-center gap-1.5 min-w-0 flex-1">
+                                        <span class="flex h-3.5 w-3.5 shrink-0 items-center justify-center overflow-hidden">
+                                          <DatabaseIcon :dbType="activeConnectionMap.get(value)?.dbType" class="h-3.5 w-3.5" />
+                                        </span>
+                                        <span class="truncate">{{ activeConnectionMap.get(value)?.name }}</span>
+                                        <span class="rounded bg-muted px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground shrink-0">{{ engineLabel(activeConnectionMap.get(value)?.dbType) }}</span>
+                                      </span>
+                                    </template>
+                                    <template #option-label="{ option }">
+                                      <span class="flex items-center justify-between gap-2 min-w-0">
+                                        <span class="flex items-center gap-1.5 min-w-0">
+                                          <span class="flex h-3.5 w-3.5 shrink-0 items-center justify-center overflow-hidden">
+                                            <DatabaseIcon :dbType="activeConnectionMap.get(option)?.dbType" class="h-3.5 w-3.5" />
+                                          </span>
+                                          <span class="truncate">{{ activeConnectionMap.get(option)?.name || option }}</span>
+                                        </span>
+                                        <span class="rounded bg-muted px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground shrink-0">{{ engineLabel(activeConnectionMap.get(option)?.dbType) }}</span>
+                                      </span>
+                                    </template>
+                                  </SearchableSelect>
                                 </div>
                                 <div class="col-span-6 flex items-end pb-1">
                                   <label class="flex items-center gap-2 text-xs cursor-pointer">
