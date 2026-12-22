@@ -1003,15 +1003,18 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
   >
     <a
       v-if="!isDesktop && webLogoPosition === 'left'"
-      href="https://dbxio.com"
+      href="https://github.com/Tiath/dbx-team"
       target="_blank"
       rel="noopener noreferrer"
       class="flex items-center gap-1.5 h-8 px-2 rounded-md hover:bg-muted/60 transition-colors shrink-0 select-none mr-0.5 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-      title="DBX"
+      title="DBX Team"
       data-testid="web-brand-logo"
     >
-      <AppLogo class="h-5 w-5 rounded shrink-0 pointer-events-none" />
-      <span class="font-bold text-xs tracking-tight text-foreground/90 translate-y-px max-[760px]:sr-only">DBX</span>
+      <AppLogo variant="micro" class="h-5 w-5 shrink-0 pointer-events-none" />
+      <span class="inline-flex items-center gap-1.5 translate-y-px max-[760px]:sr-only">
+        <span class="font-bold text-xs tracking-tight text-foreground/95">DBX</span>
+        <span class="rounded-[3px] border border-[#2B4ACB]/75 bg-[#2B4ACB]/8 px-1 py-px text-[9px] font-bold leading-none tracking-[0.1em] text-[#2B4ACB] dark:border-[#22D3EE]/80 dark:bg-[#0F172A] dark:text-[#22D3EE]">TEAM</span>
+      </span>
     </a>
     <Tooltip v-if="showSidebarExpand">
       <TooltipTrigger as-child>
@@ -1338,15 +1341,18 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
 
     <a
       v-if="!isDesktop && webLogoPosition === 'right'"
-      href="https://dbxio.com"
+      href="https://github.com/Tiath/dbx-team"
       target="_blank"
       rel="noopener noreferrer"
       class="flex items-center gap-1.5 h-8 px-2 rounded-md hover:bg-muted/60 transition-colors shrink-0 select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-      title="DBX"
+      title="DBX Team"
       data-testid="web-brand-logo"
     >
-      <AppLogo class="h-5 w-5 rounded shrink-0 pointer-events-none" />
-      <span class="font-bold text-xs tracking-tight text-foreground/90 translate-y-px max-[760px]:sr-only">DBX</span>
+      <AppLogo variant="micro" class="h-5 w-5 shrink-0 pointer-events-none" />
+      <span class="inline-flex items-center gap-1.5 translate-y-px max-[760px]:sr-only">
+        <span class="font-bold text-xs tracking-tight text-foreground/95">DBX</span>
+        <span class="rounded-[3px] border border-[#2B4ACB]/75 bg-[#2B4ACB]/8 px-1 py-px text-[9px] font-bold leading-none tracking-[0.1em] text-[#2B4ACB] dark:border-[#22D3EE]/80 dark:bg-[#0F172A] dark:text-[#22D3EE]">TEAM</span>
+      </span>
     </a>
 
     <template v-for="toolbarKey in orderedToolbarKeys.controls" :key="toolbarKey"

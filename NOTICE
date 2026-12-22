@@ -63,7 +63,15 @@ DBX Team Edition adds built-in multi-user and group management, server-side
 database credential custody and redaction, database-scoped 5-action RBAC
 authorization, and a Fail-Closed SHA-256 hash-chained unified SQL/NoSQL
 execution audit gateway under crates/dbx-core/src/team/,
-crates/dbx-web/src/team/, and apps/desktop/src/components/team/.
+crates/dbx-web/src/team/, and apps/desktop/src/components/team/, together with
+an independent community visual identity ("The DB×X Möbius Knot" under
+docs/brand/) to distinguish this community distribution from upstream releases.
+
+"DBX" is the project name of the upstream open-source work by t8y2
+(https://github.com/t8y2/dbx) and is referenced strictly to describe the origin
+of the Work in accordance with Section 6 of the Apache License, Version 2.0.
+DBX Team Edition is independently maintained by the community and is not
+affiliated with or endorsed by the upstream authors.
 
 These additions and modifications are distributed under the Apache License,
 Version 2.0. See LICENSE.

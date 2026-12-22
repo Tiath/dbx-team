@@ -49,7 +49,8 @@ const emit = defineEmits<{
 
 type ImportSource = "dbx" | "navicat" | "dbeaver" | "datagrip" | "sqlark" | "rdm" | "another-redis";
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
+const isZh = computed(() => String(locale.value).toLowerCase().startsWith("zh"));
 
 const importSourceItems = computed(() => [
   { value: "dbx", label: t("sidebar.importDbx") },
@@ -78,7 +79,7 @@ function welcomeConnectionSubtitle(connection: ConnectionConfig): string {
           <div class="welcome-intro-glow pointer-events-none absolute -right-24 -top-24 h-64 w-64 rounded-full bg-primary/15 blur-3xl" />
           <div class="relative max-w-2xl">
             <div class="flex flex-col items-start gap-2 @3xs:flex-row @3xs:items-center @3xs:gap-3">
-              <div class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border bg-background/80 p-0.5 shadow-sm"><AppLogo class="h-full w-full object-contain" /></div>
+              <div class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border bg-background/80 p-1.5 shadow-sm"><AppLogo variant="mark" class="h-full w-full" /></div>
               <div class="text-[10px] font-medium uppercase tracking-[0.16em] text-muted-foreground @2xl:text-xs @2xl:tracking-[0.24em]">{{ t("welcome.introEyebrow") }}</div>
             </div>
             <h1 class="mt-5 text-xl font-semibold tracking-tight @3xs:mt-6 @2xl:text-3xl @4xl:text-4xl">{{ t("welcome.introTitle") }}</h1>
@@ -141,10 +142,11 @@ function welcomeConnectionSubtitle(connection: ConnectionConfig): string {
         </div>
 
         <div class="mt-5 flex flex-wrap items-center justify-center gap-2 text-[10px] text-muted-foreground/60 @2xl:mt-6 @2xl:gap-3 @2xl:text-[11px]">
-          <span>DBX {{ appVersion ? "v" + displayAppVersion(appVersion) : "" }}</span
-          ><span>·</span>
+          <span>DBX Team {{ appVersion ? "v" + displayAppVersion(appVersion) : "" }}</span>
+          <span>·</span>
           <a href="#" class="hover:text-foreground" @click.prevent="emit('open-github')">GitHub</a>
-          <span>·</span><button type="button" class="hover:text-foreground" @click="emit('open-website')">{{ t("welcome.mcpLearnMore") }}</button>
+          <span>·</span>
+          <a href="https://github.com/t8y2/dbx" target="_blank" rel="noopener noreferrer" class="hover:text-foreground">{{ isZh ? "基于开源 t8y2/dbx (Apache-2.0 · 非官方社区版)" : "Built on t8y2/dbx (Apache-2.0 · Community Edition)" }}</a>
         </div>
       </div>
     </div>
@@ -261,10 +263,12 @@ function welcomeConnectionSubtitle(connection: ConnectionConfig): string {
       </div>
 
       <!-- Project Info -->
-      <div class="mt-2 flex items-center justify-center gap-3 text-[11px] text-muted-foreground/60">
-        <span>DBX {{ appVersion ? "v" + displayAppVersion(appVersion) : "" }}</span>
+      <div class="mt-2 flex flex-wrap items-center justify-center gap-3 text-[11px] text-muted-foreground/60">
+        <span>DBX Team {{ appVersion ? "v" + displayAppVersion(appVersion) : "" }}</span>
         <span>·</span>
         <a href="#" class="hover:text-foreground transition-colors" @click.prevent="emit('open-github')">GitHub</a>
+        <span>·</span>
+        <a href="https://github.com/t8y2/dbx" target="_blank" rel="noopener noreferrer" class="hover:text-foreground transition-colors">{{ isZh ? "基于开源 t8y2/dbx (Apache-2.0 · 非官方社区版)" : "Built on t8y2/dbx (Apache-2.0 · Community Edition)" }}</a>
       </div>
     </div>
   </div>
