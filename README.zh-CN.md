@@ -31,6 +31,10 @@
   <p>
     <a href="README.md">English</a> | <strong>简体中文</strong>
   </p>
+
+  <p>
+    <img src="docs/screenshots/01-audit-gateway.zh-CN.png" alt="DBX Team Edition — 统一执行审计网关与 SHA-256 防篡改哈希链" width="100%" />
+  </p>
 </div>
 
 > **社区发行版声明**：`DBX Team Edition`（`Tiath/dbx-team`）是基于开源项目 **[t8y2/dbx](https://github.com/t8y2/dbx)**（Apache License 2.0）构建的**社区多租户与统一执行审计发行版**，由社区独立维护，非上游官方出品。桌面端单机版用户请直接访问上游项目 [t8y2/dbx](https://github.com/t8y2/dbx)。
@@ -78,6 +82,51 @@
    - **凭据脱敏与 Fail-Closed 统一审计闭环**：
      - 所有 MCP 工具返回结果自动抹除连接密码与 SSH 私钥。
      - Token 签发/吊销事件（`MCP:ISSUE_TOKEN` / `MCP:REVOKE_TOKEN` / `IAM:REVOKE_MCP_TOKEN`）以及通过 `/mcp` 执行的每一条 SQL 查询、Redis 命令、MongoDB 操作与越权拒绝请求，均精确归属至对应团队账号（`mcp:<token_id>`）并写入 **Fail-Closed SHA-256 防篡改哈希链审计库（`audit.db`）**。
+
+---
+
+## 核心界面一览
+
+### 1. 三权分立账号体系与数据库级 5 动作授权矩阵
+
+左侧目录直观划分 `admin`（管理员）、`auditor`（独立审计员）与 `member`（普通成员）角色及个人/组 MCP 接入档位；右侧按连接展开**单库粒度 × 5 类操作行为（`查询 query` / `变更 dml` / `结构 ddl` / `导出 export` / `运维 admin`）**差异化授权开关：
+
+<p align="center">
+  <img src="docs/screenshots/02-user-db-matrix.zh-CN.png" alt="主从式用户管理与数据库级 5 动作开关矩阵" width="100%" />
+</p>
+
+### 2. 普通成员 SQL 工作台与网关实时越权拦截
+
+`member` 视角登录时，顶部工具栏自动收敛新建连接、驱动管理、插件中心、备份隧道等高危主机运维入口；仅展示被授权连接与数据库，任何超出库级动作许可的 `DELETE` / `DROP` 请求均在统一执行审计网关层**实时阻断（Fail-Closed）**并写入防篡改审计链：
+
+<p align="center">
+  <img src="docs/screenshots/03-member-workbench.zh-CN.png" alt="普通成员视角 SQL 工作台与越权操作实时拦截" width="100%" />
+</p>
+
+### 3. 现代化数据网格、全局授权台账与会话管控
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/03b-member-workbench-grid.zh-CN.png" alt="多表联查与现代化结果集数据网格" width="100%" /><br />
+      <sub><b>多表联查与现代化数据网格</b> · 完整继承上游 DBX 流畅 SQL 体验</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/04-global-grants.zh-CN.png" alt="跨用户组与多引擎的全局授权台账" width="100%" /><br />
+      <sub><b>全局数据库与操作授权台账</b> · 用户 / 分组 × 多引擎权限一屏检索</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/04b-active-sessions.zh-CN.png" alt="在线会话实时巡检与管理员强制下线" width="100%" /><br />
+      <sub><b>在线会话实时管控</b> · 客户端来源巡检与管理员一键强制下线</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/05-login.zh-CN.png" alt="DBX Team 多租户内置账号登录页" width="100%" /><br />
+      <sub><b>多租户内置账号登录门面</b> · 单容器开箱即用与社区版合规声明</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 

@@ -31,6 +31,10 @@
   <p>
     <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
   </p>
+
+  <p>
+    <img src="docs/screenshots/01-audit-gateway.en.png" alt="DBX Team Edition — Unified Execution Audit Gateway &amp; SHA-256 Tamper-Evident Hash Chain" width="100%" />
+  </p>
 </div>
 
 > **Community Distribution Notice**: `DBX Team Edition` (`Tiath/dbx-team`) is an independent, community-maintained multi-tenant and unified audit distribution built upon **[t8y2/dbx](https://github.com/t8y2/dbx)** under the Apache License 2.0. It is **not** an official upstream product. For the single-user desktop application, please visit [t8y2/dbx](https://github.com/t8y2/dbx).
@@ -78,6 +82,51 @@ Upstream DBX provides a fast, modern workbench supporting 100+ databases. **DBX 
    - **Secret Redaction & Unified Fail-Closed MCP Auditing**:
      - Connection passwords and SSH keys remain redacted from all MCP tool responses.
      - Token lifecycle events (`MCP:ISSUE_TOKEN`, `MCP:REVOKE_TOKEN`, `IAM:REVOKE_MCP_TOKEN`) and every SQL query, Redis command, MongoDB operation, or denied tool call executed via `/mcp` are attributed to the token owner (`mcp:<token_id>`) and persisted into the **Fail-Closed SHA-256 hash-chained `audit.db`**.
+
+---
+
+## Interface Tour
+
+### 1. Separation-of-Duties User Directory & Per-Database 5-Action RBAC Matrix
+
+Manage `admin`, `auditor`, and `member` accounts alongside user/group MCP tiers on the left, while toggling differentiated **per-database × 5-action (`Query` / `DML` / `DDL` / `Export` / `Admin`)** permissions across multi-engine connections on the right:
+
+<p align="center">
+  <img src="docs/screenshots/02-user-db-matrix.en.png" alt="Master-detail user directory and per-database 5-action permission matrix" width="100%" />
+</p>
+
+### 2. Member SQL Workbench & Real-Time Gateway Interception
+
+When signed in as a `member`, host-level administration entry points (New Connection, Driver Store, Plugin Center, Backups, Tunnels) are automatically hidden; members work strictly within authorized databases while unauthorized `DELETE` / `DROP` statements are **blocked fail-closed at the gateway** and recorded to the SHA-256 audit chain:
+
+<p align="center">
+  <img src="docs/screenshots/03-member-workbench.en.png" alt="Member SQL workbench with converged toolbar and real-time audit gateway interception" width="100%" />
+</p>
+
+### 3. Modern Data Grid, Global Authorization Ledger & Active Session Control
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/03b-member-workbench-grid.en.png" alt="Multi-table join query and modern result data grid" width="100%" /><br />
+      <sub><b>Modern SQL Editor &amp; Data Grid</b> · Retains upstream DBX query ergonomics</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/04-global-grants.en.png" alt="Cross-engine global authorization ledger across users and groups" width="100%" /><br />
+      <sub><b>Global Grants Registry</b> · Cross-engine User &amp; Group permission ledger</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/04b-active-sessions.en.png" alt="Active team sessions inspection and instant revocation" width="100%" /><br />
+      <sub><b>Active Session Control</b> · Live client inspection &amp; one-click session revocation</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/05-login.en.png" alt="DBX Team multi-tenant login page" width="100%" /><br />
+      <sub><b>Multi-Tenant Team Login</b> · Self-contained auth &amp; Apache-2.0 community notice</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
