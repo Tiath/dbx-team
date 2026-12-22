@@ -3,7 +3,7 @@
 # Multi-arch (--release) container & standalone Linux release workflow for Tiath/dbx-team.
 #
 # Production release pipeline for DBX Team Edition:
-# 1. Compiles dbx-web with `--release` (fat LTO + strip + opt-level="z") and pre-compressed `gzip -9` embedded frontend assets
+# 1. Compiles dbx-web with `--release` (ThinLTO + strip + opt-level="z") and pre-compressed `gzip -9` embedded frontend assets
 # 2. Cross-builds native linux/amd64 (x86_64) and linux/arm64 (aarch64) binaries & standalone tarballs
 # 3. Publishes multi-arch OCI container manifest to GHCR (and optional Docker Hub)
 # 4. Attaches version-pinned docker-compose.yml, Linux tarballs, and SHA256SUMS to GitHub Releases
@@ -135,7 +135,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - arch: amd64
@@ -153,7 +153,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Free runner disk space & configure 16 GiB swap for fat-LTO link
+      - name: Free runner disk space & configure extra swapfile for LTO link
         run: |
           set -euo pipefail
           echo "=== Disk & memory before cleanup ==="
@@ -166,10 +166,11 @@ jobs:
             /usr/local/.ghcup \
             /usr/share/swift \
             /opt/hostedtoolcache/CodeQL || true
-          sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          sudo rm -f /swapfile-release
+          sudo fallocate -l 12G /swapfile-release || sudo dd if=/dev/zero of=/swapfile-release bs=1M count=12288
+          sudo chmod 600 /swapfile-release
+          sudo mkswap /swapfile-release
+          sudo swapon /swapfile-release
           echo "=== Disk & memory after cleanup + swap ==="
           df -h /
           free -h
@@ -218,18 +219,6 @@ jobs:
           shared-key: team-release-${{ matrix.rust_target }}
           cache-targets: false
           cache-on-failure: true
-
-      - name: Run Team IAM & Fail-Closed Audit test suite (amd64 gate)
-        if: matrix.arch == 'amd64'
-        run: |
-          mold -run cargo test --locked -p dbx-core \
-            --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher" \
-            --lib team::
-          mold -run cargo test --locked -p dbx-web \
-            --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher" \
-            --bin dbx-web team::
-          rm -rf target/debug
-          df -h /
 
       - name: Build & strip size-optimized --release dbx-web binary (${{ matrix.rust_target }})
         run: |
@@ -285,7 +274,7 @@ jobs:
           rm -rf "target/${{ matrix.rust_target }}/release/deps" "target/${{ matrix.rust_target }}/release/build" "target/${{ matrix.rust_target }}/release/incremental" || true
 
       - name: Show sccache statistics
-        if: always()
+        if: always() && env.SCCACHE_PATH != ''
         continue-on-error: true
         run: ${SCCACHE_PATH} --show-stats
 

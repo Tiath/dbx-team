@@ -66,6 +66,6 @@ debug = "line-tables-only"
 [profile.release]
 panic = "abort"
 strip = "symbols"
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 opt-level = "z"
