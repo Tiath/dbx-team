@@ -52,14 +52,19 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
     // 3. Team IAM & Unified Audit Gateway endpoints
     if path.starts_with("team/") || path == "team" {
         return match path {
-            "team/me" | "team/my-grants" | "team/connections-summary" | "team/audit/events" | "team/audit/facets" => {
-                Some(RouteCapability::AuthenticatedAny)
-            }
+            "team/me"
+            | "team/my-grants"
+            | "team/connections-summary"
+            | "team/audit/events"
+            | "team/audit/facets"
+            | "team/mcp/my-tokens" => Some(RouteCapability::AuthenticatedAny),
+            _ if path.starts_with("team/mcp/my-tokens/") => Some(RouteCapability::AuthenticatedAny),
             "team/audit/verify" | "team/audit/export" => Some(RouteCapability::AuditViewer),
             _ if path.starts_with("team/users")
                 || path.starts_with("team/groups")
                 || path.starts_with("team/grants")
                 || path.starts_with("team/sessions")
+                || path.starts_with("team/mcp/tokens")
                 || path.starts_with("team/connections/") =>
             {
                 Some(RouteCapability::AdminOnly)
@@ -290,6 +295,8 @@ mod tests {
             (Method::GET, "update/check"),
             (Method::POST, "team/users"),
             (Method::POST, "team/grants"),
+            (Method::GET, "team/mcp/tokens"),
+            (Method::DELETE, "team/mcp/tokens/tok-1"),
             (Method::GET, "team/connections/conn-1/databases"),
         ];
         for (method, path) in admin_routes {
@@ -312,7 +319,8 @@ mod tests {
         assert!(verify_cap.allows_role(TeamRole::Admin));
         assert!(!verify_cap.allows_role(TeamRole::Member));
 
-        for path in ["team/connections-summary", "team/audit/facets"] {
+        for path in ["team/connections-summary", "team/audit/facets", "team/mcp/my-tokens", "team/mcp/my-tokens/tok-1"]
+        {
             let cap = classify_api_route(&Method::GET, path).expect(path);
             assert_eq!(cap, RouteCapability::AuthenticatedAny, "GET {path}");
             assert!(cap.allows_role(TeamRole::Admin));

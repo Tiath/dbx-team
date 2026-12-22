@@ -17,7 +17,7 @@ use super::classifier::{
     extract_redis_select_db, ClassifiedOperation,
 };
 use super::iam::{EffectiveConnectionAccess, TeamIamStore};
-use super::principal::{current_principal, is_sql_audit_active, OperationPerm, Principal, TeamRole};
+use super::principal::{current_principal, is_sql_audit_active, OperationPerm, Principal, TeamMcpMode, TeamRole};
 
 const HANDLE_TTL_SECS: i64 = 24 * 3600;
 const MAX_TRACKED_HANDLES: usize = 32_768;
@@ -128,6 +128,25 @@ impl TeamRuntime {
         }
     }
 
+    pub fn check_mcp_principal_operation(&self, principal: &Principal, perm: OperationPerm) -> Result<(), String> {
+        if !principal.is_mcp() || principal.is_system {
+            return Ok(());
+        }
+        let live_mode = self.iam.effective_mcp_mode(&principal.user_id)?;
+        if !live_mode.is_enabled() {
+            return Err(format!("Permission denied: MCP access has been revoked for user '{}'", principal.username));
+        }
+        let effective_mode = principal.mcp_mode.unwrap_or(live_mode).min(live_mode);
+        if effective_mode == TeamMcpMode::ReadOnly && perm != OperationPerm::Query {
+            return Err(format!(
+                "Permission denied: user '{}' MCP access is restricted to read-only ('{}' operation is not allowed)",
+                principal.username,
+                perm.as_str()
+            ));
+        }
+        Ok(())
+    }
+
     pub fn check_connection_pool_access(
         &self,
         connection_id: &str,
@@ -136,7 +155,37 @@ impl TeamRuntime {
     ) -> Result<(), String> {
         let base_id = base_connection_id(connection_id);
         let principal = self.require_principal()?;
-        if principal.is_system || principal.role == TeamRole::Admin {
+        if principal.is_system {
+            return Ok(());
+        }
+        if let Err(reason) = self.check_mcp_principal_operation(&principal, OperationPerm::Query) {
+            let (conn_name, db_type_str, db_host) = describe_connection(base_id, config);
+            let start = AuditStartInput {
+                source: effective_audit_source(&principal, "pool_gate"),
+                principal,
+                category: AuditCategory::Execution,
+                origin: "user".to_string(),
+                connection_id: base_id.to_string(),
+                connection_name: conn_name,
+                db_type: db_type_str,
+                db_host,
+                database_name: database.unwrap_or("").to_string(),
+                schema_name: String::new(),
+                operation_perm: OperationPerm::Query,
+                statement_type: "CONNECT".to_string(),
+                statement_text: format!("CONNECT database={}", database.unwrap_or("*")),
+                execution_id: None,
+            };
+            let _ = self.audit.record_immediate(
+                start,
+                AuditDecision::Denied,
+                Some(&reason),
+                AuditStatus::Denied,
+                Some(&reason),
+            );
+            return Err(reason);
+        }
+        if principal.role == TeamRole::Admin {
             return Ok(());
         }
         let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
@@ -155,9 +204,9 @@ impl TeamRuntime {
         };
         let (conn_name, db_type_str, db_host) = describe_connection(base_id, config);
         let start = AuditStartInput {
+            source: effective_audit_source(&principal, "pool_gate"),
             principal,
             category: AuditCategory::Execution,
-            source: "pool_gate".to_string(),
             origin: "user".to_string(),
             connection_id: base_id.to_string(),
             connection_name: conn_name,
@@ -198,34 +247,37 @@ impl TeamRuntime {
         let classified = classify_sql(sql, db_type);
         let (conn_name, db_type_str, db_host) = describe_connection(base_id, config);
 
-        if !principal.is_system && principal.role != TeamRole::Admin {
+        let audit_source = effective_audit_source(&principal, source);
+        let mut maybe_deny = self.check_mcp_principal_operation(&principal, classified.perm).err();
+        if maybe_deny.is_none() && !principal.is_system && principal.role != TeamRole::Admin {
             let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
-            if let Err(deny_reason) = validate_sql_access(&principal, &access, config, database, sql, classified) {
-                let start = AuditStartInput {
-                    principal,
-                    category: AuditCategory::Execution,
-                    source: source.to_string(),
-                    origin: origin.to_string(),
-                    connection_id: base_id.to_string(),
-                    connection_name: conn_name,
-                    db_type: db_type_str,
-                    db_host,
-                    database_name: database.to_string(),
-                    schema_name: schema.unwrap_or("").to_string(),
-                    operation_perm: classified.perm,
-                    statement_type: classified.statement_type.to_string(),
-                    statement_text: sql.to_string(),
-                    execution_id: execution_id.map(str::to_string),
-                };
-                self.audit.record_immediate(
-                    start,
-                    AuditDecision::Denied,
-                    Some(&deny_reason),
-                    AuditStatus::Denied,
-                    Some(&deny_reason),
-                )?;
-                return Err(deny_reason);
-            }
+            maybe_deny = validate_sql_access(&principal, &access, config, database, sql, classified).err();
+        }
+        if let Some(deny_reason) = maybe_deny {
+            let start = AuditStartInput {
+                principal,
+                category: AuditCategory::Execution,
+                source: audit_source,
+                origin: origin.to_string(),
+                connection_id: base_id.to_string(),
+                connection_name: conn_name,
+                db_type: db_type_str,
+                db_host,
+                database_name: database.to_string(),
+                schema_name: schema.unwrap_or("").to_string(),
+                operation_perm: classified.perm,
+                statement_type: classified.statement_type.to_string(),
+                statement_text: sql.to_string(),
+                execution_id: execution_id.map(str::to_string),
+            };
+            self.audit.record_immediate(
+                start,
+                AuditDecision::Denied,
+                Some(&deny_reason),
+                AuditStatus::Denied,
+                Some(&deny_reason),
+            )?;
+            return Err(deny_reason);
         }
 
         if is_sql_audit_active() || principal.is_system {
@@ -242,7 +294,7 @@ impl TeamRuntime {
         let start = AuditStartInput {
             principal,
             category: AuditCategory::Execution,
-            source: source.to_string(),
+            source: audit_source,
             origin: origin.to_string(),
             connection_id: base_id.to_string(),
             connection_name: conn_name,
@@ -275,10 +327,11 @@ impl TeamRuntime {
         let db_str = db_index.map(|d| d.to_string()).unwrap_or_default();
         let (conn_name, db_type_str, db_host) = describe_connection_with_default(base_id, config, "redis");
 
-        if !principal.is_system && principal.role != TeamRole::Admin {
+        let audit_source = effective_audit_source(&principal, source);
+        let mut deny_reason = self.check_mcp_principal_operation(&principal, classified.perm).err();
+        if deny_reason.is_none() && !principal.is_system && principal.role != TeamRole::Admin {
             let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
             let target_db = if db_str.is_empty() { None } else { Some(db_str.as_str()) };
-            let mut deny_reason = None;
             if !access.allows_operation(target_db, classified.perm) {
                 deny_reason = Some(format!(
                     "Permission denied: '{}' operation ({}) is not granted on Redis connection '{}' db '{}'",
@@ -294,32 +347,32 @@ impl TeamRuntime {
                         Some(format!("Permission denied: SELECT db '{sel_str}' is outside authorized database scope"));
                 }
             }
-            if let Some(reason) = deny_reason {
-                let start = AuditStartInput {
-                    principal,
-                    category: AuditCategory::Execution,
-                    source: source.to_string(),
-                    origin: origin.to_string(),
-                    connection_id: base_id.to_string(),
-                    connection_name: conn_name,
-                    db_type: db_type_str,
-                    db_host,
-                    database_name: db_str,
-                    schema_name: String::new(),
-                    operation_perm: classified.perm,
-                    statement_type: classified.statement_type.to_string(),
-                    statement_text: command_display.to_string(),
-                    execution_id: None,
-                };
-                self.audit.record_immediate(
-                    start,
-                    AuditDecision::Denied,
-                    Some(&reason),
-                    AuditStatus::Denied,
-                    Some(&reason),
-                )?;
-                return Err(reason);
-            }
+        }
+        if let Some(reason) = deny_reason {
+            let start = AuditStartInput {
+                principal,
+                category: AuditCategory::Execution,
+                source: audit_source,
+                origin: origin.to_string(),
+                connection_id: base_id.to_string(),
+                connection_name: conn_name,
+                db_type: db_type_str,
+                db_host,
+                database_name: db_str,
+                schema_name: String::new(),
+                operation_perm: classified.perm,
+                statement_type: classified.statement_type.to_string(),
+                statement_text: command_display.to_string(),
+                execution_id: None,
+            };
+            self.audit.record_immediate(
+                start,
+                AuditDecision::Denied,
+                Some(&reason),
+                AuditStatus::Denied,
+                Some(&reason),
+            )?;
+            return Err(reason);
         }
 
         if principal.is_system
@@ -331,7 +384,7 @@ impl TeamRuntime {
         let start = AuditStartInput {
             principal,
             category: AuditCategory::Execution,
-            source: source.to_string(),
+            source: audit_source,
             origin: origin.to_string(),
             connection_id: base_id.to_string(),
             connection_name: conn_name,
@@ -392,10 +445,12 @@ impl TeamRuntime {
         let category =
             if classified.perm == OperationPerm::Export { AuditCategory::Export } else { AuditCategory::Execution };
 
-        if !principal.is_system && principal.role != TeamRole::Admin {
+        let audit_source = effective_audit_source(&principal, source);
+        let mut maybe_deny = self.check_mcp_principal_operation(&principal, classified.perm).err();
+        if maybe_deny.is_none() && !principal.is_system && principal.role != TeamRole::Admin {
             let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
             if !access.allows_operation(auth_db_clean, classified.perm) {
-                let reason = if !access.allowed {
+                maybe_deny = Some(if !access.allowed {
                     format!(
                         "Permission denied: user '{}' is not authorized to access connection '{}'",
                         principal.username, conn_name
@@ -414,32 +469,34 @@ impl TeamRuntime {
                         conn_name,
                         db_name
                     )
-                };
-                let start = AuditStartInput {
-                    principal,
-                    category,
-                    source: source.to_string(),
-                    origin: origin.to_string(),
-                    connection_id: base_id.to_string(),
-                    connection_name: conn_name,
-                    db_type: db_type_str,
-                    db_host,
-                    database_name: db_name.to_string(),
-                    schema_name: String::new(),
-                    operation_perm: classified.perm,
-                    statement_type: classified.statement_type.to_string(),
-                    statement_text: statement_display.to_string(),
-                    execution_id: None,
-                };
-                self.audit.record_immediate(
-                    start,
-                    AuditDecision::Denied,
-                    Some(&reason),
-                    AuditStatus::Denied,
-                    Some(&reason),
-                )?;
-                return Err(reason);
+                });
             }
+        }
+        if let Some(reason) = maybe_deny {
+            let start = AuditStartInput {
+                principal,
+                category,
+                source: audit_source,
+                origin: origin.to_string(),
+                connection_id: base_id.to_string(),
+                connection_name: conn_name,
+                db_type: db_type_str,
+                db_host,
+                database_name: db_name.to_string(),
+                schema_name: String::new(),
+                operation_perm: classified.perm,
+                statement_type: classified.statement_type.to_string(),
+                statement_text: statement_display.to_string(),
+                execution_id: None,
+            };
+            self.audit.record_immediate(
+                start,
+                AuditDecision::Denied,
+                Some(&reason),
+                AuditStatus::Denied,
+                Some(&reason),
+            )?;
+            return Err(reason);
         }
 
         if principal.is_system
@@ -451,7 +508,7 @@ impl TeamRuntime {
         let start = AuditStartInput {
             principal,
             category,
-            source: source.to_string(),
+            source: audit_source,
             origin: origin.to_string(),
             connection_id: base_id.to_string(),
             connection_name: conn_name,
@@ -480,44 +537,48 @@ impl TeamRuntime {
         let (conn_name, db_type_str, db_host) = describe_connection(base_id, config);
         let db_name = database.unwrap_or("");
 
-        if !principal.is_system && principal.role != TeamRole::Admin {
+        let audit_source = effective_audit_source(&principal, "export");
+        let mut maybe_deny = self.check_mcp_principal_operation(&principal, OperationPerm::Export).err();
+        if maybe_deny.is_none() && !principal.is_system && principal.role != TeamRole::Admin {
             let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
             if !access.allows_operation(database, OperationPerm::Export) {
-                let reason = format!(
+                maybe_deny = Some(format!(
                     "Permission denied: export permission is not granted on connection '{}' database '{}'",
                     conn_name, db_name
-                );
-                let start = AuditStartInput {
-                    principal,
-                    category: AuditCategory::Export,
-                    source: "export".to_string(),
-                    origin: "user".to_string(),
-                    connection_id: base_id.to_string(),
-                    connection_name: conn_name,
-                    db_type: db_type_str,
-                    db_host,
-                    database_name: db_name.to_string(),
-                    schema_name: String::new(),
-                    operation_perm: OperationPerm::Export,
-                    statement_type: export_kind.to_string(),
-                    statement_text: detail.to_string(),
-                    execution_id: None,
-                };
-                self.audit.record_immediate(
-                    start,
-                    AuditDecision::Denied,
-                    Some(&reason),
-                    AuditStatus::Denied,
-                    Some(&reason),
-                )?;
-                return Err(reason);
+                ));
             }
+        }
+        if let Some(reason) = maybe_deny {
+            let start = AuditStartInput {
+                principal,
+                category: AuditCategory::Export,
+                source: audit_source,
+                origin: "user".to_string(),
+                connection_id: base_id.to_string(),
+                connection_name: conn_name,
+                db_type: db_type_str,
+                db_host,
+                database_name: db_name.to_string(),
+                schema_name: String::new(),
+                operation_perm: OperationPerm::Export,
+                statement_type: export_kind.to_string(),
+                statement_text: detail.to_string(),
+                execution_id: None,
+            };
+            self.audit.record_immediate(
+                start,
+                AuditDecision::Denied,
+                Some(&reason),
+                AuditStatus::Denied,
+                Some(&reason),
+            )?;
+            return Err(reason);
         }
 
         let start = AuditStartInput {
             principal,
             category: AuditCategory::Export,
-            source: "export".to_string(),
+            source: audit_source,
             origin: "user".to_string(),
             connection_id: base_id.to_string(),
             connection_name: conn_name,
@@ -539,6 +600,14 @@ impl TeamRuntime {
                 log::error!("[team-audit] failed to finalize audit event: {err}");
             }
         }
+    }
+}
+
+fn effective_audit_source(principal: &Principal, source: &str) -> String {
+    if principal.is_mcp() && !source.starts_with("mcp") {
+        format!("mcp:{source}")
+    } else {
+        source.to_string()
     }
 }
 
@@ -768,15 +837,19 @@ pub async fn team_check_sql_permission_only(state: &AppState, pool_or_conn_id: &
         return Ok(());
     };
     let principal = team.require_principal()?;
-    if principal.is_system || principal.role == TeamRole::Admin {
+    if principal.is_system {
         return Ok(());
     }
     let base_id = base_connection_id(pool_or_conn_id);
     let cfg = lookup_connection_config(state, base_id).await;
-    let db_from_pool =
-        pool_or_conn_id.split_once(':').map(|(_, rest)| rest.split(':').next().unwrap_or("")).unwrap_or("");
     let db_type = cfg.as_ref().map(|c| c.db_type).unwrap_or(DatabaseType::Mysql);
     let classified = classify_sql(sql, db_type);
+    team.check_mcp_principal_operation(&principal, classified.perm)?;
+    if principal.role == TeamRole::Admin {
+        return Ok(());
+    }
+    let db_from_pool =
+        pool_or_conn_id.split_once(':').map(|(_, rest)| rest.split(':').next().unwrap_or("")).unwrap_or("");
     let access = team.iam.effective_access(&principal.user_id, principal.role, base_id)?;
     validate_sql_access(&principal, &access, cfg.as_ref(), db_from_pool, sql, classified)
 }

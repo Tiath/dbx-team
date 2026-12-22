@@ -114,16 +114,70 @@ impl TransactionIo for MysqlTransactionIo {
     ) -> Result<TransactionIoSuccess, TransactionIoError> {
         check_mysql_data_charset_transaction_sql(self.data_charset, sql, &self.connection_id)
             .map_err(TransactionIoError::Policy)?;
+        let is_lifecycle = matches!(sql, "START TRANSACTION" | "COMMIT" | "ROLLBACK");
+        let audit_ticket = if !is_lifecycle {
+            dbx_core::team::team_begin_sql(
+                &self.state,
+                &self.connection_id,
+                &self.database,
+                None,
+                sql,
+                "mcp_transaction",
+                "user",
+                None,
+            )
+            .await
+            .map_err(TransactionIoError::Policy)?
+        } else {
+            None
+        };
         let data_charset = self.data_charset;
+        let conn = match self.conn() {
+            Ok(conn) => conn,
+            Err(err) => {
+                dbx_core::team::team_finish_result(
+                    &self.state,
+                    audit_ticket,
+                    &Err::<(), &str>("MySQL connection is closed"),
+                    false,
+                    |_| (None, None),
+                );
+                return Err(err);
+            }
+        };
         let execution = dbx_core::db::mysql::execute_transaction_statement_on_conn_with_data_charset(
-            self.conn()?,
+            conn,
             sql,
             max_rows,
             data_charset,
         )
-        .await
-        .map_err(map_mysql_transaction_error)?;
-        Ok(TransactionIoSuccess { result: execution.result, in_transaction: execution.in_transaction })
+        .await;
+        match execution {
+            Ok(execution) => {
+                dbx_core::team::team_finish_ok(
+                    &self.state,
+                    audit_ticket,
+                    Some(execution.result.affected_rows),
+                    Some(execution.result.rows.len() as u64),
+                );
+                Ok(TransactionIoSuccess { result: execution.result, in_transaction: execution.in_transaction })
+            }
+            Err(error) => {
+                let mapped = map_mysql_transaction_error(error);
+                let err_msg = match &mapped {
+                    TransactionIoError::Policy(msg) | TransactionIoError::Transport(msg) => msg.clone(),
+                    TransactionIoError::Server { code, message } => format!("MySQL error {code}: {message}"),
+                };
+                dbx_core::team::team_finish_result(
+                    &self.state,
+                    audit_ticket,
+                    &Err::<(), String>(err_msg),
+                    false,
+                    |_| (None, None),
+                );
+                Err(mapped)
+            }
+        }
     }
 
     async fn ping_in_transaction(&mut self) -> Result<bool, TransactionIoError> {
@@ -321,7 +375,13 @@ impl TransactionOwner {
             closed_token: CancellationToken::new(),
             cleanup_timeout: config.cleanup_timeout,
         });
-        tokio::spawn(run_owner(Box::new(io), receiver, inner.clone(), config, resource_permit));
+        tokio::spawn(dbx_core::team::inherit_current_principal(run_owner(
+            Box::new(io),
+            receiver,
+            inner.clone(),
+            config,
+            resource_permit,
+        )));
         Arc::new(Self { inner })
     }
 

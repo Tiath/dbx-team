@@ -80,6 +80,10 @@ pub fn add_team_routes(router: Router<Arc<WebState>>) -> Router<Arc<WebState>> {
         .route("/team/grants/{grant_id}", delete(routes::delete_grant))
         .route("/team/sessions", get(routes::list_sessions))
         .route("/team/sessions/{session_id}", delete(routes::revoke_session))
+        .route("/team/mcp/my-tokens", get(routes::get_my_mcp_tokens).post(routes::issue_my_mcp_token))
+        .route("/team/mcp/my-tokens/{token_id}", delete(routes::revoke_my_mcp_token))
+        .route("/team/mcp/tokens", get(routes::list_all_mcp_tokens))
+        .route("/team/mcp/tokens/{token_id}", delete(routes::admin_revoke_mcp_token))
         .route("/team/audit/events", post(routes::query_audit_events))
         .route("/team/audit/facets", get(routes::get_audit_facets))
         .route("/team/audit/verify", get(routes::verify_audit_chain))
@@ -296,6 +300,7 @@ mod tests {
                 client_ip: None,
                 user_agent: None,
                 is_system: false,
+                mcp_mode: None,
             });
             with_principal(admin_p, async {
                 let ticket = team_runtime
@@ -333,6 +338,7 @@ mod tests {
                 client_ip: None,
                 user_agent: None,
                 is_system: false,
+                mcp_mode: None,
             });
             with_principal(alice_p, async {
                 // Ungranted attempt on deleted-redis still writes a Denied audit event under Alice
@@ -493,6 +499,444 @@ mod tests {
             auditor_facets["dbTypes"].as_array().unwrap().iter().map(|item| item["dbType"].as_str().unwrap()).collect();
         assert!(auditor_facet_types.contains(&"kafka"));
         assert!(auditor_facet_types.contains(&"redis"));
+
+        server.abort();
+    }
+
+    fn parse_mcp_jsonrpc_body(raw: &str) -> serde_json::Value {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
+            return json;
+        }
+        let mut last = None;
+        for line in raw.lines() {
+            if let Some(payload) = line.trim().strip_prefix("data:") {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(payload.trim()) {
+                    last = Some(json);
+                }
+            }
+        }
+        last.unwrap_or_else(|| panic!("Failed to parse MCP JSON-RPC response body: {raw}"))
+    }
+
+    async fn mcp_rpc_call(
+        client: &reqwest::Client,
+        mcp_url: &str,
+        bearer_token: &str,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
+    ) -> (StatusCode, Option<serde_json::Value>) {
+        let resp = client
+            .post(mcp_url)
+            .bearer_auth(bearer_token)
+            .header("accept", "application/json, text/event-stream")
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        if status != StatusCode::OK {
+            return (status, None);
+        }
+        let text = resp.text().await.unwrap();
+        (status, Some(parse_mcp_jsonrpc_body(&text)))
+    }
+
+    #[tokio::test]
+    async fn team_mcp_http_enforces_user_and_group_modes_db_scope_and_records_audit_chain() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dbx_core::persistence::test_storage::open(&dir.path().join("dbx.db")).await.unwrap();
+        let app_state = Arc::new(AppState::new(storage));
+        let team_runtime =
+            Arc::new(TeamRuntime::open(TeamRuntimeConfig::from_data_dir(dir.path())).await.expect("open team runtime"));
+        app_state.set_team_runtime(team_runtime.clone());
+
+        let orders_db_path = dir.path().join("orders.sqlite");
+        let secret_db_path = dir.path().join("secret.sqlite");
+        let orders_cfg: dbx_core::models::connection::ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "sqlite-orders",
+            "name": "Orders SQLite",
+            "db_type": "sqlite",
+            "host": orders_db_path.to_string_lossy(),
+            "port": 0,
+            "username": "",
+            "password": "",
+            "database": orders_db_path.to_string_lossy()
+        }))
+        .unwrap();
+        let secret_cfg: dbx_core::models::connection::ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "sqlite-secret",
+            "name": "Secret SQLite",
+            "db_type": "sqlite",
+            "host": secret_db_path.to_string_lossy(),
+            "port": 0,
+            "username": "",
+            "password": "",
+            "database": secret_db_path.to_string_lossy()
+        }))
+        .unwrap();
+        app_state.storage.save_connections(&[orders_cfg.clone(), secret_cfg.clone()]).await.unwrap();
+        {
+            let mut cfgs = app_state.configs.write().await;
+            cfgs.insert("sqlite-orders".to_string(), orders_cfg);
+            cfgs.insert("sqlite-secret".to_string(), secret_cfg);
+        }
+
+        // Seed orders.sqlite using system principal
+        dbx_core::team::with_system_principal("test_seed", async {
+            dbx_core::query::execute_sql_statement_with_options(
+                &app_state,
+                "sqlite-orders",
+                "",
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)",
+                None,
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+            dbx_core::query::execute_sql_statement_with_options(
+                &app_state,
+                "sqlite-orders",
+                "",
+                "INSERT INTO items (id, name) VALUES (1, 'widget')",
+                None,
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+            dbx_core::query::execute_sql_statement_with_options(
+                &app_state,
+                "sqlite-secret",
+                "",
+                "CREATE TABLE secrets (id INTEGER PRIMARY KEY, token TEXT)",
+                None,
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+
+        let web_state = Arc::new(WebState::for_tests(app_state.clone(), dir.path().to_path_buf()));
+        let api = add_team_routes(
+            Router::new()
+                .route("/auth/check", get(crate::auth::check))
+                .route("/auth/setup", post(crate::auth::setup))
+                .route("/auth/login", post(crate::auth::login))
+                .route("/app-settings/mcp-http-status", get(crate::routes::app_settings::load_web_mcp_http_status))
+                .route("/app-settings/mcp-http", put(crate::routes::app_settings::save_web_mcp_http_settings)),
+        )
+        .layer(middleware::from_fn_with_state(web_state.clone(), crate::auth::auth_middleware))
+        .with_state(web_state.clone());
+
+        let mcp_backend: Arc<dyn dbx_mcp::DbxBackend> =
+            Arc::new(dbx_mcp::LocalBackend::from_app_state(web_state.app.clone(), web_state.data_dir.clone()));
+        let mcp_router = dbx_mcp::streamable_http_router(
+            mcp_backend,
+            "/mcp",
+            web_state.web_mcp.auth(),
+            web_state.web_mcp.allowed_hosts(),
+            true,
+        )
+        .unwrap();
+
+        let router = Router::new().nest("/api", api).merge(mcp_router);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+        let mcp_url = format!("http://{addr}/mcp");
+
+        // 1. Setup initial admin and enable Team Web MCP HTTP endpoint
+        let setup_resp = client
+            .post(format!("http://{addr}/api/auth/setup"))
+            .json(&serde_json::json!({ "username": "admin", "password": "AdminPassword123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(setup_resp.status(), StatusCode::OK);
+        let admin_cookie = extract_cookie(&setup_resp);
+
+        let enable_mcp_resp = client
+            .put(format!("http://{addr}/api/app-settings/mcp-http"))
+            .header(header::COOKIE, &admin_cookie)
+            .header("x-dbx-mcp-settings", "1")
+            .json(&serde_json::json!({
+                "enabled": true,
+                "allowedHosts": [addr.to_string()],
+                "allowedOrigins": []
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(enable_mcp_resp.status(), StatusCode::OK);
+
+        // 2. Admin creates Alice (default mcp_mode = disabled) and grants her Query + DML on sqlite-orders only
+        let create_alice = client
+            .post(format!("http://{addr}/api/team/users"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "username": "alice",
+                "displayName": "Alice",
+                "password": "AlicePassword123!",
+                "role": "member",
+                "groupIds": []
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_alice.status(), StatusCode::OK);
+        let alice_user: serde_json::Value = create_alice.json().await.unwrap();
+        let alice_id = alice_user["id"].as_str().unwrap().to_string();
+        assert_eq!(alice_user["mcpMode"], "disabled");
+        assert_eq!(alice_user["effectiveMcpMode"], "disabled");
+
+        let grant_resp = client
+            .post(format!("http://{addr}/api/team/grants"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "connectionId": "sqlite-orders",
+                "subjectType": "user",
+                "subjectId": alice_id,
+                "allDatabases": true,
+                "databases": [],
+                "perms": { "canQuery": true, "canDml": true, "canDdl": false, "canExport": false, "canAdmin": false }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(grant_resp.status(), StatusCode::OK);
+
+        let alice_login = client
+            .post(format!("http://{addr}/api/auth/login"))
+            .json(&serde_json::json!({ "username": "alice", "password": "AlicePassword123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_login.status(), StatusCode::OK);
+        let alice_cookie = extract_cookie(&alice_login);
+
+        // Alice cannot issue a personal MCP token while effective_mcp_mode == disabled
+        let denied_token_resp = client
+            .post(format!("http://{addr}/api/team/mcp/my-tokens"))
+            .header(header::COOKIE, &alice_cookie)
+            .json(&serde_json::json!({ "name": "Claude Code" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied_token_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Admin creates group `ai-readonly` (mcpMode = read_only) with Alice -> Alice inherits read_only MCP
+        let create_group = client
+            .post(format!("http://{addr}/api/team/groups"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "name": "ai-readonly",
+                "description": "Read-only MCP access",
+                "memberUserIds": [alice_id],
+                "mcpMode": "read_only"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_group.status(), StatusCode::OK);
+        let group_json: serde_json::Value = create_group.json().await.unwrap();
+        let group_id = group_json["id"].as_str().unwrap().to_string();
+
+        let issue_resp = client
+            .post(format!("http://{addr}/api/team/mcp/my-tokens"))
+            .header(header::COOKIE, &alice_cookie)
+            .json(&serde_json::json!({ "name": "Claude Code" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(issue_resp.status(), StatusCode::OK);
+        let issued_json: serde_json::Value = issue_resp.json().await.unwrap();
+        let alice_mcp_token = issued_json["rawToken"].as_str().unwrap().to_string();
+        assert!(alice_mcp_token.starts_with("dbx_mcp_"));
+
+        // 4. Verify `/mcp` under Alice's read_only MCP mode:
+        //    - connection management tools hidden
+        //    - only sqlite-orders visible (sqlite-secret hidden)
+        //    - SELECT succeeds
+        //    - INSERT rejected despite Alice having Web DML!
+        let (status, tools_res) =
+            mcp_rpc_call(&client, &mcp_url, &alice_mcp_token, 1, "tools/list", serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let tool_names: Vec<&str> = tools_res.as_ref().unwrap()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(tool_names.contains(&"dbx_list_connections"));
+        assert!(tool_names.contains(&"dbx_execute_query"));
+        assert!(!tool_names.contains(&"dbx_add_connection"));
+        assert!(!tool_names.contains(&"dbx_remove_connection"));
+
+        let (_, conns_res) = mcp_rpc_call(
+            &client,
+            &mcp_url,
+            &alice_mcp_token,
+            2,
+            "tools/call",
+            serde_json::json!({ "name": "dbx_list_connections", "arguments": {} }),
+        )
+        .await;
+        let listed_conns = conns_res.unwrap()["result"]["structuredContent"]["connections"].as_array().unwrap().clone();
+        assert_eq!(listed_conns.len(), 1);
+        assert_eq!(listed_conns[0]["id"], "sqlite-orders");
+
+        let (_, select_res) = mcp_rpc_call(
+            &client,
+            &mcp_url,
+            &alice_mcp_token,
+            3,
+            "tools/call",
+            serde_json::json!({
+                "name": "dbx_execute_query",
+                "arguments": { "connection_id": "sqlite-orders", "sql": "SELECT name FROM items WHERE id = 1" }
+            }),
+        )
+        .await;
+        let select_result = &select_res.unwrap()["result"];
+        assert_ne!(select_result["isError"], serde_json::json!(true), "SELECT failed: {select_result}");
+        assert!(select_result["content"][0]["text"].as_str().unwrap().contains("widget"));
+
+        let (_, insert_ro_res) = mcp_rpc_call(
+            &client,
+            &mcp_url,
+            &alice_mcp_token,
+            4,
+            "tools/call",
+            serde_json::json!({
+                "name": "dbx_execute_query",
+                "arguments": { "connection_id": "sqlite-orders", "sql": "INSERT INTO items (id, name) VALUES (2, 'blocked')" }
+            }),
+        )
+        .await;
+        assert_eq!(insert_ro_res.unwrap()["result"]["isError"], serde_json::json!(true));
+
+        // 5. Admin upgrades Alice's direct mcpMode to `inherit` -> DML now succeeds, DDL still blocked!
+        let upgrade_alice = client
+            .put(format!("http://{addr}/api/team/users/{alice_id}"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "mcpMode": "inherit"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upgrade_alice.status(), StatusCode::OK);
+
+        let (_, insert_inherit_res) = mcp_rpc_call(
+            &client,
+            &mcp_url,
+            &alice_mcp_token,
+            5,
+            "tools/call",
+            serde_json::json!({
+                "name": "dbx_execute_query",
+                "arguments": { "connection_id": "sqlite-orders", "sql": "INSERT INTO items (id, name) VALUES (2, 'allowed')" }
+            }),
+        )
+        .await;
+        let insert_inherit_result = &insert_inherit_res.unwrap()["result"];
+        assert_ne!(
+            insert_inherit_result["isError"],
+            serde_json::json!(true),
+            "INSERT in inherit mode failed: {insert_inherit_result}"
+        );
+
+        let (_, ddl_res) = mcp_rpc_call(
+            &client,
+            &mcp_url,
+            &alice_mcp_token,
+            6,
+            "tools/call",
+            serde_json::json!({
+                "name": "dbx_execute_query",
+                "arguments": { "connection_id": "sqlite-orders", "sql": "DROP TABLE items" }
+            }),
+        )
+        .await;
+        assert_eq!(ddl_res.unwrap()["result"]["isError"], serde_json::json!(true));
+
+        // 6. Revoking Alice's MCP access (user disabled + removed from group) immediately invalidates token (401)
+        let _ = client
+            .put(format!("http://{addr}/api/team/groups/{group_id}"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "name": "ai-readonly",
+                "description": "Read-only MCP access",
+                "memberUserIds": [],
+                "mcpMode": "read_only"
+            }))
+            .send()
+            .await
+            .unwrap();
+        let _ = client
+            .put(format!("http://{addr}/api/team/users/{alice_id}"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({ "mcpMode": "disabled" }))
+            .send()
+            .await
+            .unwrap();
+
+        let (revoked_status, _) =
+            mcp_rpc_call(&client, &mcp_url, &alice_mcp_token, 7, "tools/list", serde_json::json!({})).await;
+        assert_eq!(revoked_status, StatusCode::UNAUTHORIZED);
+
+        // 7. Verify tamper-evident hash chain and confirm MCP SQL executions (both Allowed and Denied) are audited!
+        let verify = team_runtime.audit.verify_hash_chain(None).unwrap();
+        assert!(verify.valid, "audit hash chain broken: {}", verify.message);
+
+        let alice_audit = team_runtime
+            .audit
+            .query_events(&dbx_core::team::AuditQueryFilter {
+                username: Some("alice".to_string()),
+                category: Some("execution".to_string()),
+                limit: Some(50),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            alice_audit.items.iter().any(|ev| ev.source.starts_with("mcp:")
+                && ev.decision == "allowed"
+                && ev.statement_text.contains("SELECT name FROM items")),
+            "expected audited MCP SELECT in {:?}",
+            alice_audit.items
+        );
+        assert!(
+            alice_audit.items.iter().any(|ev| ev.source.starts_with("mcp:")
+                && ev.decision == "allowed"
+                && ev.statement_text.contains("INSERT INTO items (id, name) VALUES (2, 'allowed')")),
+            "expected audited MCP INSERT in {:?}",
+            alice_audit.items
+        );
+        assert!(
+            alice_audit.items.iter().any(|ev| ev.source.starts_with("mcp:")
+                && ev.decision == "denied"
+                && ev.statement_text.contains("INSERT INTO items (id, name) VALUES (2, 'blocked')")),
+            "expected audited early-denied read-only MCP INSERT in {:?}",
+            alice_audit.items
+        );
+        assert!(
+            alice_audit.items.iter().any(|ev| ev.source.starts_with("mcp:")
+                && ev.decision == "denied"
+                && ev.statement_text.contains("DROP TABLE items")),
+            "expected audited denied MCP DDL in {:?}",
+            alice_audit.items
+        );
 
         server.abort();
     }

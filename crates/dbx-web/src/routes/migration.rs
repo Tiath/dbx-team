@@ -38,8 +38,11 @@ pub async fn start(
             let ready =
                 state.app.storage.inspect_data_migration().await.map(|status| status.is_ready()).unwrap_or(false);
             if ready {
-                let allow_managed = !state.password_disabled && state.password_hash.read().await.is_some();
-                if let Err(error) = state.web_mcp.reload(&state.app.storage, allow_managed).await {
+                let allow_managed =
+                    state.is_team_mode() || (!state.password_disabled && state.password_hash.read().await.is_some());
+                if let Err(error) =
+                    state.web_mcp.reload(&state.app.storage, allow_managed, state.app.team_runtime().cloned()).await
+                {
                     log::error!("Web MCP remained disabled after data migration: {error}");
                 }
             }

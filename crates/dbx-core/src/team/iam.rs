@@ -14,11 +14,12 @@ use uuid::Uuid;
 
 use crate::db::sqlite::{connect_path_create_if_missing, SqliteHandle};
 
-use super::principal::{OperationPerm, PermSet, TeamRole};
+use super::principal::{OperationPerm, PermSet, TeamMcpMode, TeamRole};
 
 const DEFAULT_TENANT_ID: &str = "default";
 const MAX_LOGIN_ATTEMPTS: i64 = 5;
 const LOGIN_LOCKOUT_SECS: i64 = 60;
+const MAX_MCP_TOKENS_PER_USER: i64 = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +35,10 @@ pub struct TeamUser {
     pub updated_at: i64,
     #[serde(default)]
     pub group_ids: Vec<String>,
+    #[serde(default)]
+    pub mcp_mode: TeamMcpMode,
+    #[serde(default)]
+    pub effective_mcp_mode: TeamMcpMode,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -50,6 +55,8 @@ pub struct CreateTeamUserInput {
     pub must_change_password: bool,
     #[serde(default)]
     pub group_ids: Vec<String>,
+    #[serde(default)]
+    pub mcp_mode: Option<TeamMcpMode>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -60,6 +67,8 @@ pub struct UpdateTeamUserInput {
     pub enabled: Option<bool>,
     pub must_change_password: Option<bool>,
     pub group_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub mcp_mode: Option<TeamMcpMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +79,8 @@ pub struct TeamGroup {
     pub name: String,
     pub description: String,
     pub member_user_ids: Vec<String>,
+    #[serde(default)]
+    pub mcp_mode: TeamMcpMode,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -82,6 +93,29 @@ pub struct SaveTeamGroupInput {
     pub description: String,
     #[serde(default)]
     pub member_user_ids: Vec<String>,
+    #[serde(default)]
+    pub mcp_mode: TeamMcpMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamMcpTokenInfo {
+    pub id: String,
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub name: String,
+    pub token_prefix: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssuedTeamMcpToken {
+    pub token: TeamMcpTokenInfo,
+    pub raw_token: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,6 +427,7 @@ impl TeamIamStore {
                      role TEXT NOT NULL,
                      enabled INTEGER NOT NULL DEFAULT 1,
                      must_change_password INTEGER NOT NULL DEFAULT 0,
+                     mcp_mode TEXT NOT NULL DEFAULT 'disabled',
                      failed_attempts INTEGER NOT NULL DEFAULT 0,
                      locked_until INTEGER,
                      created_at INTEGER NOT NULL,
@@ -404,6 +439,7 @@ impl TeamIamStore {
                      tenant_id TEXT NOT NULL DEFAULT 'default',
                      name TEXT NOT NULL UNIQUE COLLATE NOCASE,
                      description TEXT NOT NULL DEFAULT '',
+                     mcp_mode TEXT NOT NULL DEFAULT 'disabled',
                      created_at INTEGER NOT NULL,
                      updated_at INTEGER NOT NULL
                  );
@@ -459,10 +495,25 @@ impl TeamIamStore {
                  );
 
                  CREATE INDEX IF NOT EXISTS idx_team_sessions_user
-                     ON team_sessions(user_id);",
+                     ON team_sessions(user_id);
+
+                 CREATE TABLE IF NOT EXISTS team_mcp_tokens (
+                     id TEXT PRIMARY KEY,
+                     token_hash TEXT NOT NULL UNIQUE,
+                     token_prefix TEXT NOT NULL,
+                     user_id TEXT NOT NULL REFERENCES team_users(id) ON DELETE CASCADE,
+                     name TEXT NOT NULL DEFAULT 'Default',
+                     created_at INTEGER NOT NULL,
+                     last_used_at INTEGER,
+                     expires_at INTEGER
+                 );
+
+                 CREATE INDEX IF NOT EXISTS idx_team_mcp_tokens_user
+                     ON team_mcp_tokens(user_id);",
             )
             .map_err(|e| format!("Failed to initialize IAM schema: {e}"))?;
-            migrate_legacy_grants_unique_constraint(conn)
+            migrate_legacy_grants_unique_constraint(conn)?;
+            migrate_mcp_schema(conn)
         })?;
         Ok(Self { db })
     }
@@ -491,8 +542,8 @@ impl TeamIamStore {
             }
             let id = Uuid::new_v4().to_string();
             tx.execute(
-                "INSERT INTO team_users (id, tenant_id, username, display_name, password_hash, role, enabled, must_change_password, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'admin', 1, 0, ?6, ?6)",
+                "INSERT INTO team_users (id, tenant_id, username, display_name, password_hash, role, enabled, must_change_password, mcp_mode, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'admin', 1, 0, 'inherit', ?6, ?6)",
                 params![id, DEFAULT_TENANT_ID, username, username, password_hash, now],
             )
             .map_err(|e| e.to_string())?;
@@ -508,6 +559,8 @@ impl TeamIamStore {
                 created_at: now,
                 updated_at: now,
                 group_ids: Vec::new(),
+                mcp_mode: TeamMcpMode::Inherit,
+                effective_mcp_mode: TeamMcpMode::Inherit,
             })
         })
     }
@@ -545,7 +598,7 @@ impl TeamIamStore {
                 let row = conn
                     .query_row(
                         "SELECT id, tenant_id, username, display_name, password_hash, role, enabled, must_change_password,
-                                failed_attempts, locked_until, created_at, updated_at
+                                failed_attempts, locked_until, created_at, updated_at, mcp_mode
                          FROM team_users WHERE username = ?1",
                         params![trimmed_user],
                         |row| {
@@ -562,6 +615,7 @@ impl TeamIamStore {
                                 row.get::<_, Option<i64>>(9)?,
                                 row.get::<_, i64>(10)?,
                                 row.get::<_, i64>(11)?,
+                                row.get::<_, String>(12)?,
                             ))
                         },
                     )
@@ -581,6 +635,7 @@ impl TeamIamStore {
                     locked_until,
                     created_at,
                     updated_at,
+                    mcp_mode_str,
                 )) = row
                 else {
                     return Ok(Err(AuthFailure::InvalidCredentials));
@@ -636,8 +691,10 @@ impl TeamIamStore {
                 )
                 .map_err(|e| e.to_string())?;
 
-                let group_ids = load_user_group_ids_on_conn(conn, &id)?;
+                let (group_ids, group_mcp) = load_user_groups_and_mcp_on_conn(conn, &id)?;
                 let role = TeamRole::from_str_name(&role_str).unwrap_or(TeamRole::Member);
+                let mcp_mode = TeamMcpMode::from_str_name(&mcp_mode_str).unwrap_or(TeamMcpMode::Disabled);
+                let effective_mcp_mode = resolve_effective_mcp_mode(role, enabled, mcp_mode, group_mcp);
                 let user = TeamUser {
                     id,
                     tenant_id,
@@ -649,6 +706,8 @@ impl TeamIamStore {
                     created_at,
                     updated_at,
                     group_ids,
+                    mcp_mode,
+                    effective_mcp_mode,
                 };
                 Ok(Ok((user, raw_token, session_id)))
             })
@@ -692,7 +751,7 @@ impl TeamIamStore {
             let row = conn
                 .query_row(
                     "SELECT s.session_id, s.user_id, s.client_ip, s.user_agent, s.created_at, s.last_seen_at, s.expires_at,
-                            u.tenant_id, u.username, u.display_name, u.role, u.enabled, u.must_change_password, u.created_at, u.updated_at
+                            u.tenant_id, u.username, u.display_name, u.role, u.enabled, u.must_change_password, u.created_at, u.updated_at, u.mcp_mode
                      FROM team_sessions s
                      JOIN team_users u ON u.id = s.user_id
                      WHERE s.token_hash = ?1",
@@ -714,6 +773,7 @@ impl TeamIamStore {
                             row.get::<_, i64>(12)? != 0,
                             row.get::<_, i64>(13)?,
                             row.get::<_, i64>(14)?,
+                            row.get::<_, String>(15)?,
                         ))
                     },
                 )
@@ -736,6 +796,7 @@ impl TeamIamStore {
                 must_change_password,
                 u_created,
                 u_updated,
+                mcp_mode_str,
             )) = row
             else {
                 return Ok(None);
@@ -758,8 +819,10 @@ impl TeamIamStore {
                 last_seen
             };
 
-            let group_ids = load_user_group_ids_on_conn(conn, &user_id)?;
+            let (group_ids, group_mcp) = load_user_groups_and_mcp_on_conn(conn, &user_id)?;
             let role = TeamRole::from_str_name(&role_str).unwrap_or(TeamRole::Member);
+            let mcp_mode = TeamMcpMode::from_str_name(&mcp_mode_str).unwrap_or(TeamMcpMode::Disabled);
+            let effective_mcp_mode = resolve_effective_mcp_mode(role, enabled, mcp_mode, group_mcp);
             let user = TeamUser {
                 id: user_id.clone(),
                 tenant_id,
@@ -771,6 +834,8 @@ impl TeamIamStore {
                 created_at: u_created,
                 updated_at: u_updated,
                 group_ids,
+                mcp_mode,
+                effective_mcp_mode,
             };
             let session = TeamSessionInfo {
                 session_id,
@@ -905,23 +970,37 @@ impl TeamIamStore {
 
     pub fn list_users(&self) -> Result<Vec<TeamUser>, String> {
         self.db.with_connection(|conn| {
-            let mut memberships: HashMap<String, Vec<String>> = HashMap::new();
+            let mut memberships: HashMap<String, (Vec<String>, TeamMcpMode)> = HashMap::new();
             {
                 let mut m_stmt = conn
-                    .prepare("SELECT user_id, group_id FROM team_group_members ORDER BY group_id")
+                    .prepare(
+                        "SELECT m.user_id, m.group_id, g.mcp_mode
+                         FROM team_group_members m
+                         JOIN team_groups g ON g.id = m.group_id
+                         ORDER BY m.group_id",
+                    )
                     .map_err(|e| e.to_string())?;
                 let m_rows = m_stmt
-                    .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
                     .map_err(|e| e.to_string())?;
-                for pair in m_rows {
-                    let (uid, gid) = pair.map_err(|e| e.to_string())?;
-                    memberships.entry(uid).or_default().push(gid);
+                for triple in m_rows {
+                    let (uid, gid, g_mcp_raw) = triple.map_err(|e| e.to_string())?;
+                    let g_mcp = TeamMcpMode::from_str_name(&g_mcp_raw).unwrap_or(TeamMcpMode::Disabled);
+                    let entry = memberships.entry(uid).or_insert_with(|| (Vec::new(), TeamMcpMode::Disabled));
+                    entry.0.push(gid);
+                    entry.1 = entry.1.merge(g_mcp);
                 }
             }
 
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, tenant_id, username, display_name, role, enabled, must_change_password, created_at, updated_at
+                    "SELECT id, tenant_id, username, display_name, role, enabled, must_change_password, created_at, updated_at, mcp_mode
                      FROM team_users ORDER BY created_at ASC",
                 )
                 .map_err(|e| e.to_string())?;
@@ -929,17 +1008,25 @@ impl TeamIamStore {
                 .query_map([], |row| {
                     let id: String = row.get(0)?;
                     let role_str: String = row.get(4)?;
+                    let enabled = row.get::<_, i64>(5)? != 0;
+                    let mcp_raw: String = row.get(9)?;
+                    let role = TeamRole::from_str_name(&role_str).unwrap_or(TeamRole::Member);
+                    let mcp_mode = TeamMcpMode::from_str_name(&mcp_raw).unwrap_or(TeamMcpMode::Disabled);
+                    let (group_ids, group_mcp) = memberships.remove(&id).unwrap_or_default();
+                    let effective_mcp_mode = resolve_effective_mcp_mode(role, enabled, mcp_mode, group_mcp);
                     Ok(TeamUser {
-                        group_ids: memberships.remove(&id).unwrap_or_default(),
+                        group_ids,
                         id,
                         tenant_id: row.get(1)?,
                         username: row.get(2)?,
                         display_name: row.get(3)?,
-                        role: TeamRole::from_str_name(&role_str).unwrap_or(TeamRole::Member),
-                        enabled: row.get::<_, i64>(5)? != 0,
+                        role,
+                        enabled,
                         must_change_password: row.get::<_, i64>(6)? != 0,
                         created_at: row.get(7)?,
                         updated_at: row.get(8)?,
+                        mcp_mode,
+                        effective_mcp_mode,
                     })
                 })
                 .map_err(|e| e.to_string())?;
@@ -951,11 +1038,24 @@ impl TeamIamStore {
         })
     }
 
+    pub fn get_user_by_id(&self, user_id: &str) -> Result<Option<TeamUser>, String> {
+        self.db.with_connection(|conn| load_user_by_id_on_conn(conn, user_id))
+    }
+
+    pub fn effective_mcp_mode(&self, user_id: &str) -> Result<TeamMcpMode, String> {
+        Ok(self.get_user_by_id(user_id)?.map(|u| u.effective_mcp_mode).unwrap_or(TeamMcpMode::Disabled))
+    }
+
     pub fn create_user(&self, input: CreateTeamUserInput) -> Result<TeamUser, String> {
         let username = validate_username(&input.username)?;
         let display_name =
             input.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&username).to_string();
         let password_hash = hash_password(&input.password)?;
+        let mcp_mode = if input.role.can_access_databases() {
+            input.mcp_mode.unwrap_or(TeamMcpMode::Disabled)
+        } else {
+            TeamMcpMode::Disabled
+        };
         let now = now_unix_secs();
         let id = Uuid::new_v4().to_string();
         self.db.with_connection(|conn| {
@@ -970,8 +1070,8 @@ impl TeamIamStore {
                 return Err(format!("Username '{username}' already exists"));
             }
             tx.execute(
-                "INSERT INTO team_users (id, tenant_id, username, display_name, password_hash, role, enabled, must_change_password, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                "INSERT INTO team_users (id, tenant_id, username, display_name, password_hash, role, enabled, must_change_password, mcp_mode, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
                 params![
                     id,
                     DEFAULT_TENANT_ID,
@@ -981,6 +1081,7 @@ impl TeamIamStore {
                     input.role.as_str(),
                     i64::from(input.enabled),
                     i64::from(input.must_change_password),
+                    mcp_mode.as_str(),
                     now
                 ],
             )
@@ -994,7 +1095,8 @@ impl TeamIamStore {
                 .map_err(|e| format!("Invalid group '{gid}': {e}"))?;
             }
             tx.commit().map_err(|e| e.to_string())?;
-            let group_ids = load_user_group_ids_on_conn(conn, &id)?;
+            let (group_ids, group_mcp) = load_user_groups_and_mcp_on_conn(conn, &id)?;
+            let effective_mcp_mode = resolve_effective_mcp_mode(input.role, input.enabled, mcp_mode, group_mcp);
             Ok(TeamUser {
                 id,
                 tenant_id: DEFAULT_TENANT_ID.to_string(),
@@ -1006,6 +1108,8 @@ impl TeamIamStore {
                 created_at: now,
                 updated_at: now,
                 group_ids,
+                mcp_mode,
+                effective_mcp_mode,
             })
         })
     }
@@ -1016,7 +1120,7 @@ impl TeamIamStore {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             let current = tx
                 .query_row(
-                    "SELECT tenant_id, username, display_name, role, enabled, must_change_password, created_at
+                    "SELECT tenant_id, username, display_name, role, enabled, must_change_password, created_at, mcp_mode
                      FROM team_users WHERE id = ?1",
                     params![user_id],
                     |row| {
@@ -1028,6 +1132,7 @@ impl TeamIamStore {
                             row.get::<_, i64>(4)? != 0,
                             row.get::<_, i64>(5)? != 0,
                             row.get::<_, i64>(6)?,
+                            row.get::<_, String>(7)?,
                         ))
                     },
                 )
@@ -1036,6 +1141,7 @@ impl TeamIamStore {
                 .ok_or_else(|| "User not found".to_string())?;
 
             let cur_role = TeamRole::from_str_name(&current.3).unwrap_or(TeamRole::Member);
+            let cur_mcp = TeamMcpMode::from_str_name(&current.7).unwrap_or(TeamMcpMode::Disabled);
             let next_role = input.role.unwrap_or(cur_role);
             let next_enabled = input.enabled.unwrap_or(current.4);
             let next_display = input
@@ -1046,6 +1152,11 @@ impl TeamIamStore {
                 .unwrap_or(&current.2)
                 .to_string();
             let next_must_change = input.must_change_password.unwrap_or(current.5);
+            let next_mcp = if next_role.can_access_databases() {
+                input.mcp_mode.unwrap_or(cur_mcp)
+            } else {
+                TeamMcpMode::Disabled
+            };
 
             // Prevent locking out the last active administrator
             if cur_role == TeamRole::Admin && current.4 && (next_role != TeamRole::Admin || !next_enabled) {
@@ -1063,13 +1174,14 @@ impl TeamIamStore {
 
             tx.execute(
                 "UPDATE team_users
-                 SET display_name = ?1, role = ?2, enabled = ?3, must_change_password = ?4, updated_at = ?5
-                 WHERE id = ?6",
+                 SET display_name = ?1, role = ?2, enabled = ?3, must_change_password = ?4, mcp_mode = ?5, updated_at = ?6
+                 WHERE id = ?7",
                 params![
                     next_display,
                     next_role.as_str(),
                     i64::from(next_enabled),
                     i64::from(next_must_change),
+                    next_mcp.as_str(),
                     now,
                     user_id
                 ],
@@ -1095,7 +1207,8 @@ impl TeamIamStore {
             };
 
             tx.commit().map_err(|e| e.to_string())?;
-            let group_ids = load_user_group_ids_on_conn(conn, user_id)?;
+            let (group_ids, group_mcp) = load_user_groups_and_mcp_on_conn(conn, user_id)?;
+            let effective_mcp_mode = resolve_effective_mcp_mode(next_role, next_enabled, next_mcp, group_mcp);
             Ok((
                 TeamUser {
                     id: user_id.to_string(),
@@ -1108,6 +1221,8 @@ impl TeamIamStore {
                     created_at: current.6,
                     updated_at: now,
                     group_ids,
+                    mcp_mode: next_mcp,
+                    effective_mcp_mode,
                 },
                 revoked,
             ))
@@ -1164,17 +1279,19 @@ impl TeamIamStore {
                 }
             }
             let mut stmt = conn
-                .prepare("SELECT id, tenant_id, name, description, created_at, updated_at FROM team_groups ORDER BY name ASC")
+                .prepare("SELECT id, tenant_id, name, description, created_at, updated_at, mcp_mode FROM team_groups ORDER BY name ASC")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |row| {
                     let id: String = row.get(0)?;
+                    let mcp_raw: String = row.get(6)?;
                     Ok(TeamGroup {
                         member_user_ids: members_map.remove(&id).unwrap_or_default(),
                         id,
                         tenant_id: row.get(1)?,
                         name: row.get(2)?,
                         description: row.get(3)?,
+                        mcp_mode: TeamMcpMode::from_str_name(&mcp_raw).unwrap_or(TeamMcpMode::Disabled),
                         created_at: row.get(4)?,
                         updated_at: row.get(5)?,
                     })
@@ -1198,9 +1315,9 @@ impl TeamIamStore {
         self.db.with_connection(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             tx.execute(
-                "INSERT INTO team_groups (id, tenant_id, name, description, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                params![id, DEFAULT_TENANT_ID, name, input.description.trim(), now],
+                "INSERT INTO team_groups (id, tenant_id, name, description, mcp_mode, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                params![id, DEFAULT_TENANT_ID, name, input.description.trim(), input.mcp_mode.as_str(), now],
             )
             .map_err(|e| format!("Failed to create group: {e}"))?;
             let mut dedup_members = Vec::new();
@@ -1221,6 +1338,7 @@ impl TeamIamStore {
                 name,
                 description: input.description.trim().to_string(),
                 member_user_ids: dedup_members,
+                mcp_mode: input.mcp_mode,
                 created_at: now,
                 updated_at: now,
             })
@@ -1241,8 +1359,8 @@ impl TeamIamStore {
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "Group not found".to_string())?;
             tx.execute(
-                "UPDATE team_groups SET name = ?1, description = ?2, updated_at = ?3 WHERE id = ?4",
-                params![name, input.description.trim(), now, group_id],
+                "UPDATE team_groups SET name = ?1, description = ?2, mcp_mode = ?3, updated_at = ?4 WHERE id = ?5",
+                params![name, input.description.trim(), input.mcp_mode.as_str(), now, group_id],
             )
             .map_err(|e| format!("Failed to update group: {e}"))?;
             tx.execute("DELETE FROM team_group_members WHERE group_id = ?1", params![group_id])
@@ -1265,6 +1383,7 @@ impl TeamIamStore {
                 name,
                 description: input.description.trim().to_string(),
                 member_user_ids: dedup_members,
+                mcp_mode: input.mcp_mode,
                 created_at,
                 updated_at: now,
             })
@@ -1576,6 +1695,202 @@ impl TeamIamStore {
             Ok(result)
         })
     }
+
+    pub fn issue_mcp_token(
+        &self,
+        user_id: &str,
+        name: Option<&str>,
+        ttl_secs: Option<i64>,
+    ) -> Result<IssuedTeamMcpToken, String> {
+        let token_name = name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Default").to_string();
+        if token_name.len() > 64 {
+            return Err("Token name must be at most 64 characters".to_string());
+        }
+        let now = now_unix_secs();
+        let expires_at = ttl_secs.filter(|&s| s > 0).map(|s| now.saturating_add(s));
+        let raw_token = format!("dbx_mcp_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let token_prefix: String = raw_token.chars().take(16).collect();
+        let token_hash = hash_session_token(&raw_token);
+        let id = Uuid::new_v4().to_string();
+
+        self.db.with_connection(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+            let _ = tx.execute("DELETE FROM team_mcp_tokens WHERE expires_at IS NOT NULL AND expires_at <= ?1", params![now]);
+
+            let user = load_user_by_id_on_conn(&tx, user_id)?
+                .ok_or_else(|| "User not found".to_string())?;
+            if !user.enabled {
+                return Err("Account is disabled".to_string());
+            }
+            if !user.effective_mcp_mode.is_enabled() {
+                return Err("MCP permission is not granted for this user".to_string());
+            }
+
+            let count: i64 = tx
+                .query_row("SELECT COUNT(1) FROM team_mcp_tokens WHERE user_id = ?1", params![user_id], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            if count >= MAX_MCP_TOKENS_PER_USER {
+                return Err(format!(
+                    "Maximum of {MAX_MCP_TOKENS_PER_USER} active MCP tokens reached; revoke an unused token first"
+                ));
+            }
+
+            tx.execute(
+                "INSERT INTO team_mcp_tokens (id, token_hash, token_prefix, user_id, name, created_at, last_used_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+                params![id, token_hash, token_prefix, user_id, token_name, now, expires_at],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+
+            Ok(IssuedTeamMcpToken {
+                token: TeamMcpTokenInfo {
+                    id,
+                    user_id: user.id,
+                    username: user.username,
+                    display_name: user.display_name,
+                    name: token_name,
+                    token_prefix,
+                    created_at: now,
+                    last_used_at: None,
+                    expires_at,
+                },
+                raw_token,
+            })
+        })
+    }
+
+    pub fn list_mcp_tokens(&self, user_id: Option<&str>) -> Result<Vec<TeamMcpTokenInfo>, String> {
+        let now = now_unix_secs();
+        self.db.with_connection(|conn| {
+            let _ = conn.execute(
+                "DELETE FROM team_mcp_tokens WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+                params![now],
+            );
+            let sql = if user_id.is_some() {
+                "SELECT t.id, t.user_id, u.username, u.display_name, t.name, t.token_prefix, t.created_at, t.last_used_at, t.expires_at
+                 FROM team_mcp_tokens t
+                 JOIN team_users u ON u.id = t.user_id
+                 WHERE t.user_id = ?1
+                 ORDER BY t.created_at DESC"
+            } else {
+                "SELECT t.id, t.user_id, u.username, u.display_name, t.name, t.token_prefix, t.created_at, t.last_used_at, t.expires_at
+                 FROM team_mcp_tokens t
+                 JOIN team_users u ON u.id = t.user_id
+                 ORDER BY t.created_at DESC"
+            };
+            let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+            let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<TeamMcpTokenInfo> {
+                Ok(TeamMcpTokenInfo {
+                    id: row.get(0)?,
+                    user_id: row.get(1)?,
+                    username: row.get(2)?,
+                    display_name: row.get(3)?,
+                    name: row.get(4)?,
+                    token_prefix: row.get(5)?,
+                    created_at: row.get(6)?,
+                    last_used_at: row.get(7)?,
+                    expires_at: row.get(8)?,
+                })
+            };
+            let mut out = Vec::new();
+            if let Some(uid) = user_id {
+                let rows = stmt.query_map(params![uid], map_row).map_err(|e| e.to_string())?;
+                for r in rows {
+                    out.push(r.map_err(|e| e.to_string())?);
+                }
+            } else {
+                let rows = stmt.query_map([], map_row).map_err(|e| e.to_string())?;
+                for r in rows {
+                    out.push(r.map_err(|e| e.to_string())?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn revoke_mcp_token(&self, token_id: &str, restrict_to_user_id: Option<&str>) -> Result<bool, String> {
+        self.db.with_connection(|conn| {
+            let deleted = if let Some(uid) = restrict_to_user_id {
+                conn.execute("DELETE FROM team_mcp_tokens WHERE id = ?1 AND user_id = ?2", params![token_id, uid])
+                    .map_err(|e| e.to_string())?
+            } else {
+                conn.execute("DELETE FROM team_mcp_tokens WHERE id = ?1", params![token_id])
+                    .map_err(|e| e.to_string())?
+            };
+            Ok(deleted > 0)
+        })
+    }
+
+    pub fn resolve_mcp_token(&self, raw_token: &str) -> Result<Option<(TeamUser, TeamMcpTokenInfo)>, String> {
+        let trimmed = raw_token.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let token_hash = hash_session_token(trimmed);
+        let now = now_unix_secs();
+        self.db.with_connection(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT t.id, t.user_id, t.name, t.token_prefix, t.created_at, t.last_used_at, t.expires_at
+                     FROM team_mcp_tokens t
+                     WHERE t.token_hash = ?1",
+                    params![token_hash],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, Option<i64>>(5)?,
+                            row.get::<_, Option<i64>>(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+
+            let Some((token_id, user_id, name, token_prefix, created_at, last_used_at, expires_at)) = row else {
+                return Ok(None);
+            };
+
+            if expires_at.is_some_and(|exp| exp <= now) {
+                let _ = conn.execute("DELETE FROM team_mcp_tokens WHERE id = ?1", params![token_id]);
+                return Ok(None);
+            }
+
+            let Some(user) = load_user_by_id_on_conn(conn, &user_id)? else {
+                let _ = conn.execute("DELETE FROM team_mcp_tokens WHERE id = ?1", params![token_id]);
+                return Ok(None);
+            };
+
+            if !user.enabled || !user.effective_mcp_mode.is_enabled() {
+                return Ok(None);
+            }
+
+            let effective_last_used = if last_used_at.is_none_or(|prev| now.saturating_sub(prev) >= 30) {
+                let _ =
+                    conn.execute("UPDATE team_mcp_tokens SET last_used_at = ?1 WHERE id = ?2", params![now, token_id]);
+                Some(now)
+            } else {
+                last_used_at
+            };
+
+            let info = TeamMcpTokenInfo {
+                id: token_id,
+                user_id: user.id.clone(),
+                username: user.username.clone(),
+                display_name: user.display_name.clone(),
+                name,
+                token_prefix,
+                created_at,
+                last_used_at: effective_last_used,
+                expires_at,
+            };
+            Ok(Some((user, info)))
+        })
+    }
 }
 
 #[derive(Default)]
@@ -1693,16 +2008,131 @@ fn migrate_legacy_grants_unique_constraint(conn: &rusqlite::Connection) -> Resul
     tx.commit().map_err(|e| format!("Failed to commit team_connection_grants migration: {e}"))
 }
 
-fn load_user_group_ids_on_conn(conn: &rusqlite::Connection, user_id: &str) -> Result<Vec<String>, String> {
-    let mut stmt = conn
-        .prepare("SELECT group_id FROM team_group_members WHERE user_id = ?1 ORDER BY group_id")
-        .map_err(|e| e.to_string())?;
-    let rows = stmt.query_map(params![user_id], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r.map_err(|e| e.to_string())?);
+fn resolve_effective_mcp_mode(
+    role: TeamRole,
+    enabled: bool,
+    direct_mode: TeamMcpMode,
+    group_mode: TeamMcpMode,
+) -> TeamMcpMode {
+    if !enabled || !role.can_access_databases() {
+        return TeamMcpMode::Disabled;
     }
-    Ok(out)
+    direct_mode.merge(group_mode)
+}
+
+fn table_has_column(conn: &rusqlite::Connection, table_name: &str, column_name: &str) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table_name})"))
+        .map_err(|e| format!("Failed to inspect {table_name} columns: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("Failed to read {table_name} columns: {e}"))?;
+    for row in rows {
+        if row.map_err(|e| e.to_string())?.eq_ignore_ascii_case(column_name) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_mcp_schema(conn: &rusqlite::Connection) -> Result<(), String> {
+    if !table_has_column(conn, "team_users", "mcp_mode")? {
+        conn.execute_batch(
+            "ALTER TABLE team_users ADD COLUMN mcp_mode TEXT NOT NULL DEFAULT 'disabled';
+             UPDATE team_users SET mcp_mode = 'inherit' WHERE role = 'admin';",
+        )
+        .map_err(|e| format!("Failed to migrate team_users.mcp_mode: {e}"))?;
+    }
+    if !table_has_column(conn, "team_groups", "mcp_mode")? {
+        conn.execute("ALTER TABLE team_groups ADD COLUMN mcp_mode TEXT NOT NULL DEFAULT 'disabled'", [])
+            .map_err(|e| format!("Failed to migrate team_groups.mcp_mode: {e}"))?;
+    }
+    Ok(())
+}
+
+fn load_user_groups_and_mcp_on_conn(
+    conn: &rusqlite::Connection,
+    user_id: &str,
+) -> Result<(Vec<String>, TeamMcpMode), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.group_id, g.mcp_mode
+             FROM team_group_members m
+             JOIN team_groups g ON g.id = m.group_id
+             WHERE m.user_id = ?1
+             ORDER BY m.group_id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![user_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    let mut max_mcp = TeamMcpMode::Disabled;
+    for r in rows {
+        let (gid, mcp_raw) = r.map_err(|e| e.to_string())?;
+        out.push(gid);
+        max_mcp = max_mcp.merge(TeamMcpMode::from_str_name(&mcp_raw).unwrap_or(TeamMcpMode::Disabled));
+    }
+    Ok((out, max_mcp))
+}
+
+fn load_user_by_id_on_conn(conn: &rusqlite::Connection, user_id: &str) -> Result<Option<TeamUser>, String> {
+    let row = conn
+        .query_row(
+            "SELECT id, tenant_id, username, display_name, role, enabled, must_change_password, created_at, updated_at, mcp_mode
+             FROM team_users WHERE id = ?1",
+            params![user_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)? != 0,
+                    row.get::<_, i64>(6)? != 0,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, String>(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    let Some((
+        id,
+        tenant_id,
+        username,
+        display_name,
+        role_str,
+        enabled,
+        must_change_password,
+        created_at,
+        updated_at,
+        mcp_raw,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let (group_ids, group_mcp) = load_user_groups_and_mcp_on_conn(conn, &id)?;
+    let role = TeamRole::from_str_name(&role_str).unwrap_or(TeamRole::Member);
+    let mcp_mode = TeamMcpMode::from_str_name(&mcp_raw).unwrap_or(TeamMcpMode::Disabled);
+    let effective_mcp_mode = resolve_effective_mcp_mode(role, enabled, mcp_mode, group_mcp);
+    Ok(Some(TeamUser {
+        id,
+        tenant_id,
+        username,
+        display_name,
+        role,
+        enabled,
+        must_change_password,
+        created_at,
+        updated_at,
+        group_ids,
+        mcp_mode,
+        effective_mcp_mode,
+    }))
 }
 
 fn revoke_user_sessions_on_conn(

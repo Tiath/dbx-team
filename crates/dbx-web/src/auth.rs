@@ -177,6 +177,7 @@ pub async fn login(
                     client_ip,
                     user_agent,
                     is_system: false,
+                    mcp_mode: None,
                 };
                 if let Err(err) = team.audit.record_management_event(
                     &principal,
@@ -363,6 +364,7 @@ pub async fn setup(
             client_ip,
             user_agent,
             is_system: false,
+            mcp_mode: None,
         };
         let _ = team.audit.record_management_event(
             &principal,
@@ -411,7 +413,7 @@ pub async fn setup(
 
     *state.password_hash.write().await = Some(hash);
     if state.migration_ready.load(std::sync::atomic::Ordering::Acquire) {
-        if let Err(error) = state.web_mcp.reload(&state.app.storage, true).await {
+        if let Err(error) = state.web_mcp.reload(&state.app.storage, true, None).await {
             log::error!("Web MCP remained disabled after password setup: {error}");
         }
     }
@@ -524,6 +526,7 @@ pub async fn change_password(
             client_ip: extract_client_ip(&headers),
             user_agent: extract_user_agent(&headers),
             is_system: false,
+            mcp_mode: None,
         };
         let _ = team.audit.record_management_event(
             &principal,
@@ -596,6 +599,7 @@ pub async fn logout(State(state): State<Arc<WebState>>, req: Request<axum::body:
                         client_ip: extract_client_ip(req.headers()),
                         user_agent: extract_user_agent(req.headers()),
                         is_system: false,
+                        mcp_mode: None,
                     };
                     let _ = team.audit.record_management_event(
                         &principal,
@@ -682,6 +686,7 @@ pub async fn auth_middleware(
             client_ip,
             user_agent,
             is_system: false,
+            mcp_mode: None,
         });
 
         let allowed_route =

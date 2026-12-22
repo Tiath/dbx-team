@@ -4,6 +4,7 @@ import { apiUrl } from "@/lib/common/webPath";
 import type { TeamRole } from "@/lib/startup/startupAuthentication";
 
 export type GrantSubjectType = "user" | "group";
+export type TeamMcpMode = "disabled" | "read_only" | "inherit";
 
 export interface PermSet {
   canQuery: boolean;
@@ -20,6 +21,8 @@ export interface TeamMeResponse {
     username: string;
     displayName: string;
     role: TeamRole;
+    mcpMode?: TeamMcpMode;
+    effectiveMcpMode?: TeamMcpMode;
   } | null;
 }
 
@@ -41,6 +44,8 @@ export interface TeamUser {
   createdAt: number;
   updatedAt: number;
   groupIds: string[];
+  mcpMode: TeamMcpMode;
+  effectiveMcpMode: TeamMcpMode;
 }
 
 export interface CreateTeamUserInput {
@@ -51,6 +56,7 @@ export interface CreateTeamUserInput {
   enabled?: boolean;
   mustChangePassword?: boolean;
   groupIds?: string[];
+  mcpMode?: TeamMcpMode;
 }
 
 export interface UpdateTeamUserInput {
@@ -59,6 +65,7 @@ export interface UpdateTeamUserInput {
   enabled?: boolean;
   mustChangePassword?: boolean;
   groupIds?: string[];
+  mcpMode?: TeamMcpMode;
 }
 
 export interface TeamGroup {
@@ -67,6 +74,7 @@ export interface TeamGroup {
   name: string;
   description: string;
   memberUserIds: string[];
+  mcpMode: TeamMcpMode;
   createdAt: number;
   updatedAt: number;
 }
@@ -75,6 +83,32 @@ export interface SaveTeamGroupInput {
   name: string;
   description: string;
   memberUserIds: string[];
+  mcpMode?: TeamMcpMode;
+}
+
+export interface TeamMcpTokenInfo {
+  id: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  name: string;
+  tokenPrefix: string;
+  createdAt: number;
+  lastUsedAt?: number | null;
+  expiresAt?: number | null;
+}
+
+export interface IssuedTeamMcpToken {
+  token: TeamMcpTokenInfo;
+  rawToken: string;
+}
+
+export interface MyMcpTokensResponse {
+  endpointEnabled: boolean;
+  endpointPath: string;
+  mcpMode: TeamMcpMode;
+  effectiveMcpMode: TeamMcpMode;
+  tokens: TeamMcpTokenInfo[];
 }
 
 export interface ConnectionGrant {
@@ -325,6 +359,34 @@ export function fetchTeamSessions(): Promise<TeamSessionInfo[]> {
 
 export function revokeTeamSession(sessionId: string): Promise<{ ok: boolean; removed: boolean }> {
   return requestJson<{ ok: boolean; removed: boolean }>(`/api/team/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+}
+
+export function fetchMyMcpTokens(): Promise<MyMcpTokensResponse> {
+  return requestJson<MyMcpTokensResponse>("/api/team/mcp/my-tokens");
+}
+
+export function issueMyMcpToken(name?: string, ttlSecs?: number | null): Promise<IssuedTeamMcpToken> {
+  return requestJson<IssuedTeamMcpToken>("/api/team/mcp/my-tokens", {
+    method: "POST",
+    body: JSON.stringify({ name: name?.trim() || undefined, ttlSecs: ttlSecs ?? undefined }),
+  });
+}
+
+export function revokeMyMcpToken(tokenId: string): Promise<{ ok: boolean; removed: boolean }> {
+  return requestJson<{ ok: boolean; removed: boolean }>(`/api/team/mcp/my-tokens/${encodeURIComponent(tokenId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function fetchAdminMcpTokens(userId?: string): Promise<TeamMcpTokenInfo[]> {
+  const suffix = userId ? `?user_id=${encodeURIComponent(userId)}` : "";
+  return requestJson<TeamMcpTokenInfo[]>(`/api/team/mcp/tokens${suffix}`);
+}
+
+export function adminRevokeMcpToken(tokenId: string): Promise<{ ok: boolean; removed: boolean }> {
+  return requestJson<{ ok: boolean; removed: boolean }>(`/api/team/mcp/tokens/${encodeURIComponent(tokenId)}`, {
+    method: "DELETE",
+  });
 }
 
 export function queryAuditEvents(filter: AuditQueryFilter): Promise<AuditQueryPage> {

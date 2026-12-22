@@ -340,6 +340,10 @@ pub trait DbxBackend: Send + Sync {
         false
     }
 
+    async fn allow_connection_management(&self) -> bool {
+        true
+    }
+
     async fn save_history_entry(&self, entry: &HistoryEntry) -> Result<(), String> {
         let _ = entry;
         Err("Query history is not supported by this backend.".to_string())
@@ -1265,6 +1269,292 @@ impl LocalBackend {
             self.state.remove_connection_pools_detached(&id).await;
         }
     }
+
+    fn ensure_team_connection_management_allowed(&self) -> Result<(), String> {
+        let Some(team) = self.state.team_runtime() else {
+            return Ok(());
+        };
+        let principal = team.require_principal()?;
+        if principal.is_system {
+            return Ok(());
+        }
+        team.check_mcp_principal_operation(&principal, dbx_core::team::OperationPerm::Admin)?;
+        if !principal.role.is_admin() {
+            return Err("Permission denied: only Team Administrators can manage connections.".to_string());
+        }
+        Ok(())
+    }
+
+    async fn record_team_mcp_early_denial(&self, team: &dbx_core::team::TeamRuntime, entry: &HistoryEntry) {
+        if entry.success {
+            return;
+        }
+        let already_recorded = entry
+            .details_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| v.get("teamAuditRecorded").and_then(Value::as_bool))
+            .unwrap_or(false);
+        if already_recorded {
+            return;
+        }
+        let Some(principal) = dbx_core::team::current_principal().filter(|p| !p.is_system) else {
+            return;
+        };
+
+        let request_json = entry
+            .mcp_request_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or(Value::Null);
+        let redis_cmd = request_json.get("command").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let has_target = !entry.sql.trim().is_empty()
+            || !redis_cmd.is_empty()
+            || !entry.connection_id.trim().is_empty()
+            || !entry.connection_name.trim().is_empty()
+            || matches!(
+                entry.operation.as_str(),
+                "dbx_add_connection"
+                    | "dbx_update_connection"
+                    | "dbx_duplicate_connection"
+                    | "dbx_remove_connection"
+                    | "dbx_execute_query"
+                    | "dbx_query"
+                    | "dbx_execute_batch"
+                    | "dbx_execute_redis_command"
+            );
+        if !has_target {
+            return;
+        }
+
+        let resolved_cfg = {
+            let configs = self.state.configs.read().await;
+            if !entry.connection_id.trim().is_empty() {
+                configs.get(entry.connection_id.trim()).cloned()
+            } else if !entry.connection_name.trim().is_empty() {
+                let target_name = entry.connection_name.trim();
+                configs.values().find(|c| c.name.eq_ignore_ascii_case(target_name)).cloned()
+            } else {
+                None
+            }
+        };
+
+        let conn_id = resolved_cfg
+            .as_ref()
+            .map(|c| c.id.clone())
+            .or_else(|| (!entry.connection_id.trim().is_empty()).then(|| entry.connection_id.trim().to_string()))
+            .unwrap_or_default();
+        let conn_name = resolved_cfg
+            .as_ref()
+            .map(|c| c.name.clone())
+            .or_else(|| (!entry.connection_name.trim().is_empty()).then(|| entry.connection_name.trim().to_string()))
+            .unwrap_or_else(|| conn_id.clone());
+        let db_type_enum = resolved_cfg.as_ref().map(|c| c.db_type).unwrap_or(DatabaseType::Mysql);
+        let db_type_str =
+            resolved_cfg.as_ref().map(dbx_core::team::canonical_team_db_type).unwrap_or_else(|| "unknown".to_string());
+        let db_host = resolved_cfg
+            .as_ref()
+            .map(|c| if c.port > 0 { format!("{}:{}", c.host, c.port) } else { c.host.clone() })
+            .unwrap_or_default();
+
+        let (perm, statement_type, statement_text) = if !entry.sql.trim().is_empty() {
+            let classified = dbx_core::team::classify_sql(&entry.sql, db_type_enum);
+            (classified.perm, classified.statement_type.to_string(), entry.sql.clone())
+        } else if !redis_cmd.is_empty() {
+            let classified = dbx_core::team::classify_redis_command(redis_cmd);
+            (classified.perm, classified.statement_type.to_string(), redis_cmd.to_string())
+        } else if matches!(
+            entry.operation.as_str(),
+            "dbx_add_connection" | "dbx_update_connection" | "dbx_duplicate_connection" | "dbx_remove_connection"
+        ) {
+            (
+                dbx_core::team::OperationPerm::Admin,
+                format!("MCP:{}", entry.operation.to_ascii_uppercase()),
+                entry.operation.clone(),
+            )
+        } else {
+            (
+                dbx_core::team::OperationPerm::Query,
+                format!("MCP:{}", entry.operation.to_ascii_uppercase()),
+                entry.mcp_request_json.clone().unwrap_or_else(|| entry.operation.clone()),
+            )
+        };
+
+        let deny_reason = entry
+            .mcp_response_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|val| {
+                val.pointer("/structuredContent/message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| val.pointer("/content/0/text").and_then(Value::as_str).map(str::to_string))
+            })
+            .or_else(|| entry.error.clone())
+            .unwrap_or_else(|| format!("MCP policy rejected tool '{}'", entry.operation));
+
+        let start = dbx_core::team::AuditStartInput {
+            principal,
+            category: dbx_core::team::AuditCategory::Execution,
+            source: format!("mcp:{}", entry.operation),
+            origin: "user".to_string(),
+            connection_id: conn_id,
+            connection_name: conn_name,
+            db_type: db_type_str,
+            db_host,
+            database_name: entry.database.clone(),
+            schema_name: String::new(),
+            operation_perm: perm,
+            statement_type,
+            statement_text,
+            execution_id: None,
+        };
+        let _ = team.audit.record_immediate(
+            start,
+            dbx_core::team::AuditDecision::Denied,
+            Some(&deny_reason),
+            dbx_core::team::AuditStatus::Denied,
+            Some(&deny_reason),
+        );
+    }
+
+    fn team_principal_force_read_only(
+        &self,
+        team: &dbx_core::team::TeamRuntime,
+        principal: &dbx_core::team::Principal,
+    ) -> bool {
+        let mcp_ro = if principal.is_mcp() {
+            principal.is_mcp_read_only()
+                || team.iam.effective_mcp_mode(&principal.user_id).map(|mode| mode.is_read_only()).unwrap_or(true)
+        } else {
+            false
+        };
+        mcp_ro || legacy_mcp_allow_writes() == Some(false)
+    }
+
+    async fn synthesize_team_mcp_global_policy(
+        &self,
+        team: &dbx_core::team::TeamRuntime,
+    ) -> Result<McpGlobalPolicy, String> {
+        let base_state = self.state.storage.load_enforced_mcp_policy().await?;
+        let base_policy = effective_mcp_policy(base_state);
+        let principal = team.require_principal()?;
+        if principal.is_system {
+            let force_ro = legacy_mcp_allow_writes() == Some(false);
+            return Ok(McpGlobalPolicy {
+                read_only: force_ro,
+                allow_dangerous_sql: !force_ro,
+                prompt_high_risk_sql: false,
+                call_confirmation: Some(dbx_core::mcp_access::McpConfirmPolicy::Off),
+                allowed_connection_ids: None,
+                allowed_group_ids: Vec::new(),
+                allowed_tool_names: base_policy.allowed_tool_names,
+                connection_policies: Vec::new(),
+                group_policies: Vec::new(),
+                query_timeout_secs: base_policy.query_timeout_secs,
+                plugin_tools_mode: base_policy.plugin_tools_mode,
+            });
+        }
+
+        team.check_mcp_principal_operation(&principal, dbx_core::team::OperationPerm::Query)?;
+        let force_read_only = self.team_principal_force_read_only(team, &principal);
+
+        if !principal.role.can_access_databases() {
+            return Ok(McpGlobalPolicy {
+                read_only: true,
+                allow_dangerous_sql: false,
+                prompt_high_risk_sql: false,
+                call_confirmation: Some(dbx_core::mcp_access::McpConfirmPolicy::Off),
+                allowed_connection_ids: Some(Vec::new()),
+                allowed_group_ids: Vec::new(),
+                allowed_tool_names: base_policy.allowed_tool_names,
+                connection_policies: Vec::new(),
+                group_policies: Vec::new(),
+                query_timeout_secs: base_policy.query_timeout_secs,
+                plugin_tools_mode: base_policy.plugin_tools_mode,
+            });
+        }
+
+        if principal.role.is_admin() {
+            return Ok(McpGlobalPolicy {
+                read_only: force_read_only,
+                allow_dangerous_sql: !force_read_only,
+                prompt_high_risk_sql: false,
+                call_confirmation: Some(dbx_core::mcp_access::McpConfirmPolicy::Off),
+                allowed_connection_ids: None,
+                allowed_group_ids: Vec::new(),
+                allowed_tool_names: base_policy.allowed_tool_names,
+                connection_policies: Vec::new(),
+                group_policies: Vec::new(),
+                query_timeout_secs: base_policy.query_timeout_secs,
+                plugin_tools_mode: base_policy.plugin_tools_mode,
+            });
+        }
+
+        let configs = self.state.storage.load_connections().await?;
+        let access_map = team.iam.effective_access_map(&principal.user_id, principal.role)?;
+        let flags_for_perms = |perms: dbx_core::team::PermSet| -> (bool, bool) {
+            if force_read_only {
+                return (true, false);
+            }
+            let can_write = perms.can_dml || perms.can_ddl || perms.can_admin;
+            let can_high_risk = perms.can_ddl || perms.can_admin;
+            (!can_write, can_write && can_high_risk)
+        };
+
+        let mut allowed_connection_ids = Vec::new();
+        let mut connection_policies = Vec::new();
+        for cfg in &configs {
+            let Some(access) = access_map.get(&cfg.id).filter(|a| a.allowed) else {
+                continue;
+            };
+            allowed_connection_ids.push(cfg.id.clone());
+            let base_perms = if access.all_databases { access.all_databases_perms } else { access.perms };
+            let (conn_ro, conn_danger) = flags_for_perms(base_perms);
+            let mut database_policies = Vec::new();
+            for item in &access.database_perms {
+                let db_perms = access.perms_for_database(Some(&item.database));
+                let (db_ro, db_danger) = flags_for_perms(db_perms);
+                if (db_ro, db_danger) != (conn_ro, conn_danger) {
+                    database_policies.push(dbx_core::storage::McpDatabasePolicy {
+                        database_name: item.database.clone(),
+                        read_only: db_ro,
+                        allow_dangerous_sql: db_danger,
+                    });
+                }
+            }
+            let base_sf_dml = base_policy
+                .connection_policies
+                .iter()
+                .find(|rule| rule.connection_id == cfg.id)
+                .is_some_and(|rule| rule.allow_salesforce_dml);
+            connection_policies.push(dbx_core::storage::McpConnectionPolicy {
+                connection_id: cfg.id.clone(),
+                read_only: conn_ro,
+                allow_dangerous_sql: conn_danger,
+                execution_mode_configured: true,
+                execution_mode_policy_version: Some(dbx_core::mcp_policy::MCP_EXECUTION_POLICY_VERSION),
+                database_scope: dbx_core::storage::McpDatabaseScope::All,
+                allowed_databases: Vec::new(),
+                database_policies,
+                allow_salesforce_dml: !conn_ro && base_sf_dml,
+            });
+        }
+
+        Ok(McpGlobalPolicy {
+            read_only: true,
+            allow_dangerous_sql: false,
+            prompt_high_risk_sql: false,
+            call_confirmation: Some(dbx_core::mcp_access::McpConfirmPolicy::Off),
+            allowed_connection_ids: Some(allowed_connection_ids),
+            allowed_group_ids: Vec::new(),
+            allowed_tool_names: base_policy.allowed_tool_names,
+            connection_policies,
+            group_policies: Vec::new(),
+            query_timeout_secs: base_policy.query_timeout_secs,
+            plugin_tools_mode: base_policy.plugin_tools_mode,
+        })
+    }
 }
 
 fn local_plugin_dir(settings: &DesktopSettings, data_dir: &Path) -> PathBuf {
@@ -1407,17 +1697,41 @@ impl DbxBackend for LocalBackend {
         Ok(())
     }
     async fn load_mcp_global_policy(&self) -> Result<McpGlobalPolicy, String> {
+        if let Some(team) = self.state.team_runtime() {
+            return self.synthesize_team_mcp_global_policy(&team).await;
+        }
         self.state.storage.load_enforced_mcp_policy().await.map(effective_mcp_policy)
     }
 
     async fn load_mcp_access_policy(&self) -> Result<dbx_core::mcp_access::McpAccessPolicy, String> {
+        if self.state.team_runtime().is_some() {
+            let policy = self.load_mcp_global_policy().await?;
+            return Ok(effective_mcp_access_policy(dbx_core::mcp_access::McpAccessPolicy::from_v1(&policy)));
+        }
         self.state.storage.load_mcp_access_policy().await.map(effective_mcp_access_policy)
     }
 
     async fn mcp_policy_configured(&self) -> bool {
+        if self.state.team_runtime().is_some() {
+            return true;
+        }
         let configured =
             self.state.storage.load_enforced_mcp_policy().await.map(|state| state.configured).unwrap_or(true);
         effective_mcp_policy_configured(configured, legacy_mcp_allow_writes())
+    }
+
+    async fn allow_connection_management(&self) -> bool {
+        let Some(team) = self.state.team_runtime() else {
+            return true;
+        };
+        let Some(principal) = dbx_core::team::current_principal() else {
+            return false;
+        };
+        if principal.is_system {
+            return true;
+        }
+        principal.role.is_admin()
+            && team.check_mcp_principal_operation(&principal, dbx_core::team::OperationPerm::Admin).is_ok()
     }
 
     async fn list_plugin_mcp_tools(&self) -> Result<Vec<crate::plugin_tools::PluginToolProvider>, String> {
@@ -1475,14 +1789,62 @@ impl DbxBackend for LocalBackend {
         // "Connection config not found" (the agent can list the connection but cannot use it,
         // and a manual MCP reload is needed to recover).
         self.sync_runtime_configs(&configs).await;
-        Ok(configs)
+        let Some(team) = self.state.team_runtime() else {
+            return Ok(configs);
+        };
+        let principal = team.require_principal()?;
+        if principal.is_system {
+            return Ok(configs);
+        }
+        team.check_mcp_principal_operation(&principal, dbx_core::team::OperationPerm::Query)?;
+        if !principal.role.can_access_databases() {
+            return Ok(Vec::new());
+        }
+        let force_read_only = self.team_principal_force_read_only(&team, &principal);
+        if principal.role.is_admin() {
+            if !force_read_only {
+                return Ok(configs);
+            }
+            return Ok(configs
+                .into_iter()
+                .map(|mut cfg| {
+                    cfg.read_only = true;
+                    cfg
+                })
+                .collect());
+        }
+        let access_map = team.iam.effective_access_map(&principal.user_id, principal.role)?;
+        Ok(configs
+            .into_iter()
+            .filter_map(|mut config| {
+                let access = access_map.get(&config.id).filter(|a| a.allowed)?;
+                if force_read_only || (!access.perms.can_dml && !access.perms.can_ddl && !access.perms.can_admin) {
+                    config.read_only = true;
+                }
+                if !access.all_databases
+                    && !config.database.as_deref().is_some_and(|cur| access.allows_listed_database(cur))
+                {
+                    config.database = access.databases.first().cloned();
+                }
+                Some(config)
+            })
+            .collect())
     }
 
     async fn save_history_entry(&self, entry: &HistoryEntry) -> Result<(), String> {
+        if let Some(team) = self.state.team_runtime() {
+            self.record_team_mcp_early_denial(&team, entry).await;
+            return Ok(());
+        }
         self.state.storage.save_history_entry(entry).await
     }
 
     async fn list_databases(&self, connection: &ConnectionConfig) -> Result<Vec<String>, String> {
+        if self.state.team_runtime().is_some() && connection.db_type == DatabaseType::Redis {
+            return dbx_core::redis_ops::redis_list_databases_core(&self.state, &connection.id)
+                .await
+                .map(|dbs| dbs.into_iter().map(|info| info.db.to_string()).collect());
+        }
         if connection.db_type == DatabaseType::MongoDb {
             if self.state.pool_handle(&connection.id).await.is_none() {
                 self.state.get_or_create_pool(&connection.id, None).await?;
@@ -1727,7 +2089,7 @@ impl DbxBackend for LocalBackend {
             let database = database.to_owned();
             let schema = schema.map(str::to_owned);
             let sql = sql.to_owned();
-            let task = tokio::spawn(async move {
+            let task = tokio::spawn(dbx_core::team::inherit_current_principal(async move {
                 Box::pin(dbx_core::query::execute_multi_core_with_options_for_client(
                     &state,
                     &connection_id,
@@ -1738,7 +2100,7 @@ impl DbxBackend for LocalBackend {
                     options,
                 ))
                 .await
-            });
+            }));
             return match tokio::time::timeout(wait, task).await {
                 Ok(Ok(result)) => result.map(|rows| rows.into_iter().map(BatchStatementResult::from).collect()),
                 Ok(Err(_)) => Err("Statement task stopped unexpectedly".to_string()),
@@ -1833,6 +2195,7 @@ impl DbxBackend for LocalBackend {
     }
 
     async fn add_connection_for_mcp(&self, config: ConnectionConfig) -> Result<ConnectionConfig, String> {
+        self.ensure_team_connection_management_allowed()?;
         let config = self.state.storage.add_connection_for_mcp(config).await?;
         self.state.configs.write().await.insert(config.id.clone(), config.clone());
         self.notify_connections_changed().await;
@@ -1843,6 +2206,7 @@ impl DbxBackend for LocalBackend {
         &self,
         update: dbx_core::storage::McpConnectionCredentialUpdate,
     ) -> Result<dbx_core::storage::McpUpdateConnectionsResult, String> {
+        self.ensure_team_connection_management_allowed()?;
         let outcome = self.state.storage.update_connection_credentials_for_mcp(update).await?;
         if !outcome.updated_configs.is_empty() {
             let mut configs = self.state.configs.write().await;
@@ -1869,6 +2233,7 @@ impl DbxBackend for LocalBackend {
         copy_id: &str,
         copy_name: &str,
     ) -> Result<ConnectionConfig, String> {
+        self.ensure_team_connection_management_allowed()?;
         let config = self.state.storage.duplicate_connection_for_mcp(source_id, copy_id, copy_name).await?;
         self.state.configs.write().await.insert(config.id.clone(), config.clone());
         self.notify_connections_changed().await;
@@ -1876,6 +2241,7 @@ impl DbxBackend for LocalBackend {
     }
 
     async fn remove_connection_for_mcp(&self, connection_id: &str) -> Result<bool, String> {
+        self.ensure_team_connection_management_allowed()?;
         let removed = self.state.storage.remove_connection_for_mcp(connection_id).await?;
         if removed {
             self.state.configs.write().await.remove(connection_id);

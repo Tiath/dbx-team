@@ -89,7 +89,8 @@ fn build_streamable_http_router(
                 sessions.clone(),
                 pending_salesforce_writes.clone(),
             )
-            .with_transport(McpTransport::StreamableHttp))
+            .with_transport(McpTransport::StreamableHttp)
+            .with_principal(dbx_core::team::current_principal()))
         },
         session_manager,
         rmcp_config,

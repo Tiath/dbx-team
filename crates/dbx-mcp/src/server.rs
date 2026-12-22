@@ -1085,11 +1085,11 @@ impl Drop for CallHistoryGuard {
             // rmcp may drop the handler future on cancellation. Persist outside
             // that future so the interruption still has an audit record.
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
+                runtime.spawn(dbx_core::team::inherit_current_principal(async move {
                     if let Err(error) = backend.save_history_entry(&entry).await {
                         log::warn!("failed to save interrupted MCP history: {error}");
                     }
-                });
+                }));
             }
         }
     }
@@ -1223,6 +1223,7 @@ pub struct DbxMcpServer {
     sessions: Arc<McpSessionStore>,
     pending_salesforce_writes: Arc<PendingSalesforceWrites>,
     transport: McpTransport,
+    principal: Option<Arc<dbx_core::team::Principal>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -1752,6 +1753,26 @@ impl DbxMcpServer {
         self
     }
 
+    /// Binds an authenticated Team [`dbx_core::team::Principal`] captured at the
+    /// HTTP transport boundary so spawned `rmcp` handler tasks execute inside
+    /// that principal's authorization and audit scope.
+    pub fn with_principal(mut self, principal: Option<Arc<dbx_core::team::Principal>>) -> Self {
+        self.principal = principal;
+        self
+    }
+
+    fn effective_principal(
+        &self,
+        context: &rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Option<Arc<dbx_core::team::Principal>> {
+        self.principal.clone().or_else(dbx_core::team::current_principal).or_else(|| {
+            context
+                .extensions
+                .get::<axum::http::request::Parts>()
+                .and_then(|parts| parts.extensions.get::<Arc<dbx_core::team::Principal>>().cloned())
+        })
+    }
+
     fn build(
         backend: Arc<dyn DbxBackend>,
         scope: McpScope,
@@ -1800,6 +1821,7 @@ impl DbxMcpServer {
             sessions,
             pending_salesforce_writes,
             transport: McpTransport::Stdio,
+            principal: None,
             tool_router,
         }
     }
@@ -1808,7 +1830,7 @@ impl DbxMcpServer {
         let backend = self.backend.clone();
         let sessions = self.sessions.clone();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        tokio::spawn(dbx_core::team::inherit_current_principal(async move {
             let status = if let Some(owner) = &session.transaction_owner {
                 match owner.close().await {
                     Ok(status) => Some(status),
@@ -1838,7 +1860,7 @@ impl DbxMcpServer {
                 }
             };
             let _ = result_tx.send(SessionCleanupResult { status, error });
-        });
+        }));
         result_rx
     }
 
@@ -1862,7 +1884,7 @@ impl DbxMcpServer {
         let sessions = self.sessions.clone();
         let (prepared_tx, prepared_rx) = tokio::sync::oneshot::channel();
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        tokio::spawn(dbx_core::team::inherit_current_principal(async move {
             let owner = match backend.open_transaction_owner(&connection, &database, &session.client_session_id).await {
                 Ok(owner) => owner,
                 Err(error) => {
@@ -1882,7 +1904,7 @@ impl DbxMcpServer {
                     .close_client_session(&session.connection_id, &session.database, &session.client_session_id)
                     .await;
             }
-        });
+        }));
         (prepared_rx, ack_tx)
     }
     async fn save_mcp_sql_history(
@@ -5916,6 +5938,12 @@ impl DbxMcpServer {
     // CallToolResult is the rmcp wire response type; keeping it unboxed avoids conversions at every tool boundary.
     #[allow(clippy::result_large_err)]
     async fn ensure_tool_allowed(&self, tool_name: &str) -> Result<(), CallToolResult> {
+        if is_connection_management_tool(tool_name) && !self.backend.allow_connection_management().await {
+            return Err(tool_error(
+                "TOOL_OUT_OF_SCOPE",
+                format!("Tool \"{tool_name}\" requires unrestricted administrator MCP permission."),
+            ));
+        }
         let policy = self.load_policy().await?;
         if policy_allows_tool(&policy, tool_name) {
             Ok(())
@@ -6148,6 +6176,7 @@ impl DbxMcpServer {
     /// tool call already fails with `MCP_POLICY_UNAVAILABLE`, so fall back to
     /// the plain router view rather than adding a new failure mode here.
     pub async fn policy_filtered_tools(&self) -> Vec<rmcp::model::Tool> {
+        let allow_conn_mgmt = self.backend.allow_connection_management().await;
         let policy = self.load_policy().await.ok();
         let (plugin_mode, plugin_tools) = self.plugin_tools_view(policy.as_ref()).await;
         let visible_scoped_tools = self.visible_scoped_tools().await;
@@ -6156,6 +6185,7 @@ impl DbxMcpServer {
                 .tool_router
                 .list_all()
                 .into_iter()
+                .filter(|tool| allow_conn_mgmt || !is_connection_management_tool(tool.name.as_ref()))
                 .filter(|tool| policy_allows_tool(policy, tool.name.as_ref()))
                 .filter(|tool| {
                     let name = tool.name.as_ref();
@@ -6179,6 +6209,7 @@ impl DbxMcpServer {
                 .tool_router
                 .list_all()
                 .into_iter()
+                .filter(|tool| allow_conn_mgmt || !is_connection_management_tool(tool.name.as_ref()))
                 .filter(|tool| {
                     if matches!(tool.name.as_ref(), "dbx_plugin_list" | "dbx_plugin_tools" | "dbx_plugin_call") {
                         plugin_mode.advertise_meta()
@@ -6904,95 +6935,109 @@ impl ServerHandler for DbxMcpServer {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let started = Instant::now();
-        let args = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());
-        let arg = |name: &str| args.get(name).and_then(|value| value.as_str()).unwrap_or_default().to_string();
-        // Which MCP client made the call (from `initialize`), for the call
-        // history. Informational only: it never takes part in a decision.
-        let client = context
-            .peer
-            .peer_info()
-            .map(|info| json!({ "name": info.client_info.name, "version": info.client_info.version }));
-        let descriptor = dbx_core::mcp_catalog::descriptor(request.name.as_ref());
-        let details = json!({
-            "source": "mcp",
-            "transport": match self.transport { McpTransport::Stdio => "stdio", McpTransport::StreamableHttp => "http" },
-            "client": client,
-            "accessLevel": descriptor.map(|item| item.access),
-            "accessMode": descriptor.map(|item| item.access_mode),
-            "confirmation": "not_required",
-        }).to_string();
-        let entry = HistoryEntry {
-            id: Uuid::new_v4().to_string(),
-            connection_id: arg("connection_id"),
-            connection_name: arg("connection_name"),
-            database: arg("database"),
-            sql: arg("sql"),
-            executed_at: chrono::Utc::now().to_rfc3339(),
-            execution_time_ms: 0,
-            success: false,
-            error: None,
-            activity_kind: "mcp".into(),
-            operation: request.name.to_string(),
-            target: arg("table"),
-            affected_rows: None,
-            rollback_sql: None,
-            details_json: Some(details),
-            source: "mcp".into(),
-            mcp_tool_name: Some(request.name.to_string()),
-            mcp_request_json: Some(bounded_history_request(&args)),
-            mcp_response_json: None,
-            mcp_session_id: args.get("session_id").and_then(|v| v.as_str()).map(str::to_owned),
-        };
-        let mut guard = CallHistoryGuard { backend: self.backend.clone(), fallback: Some(entry.clone()), started };
-        let tool_name = request.name.to_string();
-        let is_plugin_tool = crate::plugin_tools::is_plugin_tool_name(&tool_name);
-        CALL_HISTORY.scope(std::sync::Mutex::new(entry), async {
-            let cancellation = context.ct.clone();
-            let result: Result<CallToolResponse, rmcp::ErrorData> = if is_plugin_tool {
-                tokio::select! {
-                    result = self.call_plugin_tool_dispatch(&tool_name, args) => result.map(Into::into),
-                    _ = cancellation.cancelled() => Ok(tool_error("REQUEST_CANCELLED", "The MCP request was cancelled.").into()),
-                }
-            } else {
-                let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-                tokio::select! {
-                    result = self.tool_router.call(tcc) => result,
-                    _ = cancellation.cancelled() => Ok(tool_error("REQUEST_CANCELLED", "The MCP request was cancelled.").into()),
-                }
+        let principal = self.effective_principal(&context);
+        run_with_principal(principal, async move {
+            let started = Instant::now();
+            let args = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());
+            let arg = |name: &str| args.get(name).and_then(|value| value.as_str()).unwrap_or_default().to_string();
+            // Which MCP client made the call (from `initialize`), for the call
+            // history. Informational only: it never takes part in a decision.
+            let client = context
+                .peer
+                .peer_info()
+                .map(|info| json!({ "name": info.client_info.name, "version": info.client_info.version }));
+            let descriptor = dbx_core::mcp_catalog::descriptor(request.name.as_ref());
+            let details = json!({
+                "source": "mcp",
+                "transport": match self.transport { McpTransport::Stdio => "stdio", McpTransport::StreamableHttp => "http" },
+                "client": client,
+                "accessLevel": descriptor.map(|item| item.access),
+                "accessMode": descriptor.map(|item| item.access_mode),
+                "confirmation": "not_required",
+            }).to_string();
+            let entry = HistoryEntry {
+                id: Uuid::new_v4().to_string(),
+                connection_id: arg("connection_id"),
+                connection_name: arg("connection_name"),
+                database: arg("database"),
+                sql: arg("sql"),
+                executed_at: chrono::Utc::now().to_rfc3339(),
+                execution_time_ms: 0,
+                success: false,
+                error: None,
+                activity_kind: "mcp".into(),
+                operation: request.name.to_string(),
+                target: arg("table"),
+                affected_rows: None,
+                rollback_sql: None,
+                details_json: Some(details),
+                source: "mcp".into(),
+                mcp_tool_name: Some(request.name.to_string()),
+                mcp_request_json: Some(bounded_history_request(&args)),
+                mcp_response_json: None,
+                mcp_session_id: args.get("session_id").and_then(|v| v.as_str()).map(str::to_owned),
             };
-            let mut entry = CALL_HISTORY.with(|entry| entry.lock().unwrap().clone());
-            entry.execution_time_ms = started.elapsed().as_millis();
-            entry.success = result.as_ref().is_ok_and(|response| match response {
-                CallToolResponse::Complete(result) => result.is_error != Some(true),
-                // MRTR and task results are never terminal tool failures.
-                _ => true,
-            });
-            // Keep the complete response within a bounded, redacted payload so
-            // the history detail view can be used for troubleshooting without
-            // allowing a large result to grow the local database indefinitely.
-            // Only a completed call has a concrete payload to archive; interim
-            // MRTR or task results carry a handle the client resolves later.
-            entry.mcp_response_json = Some(match &result {
-                Ok(CallToolResponse::Complete(result)) => bounded_history_response(result),
-                Ok(response) => format!("{response:?}"),
-                Err(error) => bounded_history_response(error),
-            });
-            if !entry.success {
-                entry.error = Some(if cancellation.is_cancelled() { "MCP request cancelled" } else { "MCP tool call failed (see response summary)" }.into());
-            }
-            // Persist in a separate task so cancellation during the write cannot
-            // lose the record or schedule a second write from the drop guard.
-            guard.fallback = None;
-            let backend = self.backend.clone();
-            let write = tokio::spawn(async move {
-                if let Err(error) = backend.save_history_entry(&entry).await {
-                    log::warn!("failed to save MCP call history: {error}");
+            let mut guard = CallHistoryGuard { backend: self.backend.clone(), fallback: Some(entry.clone()), started };
+            let tool_name = request.name.to_string();
+            let is_plugin_tool = crate::plugin_tools::is_plugin_tool_name(&tool_name);
+            let audit_captured = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            dbx_core::team::with_mcp_audit_capture(
+                audit_captured.clone(),
+                CALL_HISTORY.scope(std::sync::Mutex::new(entry), async {
+                    let cancellation = context.ct.clone();
+                    let result: Result<CallToolResponse, rmcp::ErrorData> = if is_plugin_tool {
+                        tokio::select! {
+                            result = self.call_plugin_tool_dispatch(&tool_name, args) => result.map(Into::into),
+                            _ = cancellation.cancelled() => Ok(tool_error("REQUEST_CANCELLED", "The MCP request was cancelled.").into()),
+                        }
+                    } else {
+                        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+                        tokio::select! {
+                            result = self.tool_router.call(tcc) => result,
+                            _ = cancellation.cancelled() => Ok(tool_error("REQUEST_CANCELLED", "The MCP request was cancelled.").into()),
+                        }
+                    };
+                    if audit_captured.load(std::sync::atomic::Ordering::Relaxed) {
+                        update_call_history_details(|details| {
+                            details.insert("teamAuditRecorded".into(), json!(true));
+                        });
+                    }
+                    let mut entry = CALL_HISTORY.with(|entry| entry.lock().unwrap().clone());
+                entry.execution_time_ms = started.elapsed().as_millis();
+                entry.success = result.as_ref().is_ok_and(|response| match response {
+                    CallToolResponse::Complete(result) => result.is_error != Some(true),
+                    // MRTR and task results are never terminal tool failures.
+                    _ => true,
+                });
+                // Keep the complete response within a bounded, redacted payload so
+                // the history detail view can be used for troubleshooting without
+                // allowing a large result to grow the local database indefinitely.
+                // Only a completed call has a concrete payload to archive; interim
+                // MRTR or task results carry a handle the client resolves later.
+                entry.mcp_response_json = Some(match &result {
+                    Ok(CallToolResponse::Complete(result)) => bounded_history_response(result),
+                    Ok(response) => format!("{response:?}"),
+                    Err(error) => bounded_history_response(error),
+                });
+                if !entry.success {
+                    entry.error = Some(if cancellation.is_cancelled() { "MCP request cancelled" } else { "MCP tool call failed (see response summary)" }.into());
                 }
-            });
-            let _ = write.await;
-            result
-        }).await
+                // Persist in a separate task so cancellation during the write cannot
+                // lose the record or schedule a second write from the drop guard.
+                guard.fallback = None;
+                let backend = self.backend.clone();
+                let write = tokio::spawn(dbx_core::team::inherit_current_principal(async move {
+                    if let Err(error) = backend.save_history_entry(&entry).await {
+                        log::warn!("failed to save MCP call history: {error}");
+                    }
+                }));
+                let _ = write.await;
+                result
+            }),
+            )
+            .await
+        })
+        .await
     }
 
     fn get_info(&self) -> ServerConfig {
@@ -7004,93 +7049,105 @@ impl ServerHandler for DbxMcpServer {
     async fn list_resources(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        let tools = self.policy_filtered_tools().await;
-        let resources = tools
-            .iter()
-            .any(|tool| tool.name.as_ref() == "dbx_list_connections")
-            .then(|| {
-                Resource::new(CONNECTIONS_RESOURCE_URI, "dbx_connections")
-                    .with_title("DBX connections")
-                    .with_description(
-                        "Database connections visible to the current DBX MCP scope, including saved notes",
-                    )
-                    .with_mime_type("text/markdown")
-            })
-            .into_iter()
-            .collect();
-        Ok(ListResourcesResult::with_all_items(resources))
+        let principal = self.effective_principal(&context);
+        run_with_principal(principal, async move {
+            let tools = self.policy_filtered_tools().await;
+            let resources = tools
+                .iter()
+                .any(|tool| tool.name.as_ref() == "dbx_list_connections")
+                .then(|| {
+                    Resource::new(CONNECTIONS_RESOURCE_URI, "dbx_connections")
+                        .with_title("DBX connections")
+                        .with_description(
+                            "Database connections visible to the current DBX MCP scope, including saved notes",
+                        )
+                        .with_mime_type("text/markdown")
+                })
+                .into_iter()
+                .collect();
+            Ok(ListResourcesResult::with_all_items(resources))
+        })
+        .await
     }
 
     async fn list_resource_templates(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
-        let tools = self.policy_filtered_tools().await;
-        let has_tool = |name: &str| tools.iter().any(|tool| tool.name.as_ref() == name);
-        let mut resource_templates = Vec::new();
-        if has_tool("dbx_list_databases") {
-            resource_templates.push(
-                ResourceTemplate::new(DATABASES_RESOURCE_TEMPLATE, "dbx_connection_databases")
-                    .with_title("DBX connection databases")
-                    .with_description("Databases visible through a DBX connection")
-                    .with_mime_type("text/markdown"),
-            );
-        }
-        if has_tool("dbx_list_tables") {
-            resource_templates.push(
-                ResourceTemplate::new(TABLES_RESOURCE_TEMPLATE, "dbx_connection_tables")
-                    .with_title("DBX connection tables")
-                    .with_description("Tables, views, or MongoDB collections visible through a DBX connection and optional database/schema")
-                    .with_mime_type("text/markdown"),
-            );
-        }
-        if has_tool("dbx_describe_table") {
-            resource_templates.push(
-                ResourceTemplate::new(TABLE_SCHEMA_RESOURCE_TEMPLATE, "dbx_table_schema")
-                    .with_title("DBX table schema")
-                    .with_description("Column definitions for a table visible through a DBX connection")
-                    .with_mime_type("text/markdown"),
-            );
-        }
-        Ok(ListResourceTemplatesResult::with_all_items(resource_templates))
+        let principal = self.effective_principal(&context);
+        run_with_principal(principal, async move {
+            let tools = self.policy_filtered_tools().await;
+            let has_tool = |name: &str| tools.iter().any(|tool| tool.name.as_ref() == name);
+            let mut resource_templates = Vec::new();
+            if has_tool("dbx_list_databases") {
+                resource_templates.push(
+                    ResourceTemplate::new(DATABASES_RESOURCE_TEMPLATE, "dbx_connection_databases")
+                        .with_title("DBX connection databases")
+                        .with_description("Databases visible through a DBX connection")
+                        .with_mime_type("text/markdown"),
+                );
+            }
+            if has_tool("dbx_list_tables") {
+                resource_templates.push(
+                    ResourceTemplate::new(TABLES_RESOURCE_TEMPLATE, "dbx_connection_tables")
+                        .with_title("DBX connection tables")
+                        .with_description("Tables, views, or MongoDB collections visible through a DBX connection and optional database/schema")
+                        .with_mime_type("text/markdown"),
+                );
+            }
+            if has_tool("dbx_describe_table") {
+                resource_templates.push(
+                    ResourceTemplate::new(TABLE_SCHEMA_RESOURCE_TEMPLATE, "dbx_table_schema")
+                        .with_title("DBX table schema")
+                        .with_description("Column definitions for a table visible through a DBX connection")
+                        .with_mime_type("text/markdown"),
+                );
+            }
+            Ok(ListResourceTemplatesResult::with_all_items(resource_templates))
+        })
+        .await
     }
 
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        let uri = request.uri;
-        let result = match parse_dbx_resource_uri(&uri)? {
-            DbxResourceRequest::Connections => self.list_connections(Parameters(ListConnectionsRequest {})).await,
-            DbxResourceRequest::Databases { connection_id } => {
-                self.list_databases(Parameters(ListDatabasesRequest {
-                    selector: ConnectionSelector { connection_id: Some(connection_id), connection_name: None },
-                }))
-                .await
-            }
-            DbxResourceRequest::Tables { connection_id, database, schema } => {
-                self.list_tables(Parameters(ListTablesRequest {
-                    selector: ConnectionSelector { connection_id: Some(connection_id), connection_name: None },
-                    database,
-                    schema,
-                }))
-                .await
-            }
-            DbxResourceRequest::TableSchema { connection_id, database, schema, table } => {
-                self.describe_table(Parameters(DescribeTableRequest {
-                    selector: ConnectionSelector { connection_id: Some(connection_id), connection_name: None },
-                    table,
-                    database,
-                    schema,
-                }))
-                .await
-            }
-        };
-        resource_result_from_tool(uri, result).map(Into::into)
+        let principal = self.effective_principal(&context);
+        run_with_principal(principal, async move {
+            let uri = request.uri;
+            let result = match parse_dbx_resource_uri(&uri)? {
+                DbxResourceRequest::Connections => self.list_connections(Parameters(ListConnectionsRequest {})).await,
+                DbxResourceRequest::Databases { connection_id } => {
+                    self.list_databases(Parameters(ListDatabasesRequest {
+                        selector: ConnectionSelector { connection_id: Some(connection_id), connection_name: None },
+                    }))
+                    .await
+                }
+                DbxResourceRequest::Tables { connection_id, database, schema } => {
+                    self.list_tables(Parameters(ListTablesRequest {
+                        selector: ConnectionSelector { connection_id: Some(connection_id), connection_name: None },
+                        database,
+                        schema,
+                    }))
+                    .await
+                }
+                DbxResourceRequest::TableSchema { connection_id, database, schema, table } => {
+                    self.describe_table(Parameters(DescribeTableRequest {
+                        selector: ConnectionSelector { connection_id: Some(connection_id), connection_name: None },
+                        table,
+                        database,
+                        schema,
+                    }))
+                    .await
+                }
+            };
+            resource_result_from_tool(uri, result).map(Into::into)
+        })
+        .await
     }
 
     /// Hide tools the global policy disallows from the advertised list, the
@@ -7103,9 +7160,36 @@ impl ServerHandler for DbxMcpServer {
     async fn list_tools(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
-        Ok(rmcp::model::ListToolsResult::with_all_items(self.policy_filtered_tools().await))
+        let principal = self.effective_principal(&context);
+        run_with_principal(principal, async move {
+            Ok(rmcp::model::ListToolsResult::with_all_items(self.policy_filtered_tools().await))
+        })
+        .await
+    }
+}
+
+fn is_connection_management_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "dbx_add_connection" | "dbx_update_connection" | "dbx_duplicate_connection" | "dbx_remove_connection"
+    )
+}
+
+async fn run_with_principal<F, T>(principal: Option<Arc<dbx_core::team::Principal>>, future: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    if let Some(principal) = principal {
+        let owner_scope = Some(principal.session_id.clone());
+        dbx_core::session_credentials::with_credential_owner(
+            owner_scope,
+            dbx_core::team::with_principal(principal, future),
+        )
+        .await
+    } else {
+        future.await
     }
 }
 

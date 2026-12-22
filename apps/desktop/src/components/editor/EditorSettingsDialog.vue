@@ -14457,11 +14457,18 @@ LIMIT 100;</pre>
                               <p class="text-[11px] text-muted-foreground">
                                 {{
                                   t("settings.mcpHttpWebTokenSourceAndHosts", {
-                                    tokenSource: webMcpHttpStatus.tokenSource === "managed" ? t("settings.mcpHttpWebManagedTokenSource") : webMcpHttpStatus.tokenSource || t("settings.mcpHttpNotConfigured"),
+                                    tokenSource: webMcpHttpStatus.tokenSource === "team_iam" ? "Team IAM (Per-User Tokens)" : webMcpHttpStatus.tokenSource === "managed" ? t("settings.mcpHttpWebManagedTokenSource") : webMcpHttpStatus.tokenSource || t("settings.mcpHttpNotConfigured"),
                                     hosts: webMcpHttpStatus.allowedHosts.join(", ") || t("settings.mcpHttpNotConfigured"),
                                   })
                                 }}
                               </p>
+                              <div v-if="webMcpHttpStatus.teamMode || settingsStore.isTeamMode" class="rounded-md border border-primary/25 bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
+                                {{
+                                  locale.startsWith("zh")
+                                    ? "当前处于团队多用户模式：此处用于开启全局 /mcp HTTP 接入点与配置允许的 Host/Origin；具体成员或用户组的 MCP 权限档位（仅只读 / 跟随用户权限）及个人专属 Token 请在「团队权限与审计网关」中管理。"
+                                    : "Team mode active: manage the /mcp HTTP endpoint and allowed Hosts/Origins here. Per-user/group MCP permission modes (Read-only / Follow User Perms) and personal MCP tokens are managed in Team Access & Audit Gateway."
+                                }}
+                              </div>
                               <p v-if="webMcpHttpStatus.allowedOrigins.length" class="text-[11px] text-muted-foreground">{{ t("settings.mcpHttpWebAllowedOrigins", { origins: webMcpHttpStatus.allowedOrigins.join(", ") }) }}</p>
                               <p v-if="webMcpHttpStatus.deploymentManaged" class="text-xs text-muted-foreground">{{ t("settings.mcpHttpWebDeploymentManaged") }}</p>
                               <p v-else-if="!webMcpHttpStatus.managementAvailable" class="text-xs text-muted-foreground">{{ t("settings.mcpHttpWebPasswordRequired") }}</p>

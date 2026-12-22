@@ -9,8 +9,8 @@ use axum::Json;
 use dbx_core::team::{
     canonical_team_db_type, current_principal, AuditCategory, AuditChainVerifyResult, AuditDecision,
     AuditFacetsResponse, AuditQueryFilter, AuditQueryPage, AuditStatus, ConnectionGrant, CreateTeamUserInput,
-    EffectiveConnectionAccess, SaveConnectionGrantInput, SaveTeamGroupInput, TeamGroup, TeamRole, TeamSessionInfo,
-    TeamUser, UpdateTeamUserInput,
+    EffectiveConnectionAccess, IssuedTeamMcpToken, SaveConnectionGrantInput, SaveTeamGroupInput, TeamGroup,
+    TeamMcpMode, TeamMcpTokenInfo, TeamRole, TeamSessionInfo, TeamUser, UpdateTeamUserInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +31,32 @@ pub struct TeamMeUser {
     pub username: String,
     pub display_name: String,
     pub role: TeamRole,
+    pub mcp_mode: TeamMcpMode,
+    pub effective_mcp_mode: TeamMcpMode,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyMcpTokensResponse {
+    pub endpoint_enabled: bool,
+    pub endpoint_path: String,
+    pub mcp_mode: TeamMcpMode,
+    pub effective_mcp_mode: TeamMcpMode,
+    pub tokens: Vec<TeamMcpTokenInfo>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueMcpTokenRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub struct ListMcpTokensQuery {
+    pub user_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -66,11 +92,24 @@ pub async fn get_me(State(state): State<Arc<WebState>>) -> Json<TeamMeResponse> 
     if !state.is_team_mode() {
         return Json(TeamMeResponse { team_mode: false, user: None });
     }
-    let user = current_principal().map(|p| TeamMeUser {
-        id: p.user_id.clone(),
-        username: p.username.clone(),
-        display_name: p.display_name.clone(),
-        role: p.role,
+    let user = current_principal().map(|p| {
+        let (mcp_mode, effective_mcp_mode) = state
+            .app
+            .team_runtime()
+            .and_then(|team| team.iam.get_user_by_id(&p.user_id).ok().flatten())
+            .map(|u| (u.mcp_mode, u.effective_mcp_mode))
+            .unwrap_or_else(|| {
+                let fallback = if p.role.is_admin() { TeamMcpMode::Inherit } else { TeamMcpMode::Disabled };
+                (fallback, fallback)
+            });
+        TeamMeUser {
+            id: p.user_id.clone(),
+            username: p.username.clone(),
+            display_name: p.display_name.clone(),
+            role: p.role,
+            mcp_mode,
+            effective_mcp_mode,
+        }
     });
     Json(TeamMeResponse { team_mode: true, user })
 }
@@ -200,7 +239,12 @@ pub async fn create_user(
             &actor,
             AuditCategory::Management,
             "IAM:CREATE_USER",
-            &format!("Created user '{}' with role '{}'", created.username, created.role.as_str()),
+            &format!(
+                "Created user '{}' with role '{}' (mcp_mode={})",
+                created.username,
+                created.role.as_str(),
+                created.mcp_mode.as_str()
+            ),
             AuditDecision::Allowed,
             AuditStatus::Ok,
             None,
@@ -227,10 +271,12 @@ pub async fn update_user(
             AuditCategory::Management,
             "IAM:UPDATE_USER",
             &format!(
-                "Updated user '{}' (role={}, enabled={})",
+                "Updated user '{}' (role={}, enabled={}, mcp_mode={}, effective_mcp={})",
                 updated.username,
                 updated.role.as_str(),
-                updated.enabled
+                updated.enabled,
+                updated.mcp_mode.as_str(),
+                updated.effective_mcp_mode.as_str()
             ),
             AuditDecision::Allowed,
             AuditStatus::Ok,
@@ -314,7 +360,12 @@ pub async fn create_group(
             &actor,
             AuditCategory::Management,
             "IAM:CREATE_GROUP",
-            &format!("Created group '{}' ({} members)", group.name, group.member_user_ids.len()),
+            &format!(
+                "Created group '{}' ({} members, mcp_mode={})",
+                group.name,
+                group.member_user_ids.len(),
+                group.mcp_mode.as_str()
+            ),
             AuditDecision::Allowed,
             AuditStatus::Ok,
             None,
@@ -336,7 +387,12 @@ pub async fn update_group(
             &actor,
             AuditCategory::Management,
             "IAM:UPDATE_GROUP",
-            &format!("Updated group '{}' ({} members)", group.name, group.member_user_ids.len()),
+            &format!(
+                "Updated group '{}' ({} members, mcp_mode={})",
+                group.name,
+                group.member_user_ids.len(),
+                group.mcp_mode.as_str()
+            ),
             AuditDecision::Allowed,
             AuditStatus::Ok,
             None,
@@ -450,6 +506,118 @@ pub async fn revoke_session(
             AuditCategory::Management,
             "IAM:REVOKE_SESSION",
             &format!("Force-revoked session_id='{session_id}'"),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(serde_json::json!({ "ok": true, "removed": removed })))
+}
+
+pub async fn get_my_mcp_tokens(State(state): State<Arc<WebState>>) -> Result<Json<MyMcpTokensResponse>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    let user = team
+        .iam
+        .get_user_by_id(&actor.user_id)
+        .map_err(AppError::internal)?
+        .ok_or_else(|| AppError::unauthorized("User not found"))?;
+    let tokens = team.iam.list_mcp_tokens(Some(&actor.user_id)).map_err(AppError::internal)?;
+    let endpoint_path =
+        if state.public_base_path == "/" { "/mcp".to_string() } else { format!("{}/mcp", state.public_base_path) };
+    Ok(Json(MyMcpTokensResponse {
+        endpoint_enabled: !state.demo_mode && state.web_mcp.is_enabled(),
+        endpoint_path,
+        mcp_mode: user.mcp_mode,
+        effective_mcp_mode: user.effective_mcp_mode,
+        tokens,
+    }))
+}
+
+pub async fn issue_my_mcp_token(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<IssueMcpTokenRequest>,
+) -> Result<Json<IssuedTeamMcpToken>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    let issued = match team.iam.issue_mcp_token(&actor.user_id, body.name.as_deref(), body.ttl_secs) {
+        Ok(issued) => issued,
+        Err(reason) => {
+            let _ = team.audit.record_management_event(
+                &actor,
+                AuditCategory::Auth,
+                "MCP:ISSUE_TOKEN",
+                "Attempted to issue personal MCP token",
+                AuditDecision::Denied,
+                AuditStatus::Denied,
+                Some(&reason),
+            );
+            return Err(AppError::bad_request(reason));
+        }
+    };
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Auth,
+            "MCP:ISSUE_TOKEN",
+            &format!("Issued personal MCP token '{}' (prefix={})", issued.token.name, issued.token.token_prefix),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(issued))
+}
+
+pub async fn revoke_my_mcp_token(
+    State(state): State<Arc<WebState>>,
+    Path(token_id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    let removed = team.iam.revoke_mcp_token(&token_id, Some(&actor.user_id)).map_err(AppError::internal)?;
+    if removed {
+        state.app.session_credentials.clear_owner(&format!("mcp:{token_id}"));
+    }
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Auth,
+            "MCP:REVOKE_TOKEN",
+            &format!("Revoked personal MCP token id='{token_id}' (removed={removed})"),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(serde_json::json!({ "ok": true, "removed": removed })))
+}
+
+pub async fn list_all_mcp_tokens(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<ListMcpTokensQuery>,
+) -> Result<Json<Vec<TeamMcpTokenInfo>>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let tokens = team.iam.list_mcp_tokens(query.user_id.as_deref()).map_err(AppError::internal)?;
+    Ok(Json(tokens))
+}
+
+pub async fn admin_revoke_mcp_token(
+    State(state): State<Arc<WebState>>,
+    Path(token_id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    let removed = team.iam.revoke_mcp_token(&token_id, None).map_err(AppError::internal)?;
+    if removed {
+        state.app.session_credentials.clear_owner(&format!("mcp:{token_id}"));
+    }
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Management,
+            "IAM:REVOKE_MCP_TOKEN",
+            &format!("Admin force-revoked MCP token id='{token_id}' (removed={removed})"),
             AuditDecision::Allowed,
             AuditStatus::Ok,
             None,

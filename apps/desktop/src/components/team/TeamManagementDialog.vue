@@ -6,6 +6,7 @@ import { useI18n } from "vue-i18n";
 import { ArrowRight, Check, CheckCircle2, Copy, Database, Download, History, KeyRound, Loader2, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Trash2, UserCheck, Users } from "@lucide/vue";
 import DangerConfirmDialog from "@/components/editor/DangerConfirmDialog.vue";
 import DatabaseIcon from "@/components/icons/DatabaseIcon.vue";
+import McpHttpClientConfigPanel from "@/components/settings/McpHttpClientConfigPanel.vue";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import ErrorBanner from "@/components/ui/ErrorBanner.vue";
@@ -19,10 +20,13 @@ import { Switch } from "@/components/ui/switch";
 import TruncatedTextTooltip from "@/components/ui/TruncatedTextTooltip.vue";
 import { useSqlHighlighter } from "@/composables/useSqlHighlighter";
 import { useToast } from "@/composables/useToast";
+import { loadWebMcpHttpStatus, saveWebMcpHttpSettings, type WebMcpHttpStatus } from "@/lib/backend/api";
 import { copyToClipboard } from "@/lib/common/clipboard";
+import type { McpHttpClientTab } from "@/lib/mcp/mcpConfigTemplates";
 import type { AuthenticatedTeamUser, TeamRole } from "@/lib/startup/startupAuthentication";
 import { buildAuditConnectionOptions, buildAuditEngineOptions, normalizeAuditDbType, resolveAuditEngineLabel, type AuditConnectionOption, type AuditEngineOption } from "@/lib/team/auditFilterOptions";
 import {
+  adminRevokeMcpToken,
   changeOwnPassword,
   createTeamGroup,
   createTeamUser,
@@ -30,16 +34,20 @@ import {
   deleteTeamGroup,
   deleteTeamUser,
   exportAuditCsv,
+  fetchAdminMcpTokens,
   fetchAuditFacets,
   fetchConnectionDatabases,
   fetchConnectionGrants,
   fetchConnectionsSummary,
   fetchMyGrants,
+  fetchMyMcpTokens,
   fetchTeamGroups,
   fetchTeamSessions,
   fetchTeamUsers,
+  issueMyMcpToken,
   queryAuditEvents,
   resetTeamUserPassword,
+  revokeMyMcpToken,
   revokeTeamSession,
   updateTeamGroup,
   updateTeamUser,
@@ -53,15 +61,25 @@ import {
   type ConnectionGrant,
   type EffectiveConnectionAccess,
   type GrantSubjectType,
+  type IssuedTeamMcpToken,
+  type MyMcpTokensResponse,
   type PermSet,
   type TeamGroup,
+  type TeamMcpMode,
+  type TeamMcpTokenInfo,
   type TeamSessionInfo,
   type TeamUser,
 } from "@/lib/team/teamApi";
 
 type TeamTabId = "audit" | "users" | "groups" | "grants" | "sessions" | "profile";
 type PermFieldKey = keyof PermSet;
-type PendingDangerAction = { kind: "delete-user"; user: TeamUser } | { kind: "delete-group"; group: TeamGroup } | { kind: "delete-grant"; grant: ConnectionGrant } | { kind: "revoke-session"; session: TeamSessionInfo };
+type PendingDangerAction =
+  | { kind: "delete-user"; user: TeamUser }
+  | { kind: "delete-group"; group: TeamGroup }
+  | { kind: "delete-grant"; grant: ConnectionGrant }
+  | { kind: "revoke-session"; session: TeamSessionInfo }
+  | { kind: "revoke-my-mcp-token"; token: TeamMcpTokenInfo }
+  | { kind: "admin-revoke-mcp-token"; token: TeamMcpTokenInfo };
 
 const props = defineProps<{
   open: boolean;
@@ -118,6 +136,7 @@ const newUsername = ref("");
 const newDisplayName = ref("");
 const newUserPassword = ref("");
 const newUserRole = ref<TeamRole>("member");
+const newUserMcpMode = ref<TeamMcpMode>("disabled");
 const newUserMustChangePwd = ref(false);
 const newUserGroupIds = ref<string[]>([]);
 
@@ -129,9 +148,28 @@ const groupSubView = ref<"matrix" | "members">("matrix");
 const editGroupName = ref("");
 const editGroupDescription = ref("");
 const editGroupMemberIds = ref<string[]>([]);
+const editGroupMcpMode = ref<TeamMcpMode>("disabled");
 const newGroupName = ref("");
 const newGroupDescription = ref("");
 const newGroupMemberIds = ref<string[]>([]);
+const newGroupMcpMode = ref<TeamMcpMode>("disabled");
+
+// Team MCP HTTP endpoint & personal/admin MCP tokens state
+const teamWebMcpStatus = ref<WebMcpHttpStatus | null>(null);
+const showTeamMcpEndpointConfig = ref(false);
+const teamMcpEnabledDraft = ref(false);
+const teamMcpAllowedHostsText = ref("");
+const teamMcpAllowedOriginsText = ref("");
+const teamMcpSaving = ref(false);
+const adminMcpTokens = ref<TeamMcpTokenInfo[]>([]);
+const showSelectedUserTokens = ref(false);
+const myMcpState = ref<MyMcpTokensResponse | null>(null);
+const newMcpTokenName = ref("");
+const newlyIssuedMcpToken = ref<IssuedTeamMcpToken | null>(null);
+const rawMcpTokenCopied = ref(false);
+const showMcpClientConfig = ref(false);
+const mcpClientConfigTab = ref<McpHttpClientTab>("claude");
+const mcpClientConfigCopiedTab = ref<McpHttpClientTab | "">("");
 
 // Shared Connection x Database Permission Matrix state (used in Users & Groups workbenches)
 const matrixConnectionId = ref("");
@@ -310,6 +348,24 @@ const confirmDialogMeta = computed(() => {
       confirmLabel: isZh.value ? "确认撤销" : "Revoke Grant",
     };
   }
+  if (action.kind === "revoke-my-mcp-token") {
+    const tok = action.token;
+    return {
+      title: isZh.value ? "吊销个人 MCP Token" : "Revoke Personal MCP Token",
+      message: isZh.value ? `确认吊销个人 MCP Token「${tok.name}」？使用该 Token 的 AI 客户端将立即无法连接 /mcp。` : `Revoke personal MCP token "${tok.name}"? AI clients using it will lose /mcp access immediately.`,
+      detailsText: isZh.value ? `名称：${tok.name}\n前缀：${tok.tokenPrefix}...` : `Name: ${tok.name}\nPrefix: ${tok.tokenPrefix}...`,
+      confirmLabel: isZh.value ? "确认吊销" : "Revoke Token",
+    };
+  }
+  if (action.kind === "admin-revoke-mcp-token") {
+    const tok = action.token;
+    return {
+      title: isZh.value ? "强制吊销成员 MCP Token" : "Force Revoke User MCP Token",
+      message: isZh.value ? `确认强制吊销用户 @${tok.username} 的 MCP Token「${tok.name}」？` : `Force revoke @${tok.username}'s MCP token "${tok.name}"?`,
+      detailsText: isZh.value ? `用户：@${tok.username}\nToken 名称：${tok.name}\n前缀：${tok.tokenPrefix}...` : `User: @${tok.username}\nName: ${tok.name}\nPrefix: ${tok.tokenPrefix}...`,
+      confirmLabel: isZh.value ? "强制吊销" : "Revoke Token",
+    };
+  }
   const s = action.session;
   return {
     title: isZh.value ? "强制下线在线会话" : "Revoke Active Session",
@@ -343,6 +399,71 @@ function roleBadgeClass(role: string): string {
   if (role === "admin") return "bg-primary/15 text-primary";
   if (role === "auditor") return "bg-amber-500/15 text-amber-600 dark:text-amber-400";
   return "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400";
+}
+
+function mcpModeRank(mode?: TeamMcpMode | null): number {
+  if (mode === "inherit") return 2;
+  if (mode === "read_only") return 1;
+  return 0;
+}
+
+function mcpModeLabel(mode?: TeamMcpMode | null): string {
+  if (mode === "inherit") return isZh.value ? "跟随用户权限" : "Follow User Perms";
+  if (mode === "read_only") return isZh.value ? "仅只读 (Read-only)" : "Read-only";
+  return isZh.value ? "未授权 (关闭)" : "Disabled";
+}
+
+function shortMcpBadge(mode?: TeamMcpMode | null): string {
+  if (mode === "inherit") return isZh.value ? "MCP 跟随" : "MCP";
+  if (mode === "read_only") return isZh.value ? "MCP 只读" : "MCP RO";
+  return "";
+}
+
+function mcpBadgeClass(mode?: TeamMcpMode | null): string {
+  if (mode === "inherit") return "bg-violet-500/15 text-violet-600 dark:text-violet-400";
+  if (mode === "read_only") return "bg-sky-500/15 text-sky-600 dark:text-sky-400";
+  return "bg-muted text-muted-foreground";
+}
+
+function inheritedGroupMcpForUser(user: TeamUser): { mode: TeamMcpMode; groupNames: string[] } {
+  let maxMode: TeamMcpMode = "disabled";
+  const groupNames: string[] = [];
+  for (const gid of user.groupIds) {
+    const grp = groups.value.find((g) => g.id === gid);
+    if (!grp) continue;
+    const mode = grp.mcpMode ?? "disabled";
+    if (mode !== "disabled") {
+      groupNames.push(`${grp.name}(${mcpModeLabel(mode)})`);
+      if (mcpModeRank(mode) > mcpModeRank(maxMode)) {
+        maxMode = mode;
+      }
+    }
+  }
+  return { mode: maxMode, groupNames };
+}
+
+const selectedUserMcpTokens = computed<TeamMcpTokenInfo[]>(() => {
+  const uid = selectedUser.value?.id;
+  if (!uid) return [];
+  return adminMcpTokens.value.filter((tok) => tok.userId === uid);
+});
+
+const myMcpEndpointUrl = computed<string>(() => {
+  const path = myMcpState.value?.endpointPath || teamWebMcpStatus.value?.endpointPath || "/mcp";
+  if (typeof window === "undefined") return path;
+  return `${window.location.origin}${path}`;
+});
+
+function isMcpAuditEvent(ev: AuditEvent): boolean {
+  return Boolean(ev.source && ev.source.startsWith("mcp:"));
+}
+
+function formatAuditChannel(ev: AuditEvent): string {
+  if (!ev.source) return "-";
+  if (ev.source.startsWith("mcp:")) {
+    return `MCP (${ev.source.slice(4)})`;
+  }
+  return `Web (${ev.source})`;
 }
 
 function auditDecisionBadgeClass(ev: AuditEvent): string {
@@ -747,6 +868,7 @@ function selectUserInDirectory(user: TeamUser) {
   userPanelMode.value = "detail";
   selectedUserId.value = user.id;
   showResetPwdBar.value = false;
+  showSelectedUserTokens.value = false;
   resetPwdValue.value = "";
   resetPwdMustChange.value = false;
   if (!matrixConnectionId.value && connections.value.length > 0) {
@@ -761,11 +883,24 @@ function openCreateUserPanel() {
   showResetPwdBar.value = false;
 }
 
+function onSelectNewUserRole(val: unknown) {
+  const role = String(val) as TeamRole;
+  newUserRole.value = role;
+  if (role === "admin") {
+    newUserMcpMode.value = "inherit";
+  } else if (role === "auditor") {
+    newUserMcpMode.value = "disabled";
+  } else if (newUserMcpMode.value === "inherit") {
+    newUserMcpMode.value = "disabled";
+  }
+}
+
 function syncSelectedGroupFields(group: TeamGroup | null) {
   if (!group) return;
   editGroupName.value = group.name;
   editGroupDescription.value = group.description;
   editGroupMemberIds.value = [...group.memberUserIds];
+  editGroupMcpMode.value = group.mcpMode ?? "disabled";
 }
 
 function selectGroupInDirectory(group: TeamGroup) {
@@ -783,6 +918,7 @@ function openCreateGroupPanel() {
   newGroupName.value = "";
   newGroupDescription.value = "";
   newGroupMemberIds.value = [];
+  newGroupMcpMode.value = "disabled";
   groupPanelMode.value = "create";
 }
 
@@ -972,12 +1108,27 @@ async function loadAdminData() {
   loading.value = true;
   clearMessages();
   try {
-    const [loadedUsers, loadedGroups, loadedConns, loadedGrants, loadedSessions] = await Promise.all([fetchTeamUsers(), fetchTeamGroups(), fetchConnectionsSummary(), fetchConnectionGrants(), fetchTeamSessions()]);
+    const [loadedUsers, loadedGroups, loadedConns, loadedGrants, loadedSessions, loadedMcpTokens, loadedWebMcpStatus] = await Promise.all([
+      fetchTeamUsers(),
+      fetchTeamGroups(),
+      fetchConnectionsSummary(),
+      fetchConnectionGrants(),
+      fetchTeamSessions(),
+      fetchAdminMcpTokens().catch(() => [] as TeamMcpTokenInfo[]),
+      loadWebMcpHttpStatus().catch(() => null),
+    ]);
     users.value = loadedUsers;
     groups.value = loadedGroups;
     connections.value = loadedConns;
     grants.value = loadedGrants;
     sessions.value = loadedSessions;
+    adminMcpTokens.value = loadedMcpTokens;
+    if (loadedWebMcpStatus) {
+      teamWebMcpStatus.value = loadedWebMcpStatus;
+      teamMcpEnabledDraft.value = loadedWebMcpStatus.enabled;
+      teamMcpAllowedHostsText.value = loadedWebMcpStatus.allowedHosts.join(", ");
+      teamMcpAllowedOriginsText.value = loadedWebMcpStatus.allowedOrigins.join(", ");
+    }
 
     if (!matrixConnectionId.value || !loadedConns.some((c) => c.id === matrixConnectionId.value)) {
       matrixConnectionId.value = loadedConns[0]?.id ?? "";
@@ -1008,7 +1159,11 @@ async function loadAdminData() {
 
 async function loadProfileGrants() {
   try {
-    myGrants.value = await fetchMyGrants();
+    const [grantsRes, mcpRes] = await Promise.all([fetchMyGrants(), fetchMyMcpTokens().catch(() => null)]);
+    myGrants.value = grantsRes;
+    if (mcpRes) {
+      myMcpState.value = mcpRes;
+    }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
   }
@@ -1120,11 +1275,13 @@ async function handleCreateUser() {
       enabled: true,
       mustChangePassword: newUserMustChangePwd.value,
       groupIds: newUserGroupIds.value,
+      mcpMode: newUserRole.value === "auditor" ? "disabled" : newUserMcpMode.value,
     });
     newUsername.value = "";
     newDisplayName.value = "";
     newUserPassword.value = "";
     newUserRole.value = "member";
+    newUserMcpMode.value = "disabled";
     newUserMustChangePwd.value = false;
     newUserGroupIds.value = [];
     selectedUserId.value = created.id;
@@ -1176,9 +1333,24 @@ async function handleToggleUserGroupMembership(user: TeamUser, groupId: string) 
   clearMessages();
   try {
     await updateTeamUser(user.id, { groupIds: nextGroupIds });
-    await loadAdminData();
+    await Promise.all([loadAdminData(), loadProfileGrants()]);
     emit("grants-changed");
     notifySuccess(isZh.value ? "用户所属分组已更新" : "User groups updated");
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function handleChangeUserMcpMode(user: TeamUser, nextMode: string) {
+  if (nextMode !== "disabled" && nextMode !== "read_only" && nextMode !== "inherit") return;
+  loading.value = true;
+  clearMessages();
+  try {
+    await updateTeamUser(user.id, { mcpMode: nextMode });
+    await Promise.all([loadAdminData(), loadProfileGrants()]);
+    notifySuccess(isZh.value ? `已将 ${user.username} 的 MCP 权限设为「${mcpModeLabel(nextMode)}」` : `Updated MCP mode for ${user.username}`);
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -1214,10 +1386,12 @@ async function handleCreateGroup() {
       name: newGroupName.value.trim(),
       description: newGroupDescription.value.trim(),
       memberUserIds: newGroupMemberIds.value,
+      mcpMode: newGroupMcpMode.value,
     });
     newGroupName.value = "";
     newGroupDescription.value = "";
     newGroupMemberIds.value = [];
+    newGroupMcpMode.value = "disabled";
     selectedGroupId.value = created.id;
     groupPanelMode.value = "detail";
     groupSubView.value = "matrix";
@@ -1241,14 +1415,113 @@ async function handleUpdateSelectedGroup() {
       name: editGroupName.value.trim(),
       description: editGroupDescription.value.trim(),
       memberUserIds: editGroupMemberIds.value,
+      mcpMode: editGroupMcpMode.value,
     });
-    await loadAdminData();
+    await Promise.all([loadAdminData(), loadProfileGrants()]);
     emit("grants-changed");
-    notifySuccess(isZh.value ? "用户组信息与成员已更新" : "Group updated");
+    notifySuccess(isZh.value ? "用户组信息与 MCP/成员设置已更新" : "Group updated");
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
     loading.value = false;
+  }
+}
+
+async function handleChangeSelectedGroupMcpMode(nextMode: string) {
+  if (!selectedGroup.value) return;
+  if (nextMode !== "disabled" && nextMode !== "read_only" && nextMode !== "inherit") return;
+  editGroupMcpMode.value = nextMode;
+  await handleUpdateSelectedGroup();
+}
+
+function parseHostOrOriginList(raw: string): string[] {
+  return raw
+    .split(/[\n,]/)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
+async function quickEnableTeamMcpEndpoint() {
+  const currentHost = typeof window !== "undefined" ? window.location.host : "";
+  const existingHosts = parseHostOrOriginList(teamMcpAllowedHostsText.value);
+  const nextHosts = existingHosts.length > 0 ? existingHosts : currentHost ? [currentHost] : [];
+  teamMcpEnabledDraft.value = true;
+  teamMcpAllowedHostsText.value = nextHosts.join(", ");
+  await handleSaveTeamMcpEndpoint();
+}
+
+async function handleSaveTeamMcpEndpoint() {
+  if (teamMcpSaving.value || teamWebMcpStatus.value?.deploymentManaged) return;
+  const hosts = parseHostOrOriginList(teamMcpAllowedHostsText.value);
+  if (teamMcpEnabledDraft.value && hosts.length === 0) {
+    errorMsg.value = isZh.value ? "启用 /mcp 接入点必须至少配置一个允许的 Host（如当前访问域名:端口）" : "At least one Allowed Host is required when enabling /mcp";
+    return;
+  }
+  teamMcpSaving.value = true;
+  clearMessages();
+  try {
+    const status = await saveWebMcpHttpSettings({
+      enabled: teamMcpEnabledDraft.value,
+      allowedHosts: hosts,
+      allowedOrigins: parseHostOrOriginList(teamMcpAllowedOriginsText.value),
+    });
+    teamWebMcpStatus.value = status;
+    teamMcpEnabledDraft.value = status.enabled;
+    teamMcpAllowedHostsText.value = status.allowedHosts.join(", ");
+    teamMcpAllowedOriginsText.value = status.allowedOrigins.join(", ");
+    showTeamMcpEndpointConfig.value = false;
+    await loadProfileGrants();
+    notifySuccess(status.enabled ? (isZh.value ? "团队 /mcp HTTP 接入点已开启" : "Team /mcp endpoint enabled") : isZh.value ? "团队 /mcp HTTP 接入点已关闭" : "Team /mcp endpoint disabled");
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    teamMcpSaving.value = false;
+  }
+}
+
+async function handleIssueMyMcpToken() {
+  loading.value = true;
+  clearMessages();
+  try {
+    const issued = await issueMyMcpToken(newMcpTokenName.value.trim() || undefined);
+    newlyIssuedMcpToken.value = issued;
+    newMcpTokenName.value = "";
+    showMcpClientConfig.value = true;
+    await Promise.all([loadProfileGrants(), isAdmin.value ? loadAdminData() : Promise.resolve()]);
+    notifySuccess(isZh.value ? "个人 MCP Token 已生成，请立即复制保存" : "Personal MCP token generated. Copy it now.");
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function copyNewlyIssuedMcpToken() {
+  if (!newlyIssuedMcpToken.value) return;
+  try {
+    await copyToClipboard(newlyIssuedMcpToken.value.rawToken);
+    rawMcpTokenCopied.value = true;
+    notifySuccess(isZh.value ? "MCP Token 已复制到剪贴板" : "MCP token copied");
+    window.setTimeout(() => {
+      rawMcpTokenCopied.value = false;
+    }, 1800);
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+async function onCopyMcpClientConfig(payload: { tab: McpHttpClientTab; text: string }) {
+  try {
+    await copyToClipboard(payload.text);
+    mcpClientConfigCopiedTab.value = payload.tab;
+    notifySuccess(isZh.value ? "客户端 MCP 配置已复制" : "Client MCP config copied");
+    window.setTimeout(() => {
+      if (mcpClientConfigCopiedTab.value === payload.tab) {
+        mcpClientConfigCopiedTab.value = "";
+      }
+    }, 1800);
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
   }
 }
 
@@ -1270,6 +1543,16 @@ function requestDeleteGrant(grant: ConnectionGrant) {
 
 function requestRevokeSession(session: TeamSessionInfo) {
   pendingDangerAction.value = { kind: "revoke-session", session };
+  confirmDialogOpen.value = true;
+}
+
+function requestRevokeMyMcpToken(token: TeamMcpTokenInfo) {
+  pendingDangerAction.value = { kind: "revoke-my-mcp-token", token };
+  confirmDialogOpen.value = true;
+}
+
+function requestAdminRevokeMcpToken(token: TeamMcpTokenInfo) {
+  pendingDangerAction.value = { kind: "admin-revoke-mcp-token", token };
   confirmDialogOpen.value = true;
 }
 
@@ -1298,6 +1581,17 @@ async function executeConfirmedDangerAction() {
       hydrateMatrixDraft();
       emit("grants-changed");
       notifySuccess(isZh.value ? "授权规则已撤销" : "Authorization grant revoked");
+    } else if (action.kind === "revoke-my-mcp-token") {
+      await revokeMyMcpToken(action.token.id);
+      if (newlyIssuedMcpToken.value?.token.id === action.token.id) {
+        newlyIssuedMcpToken.value = null;
+      }
+      await Promise.all([loadProfileGrants(), isAdmin.value ? loadAdminData() : Promise.resolve()]);
+      notifySuccess(isZh.value ? "个人 MCP Token 已吊销" : "Personal MCP token revoked");
+    } else if (action.kind === "admin-revoke-mcp-token") {
+      await adminRevokeMcpToken(action.token.id);
+      await Promise.all([loadAdminData(), loadProfileGrants()]);
+      notifySuccess(isZh.value ? "已强制吊销该成员的 MCP Token" : "User MCP token revoked");
     } else {
       await revokeTeamSession(action.session.sessionId);
       sessions.value = await fetchTeamSessions();
@@ -1554,7 +1848,10 @@ async function handleChangeOwnPassword() {
                       <tr v-for="ev in auditItems" :key="ev.eventId" class="border-b last:border-b-0 cursor-pointer transition-colors hover:bg-muted/50" :class="{ 'bg-primary/10': selectedAuditEvent?.eventId === ev.eventId }" @click="selectedAuditEvent = ev">
                         <td class="px-2.5 py-2 font-mono text-muted-foreground">{{ ev.seq }}</td>
                         <td class="px-2.5 py-2 whitespace-nowrap">{{ formatTimeMs(ev.tsStartMs) }}</td>
-                        <td class="px-2.5 py-2 font-medium whitespace-nowrap">{{ ev.username }}</td>
+                        <td class="px-2.5 py-2 font-medium whitespace-nowrap">
+                          <span>{{ ev.username }}</span>
+                          <Badge v-if="isMcpAuditEvent(ev)" variant="secondary" class="ml-1.5 rounded bg-violet-500/15 text-violet-600 dark:text-violet-400 px-1 py-0 text-[10px] font-semibold">MCP</Badge>
+                        </td>
                         <td class="px-2.5 py-2 whitespace-nowrap">
                           <span v-if="ev.dbType" class="inline-flex items-center gap-1.5">
                             <span class="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center overflow-hidden">
@@ -1629,6 +1926,10 @@ async function handleChangeOwnPassword() {
                       <span class="font-mono">{{ selectedAuditEvent.clientIp || "-" }}</span>
                     </div>
                     <div>
+                      <span class="text-muted-foreground">{{ isZh ? "执行通道：" : "Channel: " }}</span>
+                      <span class="font-mono" :class="{ 'font-semibold text-violet-600 dark:text-violet-400': isMcpAuditEvent(selectedAuditEvent) }">{{ formatAuditChannel(selectedAuditEvent) }}</span>
+                    </div>
+                    <div>
                       <span class="text-muted-foreground">{{ isZh ? "目标连接：" : "Connection: " }}</span>
                       <span class="font-medium">{{ selectedAuditEvent.connectionName || selectedAuditEvent.connectionId || "-" }}</span>
                       <span v-if="isHistoricalConnection(selectedAuditEvent.connectionId)" class="ml-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-600 dark:text-amber-400">{{ isZh ? "历史" : "Historical" }}</span>
@@ -1682,338 +1983,423 @@ async function handleChangeOwnPassword() {
           </div>
 
           <!-- TAB 2: USERS MASTER-DETAIL WORKBENCH + DB PERMISSION MATRIX (ADMIN ONLY) -->
-          <div v-else-if="activeTab === 'users' && isAdmin" class="flex-1 min-h-0 flex gap-4 overflow-hidden">
-            <!-- Left Master Directory -->
-            <div class="w-64 shrink-0 border rounded-lg bg-muted/10 flex flex-col min-h-0 overflow-hidden">
-              <div class="p-2.5 border-b flex items-center gap-1.5 shrink-0">
-                <Input v-model="userSearchQuery" :placeholder="isZh ? '搜索成员...' : 'Search users...'" class="h-8 text-xs flex-1 bg-background" />
-                <Button size="sm" :variant="userPanelMode === 'create' ? 'default' : 'outline'" class="h-8 px-2.5 text-xs shrink-0" @click="openCreateUserPanel">
-                  <Plus class="h-3.5 w-3.5 mr-1" />
-                  {{ isZh ? "新建" : "New" }}
-                </Button>
+          <div v-else-if="activeTab === 'users' && isAdmin" class="flex-1 min-h-0 flex flex-col gap-2.5 overflow-hidden">
+            <!-- Compact Team MCP HTTP Endpoint Status Bar -->
+            <div v-if="teamWebMcpStatus" class="rounded-lg border bg-muted/15 px-3 py-2 text-xs shrink-0 space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-semibold">{{ isZh ? "团队 MCP HTTP 服务 (/mcp)：" : "Team MCP HTTP (/mcp):" }}</span>
+                  <Badge variant="secondary" class="rounded px-1.5 py-0 text-[11px]" :class="teamWebMcpStatus.enabled ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-muted text-muted-foreground'">
+                    {{ teamWebMcpStatus.enabled ? (isZh ? "已启用" : "Enabled") : isZh ? "未启用" : "Disabled" }}
+                  </Badge>
+                  <code v-if="teamWebMcpStatus.enabled" class="rounded border bg-background px-1.5 py-0.5 font-mono text-[11px]">{{ myMcpEndpointUrl }}</code>
+                  <span v-if="teamWebMcpStatus.allowedHosts.length > 0" class="text-muted-foreground">Hosts: {{ teamWebMcpStatus.allowedHosts.join(", ") }}</span>
+                  <span class="text-muted-foreground hidden xl:inline">{{ isZh ? "· 成员使用个人 Token 接入，可见库范围与下方权限矩阵完全一致" : "· Users authenticate with personal tokens; DB scope matches grants below" }}</span>
+                </div>
+                <div v-if="!teamWebMcpStatus.deploymentManaged" class="flex items-center gap-1.5">
+                  <Button v-if="!teamWebMcpStatus.enabled" size="sm" variant="default" class="h-7 px-2.5 text-xs" :disabled="teamMcpSaving" @click="quickEnableTeamMcpEndpoint">
+                    {{ isZh ? "一键开启当前域名 /mcp" : "Quick Enable /mcp" }}
+                  </Button>
+                  <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" @click="showTeamMcpEndpointConfig = !showTeamMcpEndpointConfig">
+                    {{ showTeamMcpEndpointConfig ? (isZh ? "收起配置" : "Close") : isZh ? "接入点设置" : "Endpoint Settings" }}
+                  </Button>
+                </div>
               </div>
-              <div class="flex-1 overflow-y-auto p-2 space-y-1">
-                <div v-if="filteredUsers.length === 0" class="py-8 text-center text-xs text-muted-foreground">{{ isZh ? "无匹配成员" : "No matching users" }}</div>
-                <button
-                  v-for="u in filteredUsers"
-                  :key="u.id"
-                  type="button"
-                  class="w-full rounded-md border px-2.5 py-2 text-left transition-colors cursor-pointer"
-                  :class="userPanelMode === 'detail' && selectedUserId === u.id ? 'dbx-choice-selected shadow-xs' : 'border-transparent hover:bg-muted/60'"
-                  @click="selectUserInDirectory(u)"
-                >
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="flex items-center gap-1.5 min-w-0">
-                      <span class="h-2 w-2 rounded-full shrink-0" :class="u.enabled ? 'bg-emerald-500' : 'bg-muted-foreground/40'" />
-                      <span class="truncate text-xs font-semibold text-foreground">{{ u.displayName || u.username }}</span>
-                    </span>
-                    <Badge variant="secondary" class="rounded px-1.5 py-0 text-[10px] shrink-0" :class="roleBadgeClass(u.role)">{{ shortRoleBadge(u.role) }}</Badge>
-                  </div>
-                  <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                    <span class="truncate font-mono">@{{ u.username }}</span>
-                    <span class="truncate shrink-0">{{ userDirectorySubtitle(u) }}</span>
-                  </div>
-                </button>
+              <div v-if="showTeamMcpEndpointConfig && !teamWebMcpStatus.deploymentManaged" class="flex flex-wrap items-center gap-2.5 border-t pt-2">
+                <div class="inline-flex items-center gap-1.5">
+                  <Switch id="team-mcp-http-enabled" v-model="teamMcpEnabledDraft" size="sm" :disabled="teamMcpSaving" />
+                  <Label for="team-mcp-http-enabled" class="text-xs font-normal cursor-pointer">{{ isZh ? "启用 /mcp" : "Enable /mcp" }}</Label>
+                </div>
+                <Input v-model="teamMcpAllowedHostsText" class="h-7 w-64 font-mono text-xs bg-background" :placeholder="isZh ? '允许的 Host，逗号分隔 (如 dbx.company.com:4224)' : 'Allowed Hosts (comma-separated)'" />
+                <Input v-model="teamMcpAllowedOriginsText" class="h-7 w-60 font-mono text-xs bg-background" :placeholder="isZh ? '允许的浏览器 Origin (可选)' : 'Allowed Origins (optional)'" />
+                <Button size="sm" class="h-7 px-3 text-xs" :disabled="teamMcpSaving" @click="handleSaveTeamMcpEndpoint">{{ isZh ? "保存" : "Save" }}</Button>
               </div>
             </div>
 
-            <!-- Right Detail / Create Workbench -->
-            <div class="flex-1 min-w-0 border rounded-lg bg-background flex flex-col min-h-0 overflow-hidden">
-              <!-- Create User Mode -->
-              <div v-if="userPanelMode === 'create'" class="flex-1 overflow-auto p-5">
-                <div class="max-w-lg space-y-4">
-                  <div class="flex items-center justify-between border-b pb-3">
-                    <div class="flex items-center gap-2 text-sm font-semibold">
-                      <Plus class="h-4 w-4 text-primary" />
-                      <span>{{ isZh ? "创建团队内置账号" : "Create Built-in Team Account" }}</span>
+            <div class="flex-1 min-h-0 flex gap-4 overflow-hidden">
+              <!-- Left Master Directory -->
+              <div class="w-64 shrink-0 border rounded-lg bg-muted/10 flex flex-col min-h-0 overflow-hidden">
+                <div class="p-2.5 border-b flex items-center gap-1.5 shrink-0">
+                  <Input v-model="userSearchQuery" :placeholder="isZh ? '搜索成员...' : 'Search users...'" class="h-8 text-xs flex-1 bg-background" />
+                  <Button size="sm" :variant="userPanelMode === 'create' ? 'default' : 'outline'" class="h-8 px-2.5 text-xs shrink-0" @click="openCreateUserPanel">
+                    <Plus class="h-3.5 w-3.5 mr-1" />
+                    {{ isZh ? "新建" : "New" }}
+                  </Button>
+                </div>
+                <div class="flex-1 overflow-y-auto p-2 space-y-1">
+                  <div v-if="filteredUsers.length === 0" class="py-8 text-center text-xs text-muted-foreground">{{ isZh ? "无匹配成员" : "No matching users" }}</div>
+                  <button
+                    v-for="u in filteredUsers"
+                    :key="u.id"
+                    type="button"
+                    class="w-full rounded-md border px-2.5 py-2 text-left transition-colors cursor-pointer"
+                    :class="userPanelMode === 'detail' && selectedUserId === u.id ? 'dbx-choice-selected shadow-xs' : 'border-transparent hover:bg-muted/60'"
+                    @click="selectUserInDirectory(u)"
+                  >
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="flex items-center gap-1.5 min-w-0">
+                        <span class="h-2 w-2 rounded-full shrink-0" :class="u.enabled ? 'bg-emerald-500' : 'bg-muted-foreground/40'" />
+                        <span class="truncate text-xs font-semibold text-foreground">{{ u.displayName || u.username }}</span>
+                      </span>
+                      <div class="flex items-center gap-1 shrink-0">
+                        <Badge v-if="shortMcpBadge(u.effectiveMcpMode)" variant="secondary" class="rounded px-1.5 py-0 text-[10px]" :class="mcpBadgeClass(u.effectiveMcpMode)">{{ shortMcpBadge(u.effectiveMcpMode) }}</Badge>
+                        <Badge variant="secondary" class="rounded px-1.5 py-0 text-[10px]" :class="roleBadgeClass(u.role)">{{ shortRoleBadge(u.role) }}</Badge>
+                      </div>
                     </div>
-                    <Button v-if="selectedUser" size="sm" variant="ghost" class="h-7 text-xs" @click="userPanelMode = 'detail'">{{ isZh ? "返回成员详情" : "Back" }}</Button>
-                  </div>
-
-                  <div class="grid grid-cols-2 gap-3">
-                    <div class="space-y-1.5">
-                      <Label class="text-xs text-muted-foreground">{{ isZh ? "登录用户名" : "Username" }}</Label>
-                      <Input v-model="newUsername" :placeholder="isZh ? '如 zhangsan' : 'e.g. alice'" class="h-8 text-xs" />
+                    <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                      <span class="truncate font-mono">@{{ u.username }}</span>
+                      <span class="truncate shrink-0">{{ userDirectorySubtitle(u) }}</span>
                     </div>
-                    <div class="space-y-1.5">
-                      <Label class="text-xs text-muted-foreground">{{ isZh ? "显示名称" : "Display Name" }}</Label>
-                      <Input v-model="newDisplayName" :placeholder="isZh ? '如 张三' : 'e.g. Alice'" class="h-8 text-xs" />
-                    </div>
-                  </div>
-
-                  <div class="grid grid-cols-2 gap-3">
-                    <div class="space-y-1.5">
-                      <Label class="text-xs text-muted-foreground">{{ isZh ? "初始密码 (至少 8 位)" : "Initial Password (min 8 chars)" }}</Label>
-                      <PasswordInput v-model="newUserPassword" :placeholder="isZh ? '输入初始密码' : 'Initial password'" inputClass="h-8 text-xs" />
-                    </div>
-                    <div class="space-y-1.5">
-                      <Label class="text-xs text-muted-foreground">{{ isZh ? "平台角色" : "Platform Role" }}</Label>
-                      <Select :model-value="newUserRole" @update:model-value="(val) => (newUserRole = String(val) as TeamRole)">
-                        <SelectTrigger :class="`h-8 w-full ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="member" class="text-xs">{{ isZh ? "普通成员 (member - 按授权访问数据库)" : "Member (access granted DBs)" }}</SelectItem>
-                          <SelectItem value="auditor" class="text-xs">{{ isZh ? "审计员 (auditor - 仅查看全量审计)" : "Auditor (audit view only)" }}</SelectItem>
-                          <SelectItem value="admin" class="text-xs">{{ isZh ? "管理员 (admin - 配置连接与分配权限)" : "Admin (manage connections & IAM)" }}</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  </div>
-
-                  <div v-if="groups.length > 0" class="space-y-1.5">
-                    <Label class="text-xs text-muted-foreground">{{ isZh ? "加入用户组（可选，继承组权限）" : "Assign Groups (optional)" }}</Label>
-                    <div class="rounded-md border bg-muted/10 p-2 flex flex-wrap gap-1.5">
-                      <button
-                        v-for="grp in groups"
-                        :key="grp.id"
-                        type="button"
-                        role="checkbox"
-                        :aria-checked="newUserGroupIds.includes(grp.id)"
-                        class="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs cursor-pointer transition-colors"
-                        :class="newUserGroupIds.includes(grp.id) ? 'dbx-choice-selected font-medium' : 'bg-background hover:bg-muted/50'"
-                        @click="newUserGroupIds = toggleArrayItem(newUserGroupIds, grp.id)"
-                      >
-                        <Check v-if="newUserGroupIds.includes(grp.id)" class="h-3 w-3 shrink-0" />
-                        <span>{{ grp.name }}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div class="settings-item flex items-center justify-between gap-2 rounded-md border bg-muted/15 px-3 py-2">
-                    <Label for="team-new-user-must-change-pwd" class="text-xs font-normal cursor-pointer">{{ isZh ? "首次登录强制要求修改初始密码" : "Require password change on first login" }}</Label>
-                    <Switch id="team-new-user-must-change-pwd" v-model="newUserMustChangePwd" size="sm" />
-                  </div>
-
-                  <div class="flex items-center gap-2 pt-1">
-                    <Button class="h-8 px-4 text-xs" :disabled="loading || !newUsername.trim() || !newUserPassword" @click="handleCreateUser">
-                      <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin mr-1.5" />
-                      {{ newUserRole === "member" ? (isZh ? "创建并进入数据库权限矩阵" : "Create & Configure DB Permissions") : isZh ? "创建用户" : "Create User" }}
-                    </Button>
-                    <Button v-if="selectedUser" variant="outline" class="h-8 px-3 text-xs" @click="userPanelMode = 'detail'">{{ isZh ? "取消" : "Cancel" }}</Button>
-                  </div>
+                  </button>
                 </div>
               </div>
 
-              <!-- Selected User Detail & Permission Matrix -->
-              <div v-else-if="selectedUser" class="flex-1 min-h-0 flex flex-col overflow-hidden">
-                <!-- User Header & Account Controls -->
-                <div class="border-b p-3.5 space-y-2.5 shrink-0 bg-muted/5">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <div class="flex items-center gap-2 min-w-0">
-                      <span class="text-sm font-semibold truncate">{{ selectedUser.displayName || selectedUser.username }}</span>
-                      <span class="text-xs font-mono text-muted-foreground">@{{ selectedUser.username }}</span>
-                      <Badge variant="secondary" class="rounded px-1.5 py-0 text-[11px] font-medium" :class="selectedUser.enabled ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-destructive/15 text-destructive'">
-                        {{ selectedUser.enabled ? (isZh ? "已启用" : "Active") : isZh ? "已禁用" : "Disabled" }}
-                      </Badge>
+              <!-- Right Detail / Create Workbench -->
+              <div class="flex-1 min-w-0 border rounded-lg bg-background flex flex-col min-h-0 overflow-hidden">
+                <!-- Create User Mode -->
+                <div v-if="userPanelMode === 'create'" class="flex-1 overflow-auto p-5">
+                  <div class="max-w-lg space-y-4">
+                    <div class="flex items-center justify-between border-b pb-3">
+                      <div class="flex items-center gap-2 text-sm font-semibold">
+                        <Plus class="h-4 w-4 text-primary" />
+                        <span>{{ isZh ? "创建团队内置账号" : "Create Built-in Team Account" }}</span>
+                      </div>
+                      <Button v-if="selectedUser" size="sm" variant="ghost" class="h-7 text-xs" @click="userPanelMode = 'detail'">{{ isZh ? "返回成员详情" : "Back" }}</Button>
                     </div>
-                    <div class="flex items-center gap-1.5 shrink-0">
-                      <Button size="sm" :variant="showResetPwdBar ? 'secondary' : 'outline'" class="h-7 px-2.5 text-xs" :disabled="loading" @click="showResetPwdBar = !showResetPwdBar">
-                        <KeyRound class="h-3.5 w-3.5 mr-1" />
-                        {{ isZh ? "重置密码" : "Reset Password" }}
-                      </Button>
-                      <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs text-destructive hover:text-destructive" :disabled="selectedUser.id === currentUser?.id || loading" @click="requestDeleteUser(selectedUser)">
-                        <Trash2 class="h-3.5 w-3.5 mr-1" />
-                        {{ isZh ? "删除" : "Delete" }}
-                      </Button>
-                    </div>
-                  </div>
 
-                  <!-- Inline Reset Password Bar -->
-                  <div v-if="showResetPwdBar" class="flex flex-wrap items-center gap-2.5 rounded-md border bg-background px-3 py-2">
-                    <PasswordInput v-model="resetPwdValue" :placeholder="isZh ? '输入新密码 (至少 8 位)' : 'New password (min 8 chars)'" inputClass="h-7 text-xs w-52" />
-                    <div class="inline-flex items-center gap-1.5">
-                      <Switch id="team-reset-pwd-must-change" v-model="resetPwdMustChange" size="sm" />
-                      <Label for="team-reset-pwd-must-change" class="text-xs font-normal cursor-pointer">{{ isZh ? "下次登录改密" : "Must change on login" }}</Label>
+                    <div class="grid grid-cols-2 gap-3">
+                      <div class="space-y-1.5">
+                        <Label class="text-xs text-muted-foreground">{{ isZh ? "登录用户名" : "Username" }}</Label>
+                        <Input v-model="newUsername" :placeholder="isZh ? '如 zhangsan' : 'e.g. alice'" class="h-8 text-xs" />
+                      </div>
+                      <div class="space-y-1.5">
+                        <Label class="text-xs text-muted-foreground">{{ isZh ? "显示名称" : "Display Name" }}</Label>
+                        <Input v-model="newDisplayName" :placeholder="isZh ? '如 张三' : 'e.g. Alice'" class="h-8 text-xs" />
+                      </div>
                     </div>
-                    <Button size="sm" class="h-7 px-3 text-xs" :disabled="!resetPwdValue || loading" @click="handleConfirmResetPassword(selectedUser.id)">{{ isZh ? "确认重置" : "Confirm" }}</Button>
-                    <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" @click="showResetPwdBar = false">{{ isZh ? "取消" : "Cancel" }}</Button>
-                  </div>
 
-                  <!-- Role, Enabled Switch & Groups Strip -->
-                  <div class="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-md border bg-background px-3 py-2 text-xs">
-                    <div class="inline-flex items-center gap-2">
-                      <span class="text-muted-foreground">{{ isZh ? "角色：" : "Role:" }}</span>
-                      <Select :model-value="selectedUser.role" :disabled="selectedUser.id === currentUser?.id || loading" @update:model-value="(val) => handleChangeUserRole(selectedUser!, String(val))">
-                        <SelectTrigger size="sm" :class="`h-7 w-28 ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                    <div class="grid grid-cols-2 gap-3">
+                      <div class="space-y-1.5">
+                        <Label class="text-xs text-muted-foreground">{{ isZh ? "初始密码 (至少 8 位)" : "Initial Password (min 8 chars)" }}</Label>
+                        <PasswordInput v-model="newUserPassword" :placeholder="isZh ? '输入初始密码' : 'Initial password'" inputClass="h-8 text-xs" />
+                      </div>
+                      <div class="space-y-1.5">
+                        <Label class="text-xs text-muted-foreground">{{ isZh ? "平台角色" : "Platform Role" }}</Label>
+                        <Select :model-value="newUserRole" @update:model-value="onSelectNewUserRole">
+                          <SelectTrigger :class="`h-8 w-full ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="member" class="text-xs">{{ isZh ? "普通成员 (member - 按授权访问数据库)" : "Member (access granted DBs)" }}</SelectItem>
+                            <SelectItem value="auditor" class="text-xs">{{ isZh ? "审计员 (auditor - 仅查看全量审计)" : "Auditor (audit view only)" }}</SelectItem>
+                            <SelectItem value="admin" class="text-xs">{{ isZh ? "管理员 (admin - 配置连接与分配权限)" : "Admin (manage connections & IAM)" }}</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    </div>
+
+                    <div v-if="newUserRole !== 'auditor'" class="space-y-1.5">
+                      <Label class="text-xs text-muted-foreground">{{ isZh ? "MCP 接入权限（数据库可见范围跟随用户本身权限）" : "MCP Access Permission (DB scope follows user's DB grants)" }}</Label>
+                      <Select :model-value="newUserMcpMode" @update:model-value="(val) => (newUserMcpMode = String(val) as TeamMcpMode)">
+                        <SelectTrigger :class="`h-8 w-full ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="member" class="text-xs">member</SelectItem>
-                          <SelectItem value="auditor" class="text-xs">auditor</SelectItem>
-                          <SelectItem value="admin" class="text-xs">admin</SelectItem>
+                          <SelectItem value="disabled" class="text-xs">{{ isZh ? "未授权 (关闭 MCP 访问)" : "Disabled (no MCP access)" }}</SelectItem>
+                          <SelectItem value="read_only" class="text-xs">{{ isZh ? "仅只读 (允许 MCP 连接已授权库，但强制仅允许查询)" : "Read-only (restrict MCP to read queries on granted DBs)" }}</SelectItem>
+                          <SelectItem value="inherit" class="text-xs">{{ isZh ? "跟随用户权限 (与该用户的库级查询/变更/结构权限一致)" : "Follow User Perms (match user's effective DB grants)" }}</SelectItem>
                         </SelectContent>
                       </Select>
                     </div>
 
-                    <div class="inline-flex items-center gap-2">
-                      <Label for="team-selected-user-enabled" class="text-xs font-normal text-muted-foreground cursor-pointer">{{ isZh ? "启用状态：" : "Active:" }}</Label>
-                      <Switch id="team-selected-user-enabled" :model-value="selectedUser.enabled" :disabled="selectedUser.id === currentUser?.id || loading" size="sm" @update:model-value="(val) => handleToggleUserEnabled(selectedUser!, Boolean(val))" />
-                    </div>
-
-                    <div class="flex flex-wrap items-center gap-1.5 min-w-0">
-                      <span class="text-muted-foreground">{{ isZh ? "所属分组：" : "Groups:" }}</span>
-                      <span v-if="groups.length === 0" class="text-muted-foreground">{{ isZh ? "暂无分组" : "No groups" }}</span>
-                      <button
-                        v-for="grp in groups"
-                        :key="grp.id"
-                        type="button"
-                        role="checkbox"
-                        :disabled="loading"
-                        :aria-checked="selectedUser.groupIds.includes(grp.id)"
-                        class="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] cursor-pointer transition-colors disabled:opacity-50"
-                        :class="selectedUser.groupIds.includes(grp.id) ? 'dbx-choice-selected font-medium' : 'bg-muted/20 text-muted-foreground hover:bg-muted/50'"
-                        @click="handleToggleUserGroupMembership(selectedUser, grp.id)"
-                      >
-                        <Check v-if="selectedUser.groupIds.includes(grp.id)" class="h-3 w-3 shrink-0" />
-                        <span>{{ grp.name }}</span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Non-member Role Info Banner -->
-                <div v-if="selectedUser.role === 'admin'" class="flex-1 flex items-center justify-center p-6">
-                  <div class="max-w-md rounded-lg border bg-muted/20 p-5 text-center space-y-2">
-                    <Shield class="h-6 w-6 text-primary mx-auto" />
-                    <div class="text-sm font-semibold">{{ isZh ? "管理员拥有全部连接与数据库权限" : "Administrator Has Full Access" }}</div>
-                    <p class="text-xs text-muted-foreground leading-relaxed">
-                      {{ isZh ? "管理员 (admin) 默认可管理所有数据库连接并访问全部数据库，无需单独配置库级权限矩阵。若需按库隔离权限，请将该账号角色切换为 member。" : "Admin accounts automatically access all connections and databases. Switch role to member for per-database isolation." }}
-                    </p>
-                  </div>
-                </div>
-
-                <div v-else-if="selectedUser.role === 'auditor'" class="flex-1 flex items-center justify-center p-6">
-                  <div class="max-w-md rounded-lg border bg-muted/20 p-5 text-center space-y-2">
-                    <ShieldCheck class="h-6 w-6 text-amber-500 mx-auto" />
-                    <div class="text-sm font-semibold">{{ isZh ? "独立审计员（仅审计只读，无业务库执行权限）" : "Auditor Role (Audit Read-Only)" }}</div>
-                    <p class="text-xs text-muted-foreground leading-relaxed">
-                      {{ isZh ? "审计员 (auditor) 仅可查看全团队统一审计网关日志、校验防篡改哈希链与导出审计报表，无法查看或操作任何业务数据库连接。" : "Auditors can inspect team audit logs and verify hash chains, with zero access to business database connections." }}
-                    </p>
-                  </div>
-                </div>
-
-                <!-- Member Database x 5-Action Switch Matrix -->
-                <div v-else class="flex-1 min-h-0 flex flex-col p-3.5 gap-2.5 overflow-hidden">
-                  <div v-if="connections.length === 0" class="flex-1 flex items-center justify-center text-xs text-muted-foreground">
-                    {{ isZh ? "当前尚未创建任何数据库连接，请先在主界面左侧新建数据库连接后再为用户授权。" : "No database connections configured yet." }}
-                  </div>
-                  <template v-else>
-                    <!-- Connection Tabs Strip -->
-                    <div class="flex items-center gap-1.5 overflow-x-auto pb-1 shrink-0">
-                      <button
-                        v-for="conn in connections"
-                        :key="conn.id"
-                        type="button"
-                        class="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs whitespace-nowrap cursor-pointer transition-colors shrink-0"
-                        :class="matrixConnectionId === conn.id ? 'dbx-choice-selected font-semibold shadow-xs' : 'bg-muted/15 text-muted-foreground hover:bg-muted/50 hover:text-foreground'"
-                        @click="selectMatrixConnection(conn.id)"
-                      >
-                        <DatabaseIcon :dbType="conn.dbType" class="h-3.5 w-3.5 shrink-0" />
-                        <span>{{ conn.name }}</span>
-                        <Badge v-if="connectionGrantBadgeForSubject('user', selectedUser.id, conn.id)" variant="secondary" class="rounded px-1.5 py-0 text-[10px]">
-                          {{ connectionGrantBadgeForSubject("user", selectedUser.id, conn.id) }}
-                        </Badge>
-                      </button>
-                    </div>
-
-                    <!-- Matrix Action Toolbar -->
-                    <div class="flex flex-wrap items-center gap-2 shrink-0">
-                      <Input v-model="matrixDbSearch" :placeholder="isZh ? '过滤库名...' : 'Filter DBs...'" class="h-7 w-36 text-xs" />
-                      <div class="flex items-center gap-1">
-                        <Input v-model="matrixCustomDbInput" :placeholder="isZh ? '手动添加库名 (逗号分隔)...' : 'Add DB name...'" class="h-7 w-44 text-xs" @keydown.enter.prevent="appendMatrixCustomDb" />
-                        <Button size="sm" variant="outline" class="h-7 px-2 text-xs" :disabled="!matrixCustomDbInput.trim()" @click="appendMatrixCustomDb">
-                          <Plus class="h-3 w-3 mr-0.5" />
-                          {{ isZh ? "添加行" : "Add" }}
-                        </Button>
+                    <div v-if="groups.length > 0" class="space-y-1.5">
+                      <Label class="text-xs text-muted-foreground">{{ isZh ? "加入用户组（可选，继承组权限）" : "Assign Groups (optional)" }}</Label>
+                      <div class="rounded-md border bg-muted/10 p-2 flex flex-wrap gap-1.5">
+                        <button
+                          v-for="grp in groups"
+                          :key="grp.id"
+                          type="button"
+                          role="checkbox"
+                          :aria-checked="newUserGroupIds.includes(grp.id)"
+                          class="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs cursor-pointer transition-colors"
+                          :class="newUserGroupIds.includes(grp.id) ? 'dbx-choice-selected font-medium' : 'bg-background hover:bg-muted/50'"
+                          @click="newUserGroupIds = toggleArrayItem(newUserGroupIds, grp.id)"
+                        >
+                          <Check v-if="newUserGroupIds.includes(grp.id)" class="h-3 w-3 shrink-0" />
+                          <span>{{ grp.name }}</span>
+                        </button>
                       </div>
-                      <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" :disabled="loadingDatabasesConnId === matrixConnectionId" @click="loadConnectionDatabases(matrixConnectionId, true)">
-                        <RefreshCw class="h-3 w-3 mr-1" :class="{ 'animate-spin': loadingDatabasesConnId === matrixConnectionId }" />
-                        {{ isZh ? "刷新库列表" : "Refresh DBs" }}
+                    </div>
+
+                    <div class="settings-item flex items-center justify-between gap-2 rounded-md border bg-muted/15 px-3 py-2">
+                      <Label for="team-new-user-must-change-pwd" class="text-xs font-normal cursor-pointer">{{ isZh ? "首次登录强制要求修改初始密码" : "Require password change on first login" }}</Label>
+                      <Switch id="team-new-user-must-change-pwd" v-model="newUserMustChangePwd" size="sm" />
+                    </div>
+
+                    <div class="flex items-center gap-2 pt-1">
+                      <Button class="h-8 px-4 text-xs" :disabled="loading || !newUsername.trim() || !newUserPassword" @click="handleCreateUser">
+                        <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin mr-1.5" />
+                        {{ newUserRole === "member" ? (isZh ? "创建并进入数据库权限矩阵" : "Create & Configure DB Permissions") : isZh ? "创建用户" : "Create User" }}
                       </Button>
+                      <Button v-if="selectedUser" variant="outline" class="h-8 px-3 text-xs" @click="userPanelMode = 'detail'">{{ isZh ? "取消" : "Cancel" }}</Button>
+                    </div>
+                  </div>
+                </div>
 
-                      <div class="ml-auto flex items-center gap-2">
-                        <Badge v-if="matrixDirty" variant="secondary" class="rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 px-2 py-0.5 text-[11px]">{{ isZh ? "有未保存更改" : "Unsaved changes" }}</Badge>
-                        <Button v-if="matrixDirty" size="sm" variant="ghost" class="h-7 px-2 text-xs" :disabled="loading" @click="hydrateMatrixDraft">{{ isZh ? "重置" : "Reset" }}</Button>
-                        <Button size="sm" class="h-7 px-3 text-xs" :disabled="loading || !matrixDirty" @click="handleSaveMatrixGrants">
-                          <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin mr-1" />
-                          {{ isZh ? "保存当前连接权限" : "Save Permissions" }}
+                <!-- Selected User Detail & Permission Matrix -->
+                <div v-else-if="selectedUser" class="flex-1 min-h-0 flex flex-col overflow-hidden">
+                  <!-- User Header & Account Controls -->
+                  <div class="border-b p-3.5 space-y-2.5 shrink-0 bg-muted/5">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div class="flex items-center gap-2 min-w-0">
+                        <span class="text-sm font-semibold truncate">{{ selectedUser.displayName || selectedUser.username }}</span>
+                        <span class="text-xs font-mono text-muted-foreground">@{{ selectedUser.username }}</span>
+                        <Badge variant="secondary" class="rounded px-1.5 py-0 text-[11px] font-medium" :class="selectedUser.enabled ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-destructive/15 text-destructive'">
+                          {{ selectedUser.enabled ? (isZh ? "已启用" : "Active") : isZh ? "已禁用" : "Disabled" }}
+                        </Badge>
+                      </div>
+                      <div class="flex items-center gap-1.5 shrink-0">
+                        <Button size="sm" :variant="showResetPwdBar ? 'secondary' : 'outline'" class="h-7 px-2.5 text-xs" :disabled="loading" @click="showResetPwdBar = !showResetPwdBar">
+                          <KeyRound class="h-3.5 w-3.5 mr-1" />
+                          {{ isZh ? "重置密码" : "Reset Password" }}
+                        </Button>
+                        <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs text-destructive hover:text-destructive" :disabled="selectedUser.id === currentUser?.id || loading" @click="requestDeleteUser(selectedUser)">
+                          <Trash2 class="h-3.5 w-3.5 mr-1" />
+                          {{ isZh ? "删除" : "Delete" }}
                         </Button>
                       </div>
                     </div>
 
-                    <div v-if="databaseDiscoveryError" class="text-[11px] text-amber-600 dark:text-amber-400 shrink-0">
-                      {{ isZh ? `提示：自动枚举目标连接库列表失败（${databaseDiscoveryError}），您仍可在上方手动输入库名添加授权行。` : `Auto-discovery unavailable (${databaseDiscoveryError}); add database names manually above.` }}
+                    <!-- Inline Reset Password Bar -->
+                    <div v-if="showResetPwdBar" class="flex flex-wrap items-center gap-2.5 rounded-md border bg-background px-3 py-2">
+                      <PasswordInput v-model="resetPwdValue" :placeholder="isZh ? '输入新密码 (至少 8 位)' : 'New password (min 8 chars)'" inputClass="h-7 text-xs w-52" />
+                      <div class="inline-flex items-center gap-1.5">
+                        <Switch id="team-reset-pwd-must-change" v-model="resetPwdMustChange" size="sm" />
+                        <Label for="team-reset-pwd-must-change" class="text-xs font-normal cursor-pointer">{{ isZh ? "下次登录改密" : "Must change on login" }}</Label>
+                      </div>
+                      <Button size="sm" class="h-7 px-3 text-xs" :disabled="!resetPwdValue || loading" @click="handleConfirmResetPassword(selectedUser.id)">{{ isZh ? "确认重置" : "Confirm" }}</Button>
+                      <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" @click="showResetPwdBar = false">{{ isZh ? "取消" : "Cancel" }}</Button>
                     </div>
 
-                    <!-- Matrix Table -->
-                    <div class="flex-1 min-h-0 border rounded-lg overflow-auto">
-                      <table class="w-full min-w-[640px] text-xs">
-                        <thead class="sticky top-0 z-10 bg-muted/90 backdrop-blur border-b text-muted-foreground">
-                          <tr>
-                            <th class="px-3 py-2 text-left font-medium whitespace-nowrap">{{ isZh ? `数据库 (${activeConnectionMap.get(matrixConnectionId)?.name || ""})` : "Database" }}</th>
-                            <th v-for="col in matrixPermColumns" :key="col.key" class="px-2 py-2 text-center font-medium whitespace-nowrap">
-                              <div>{{ col.label }}</div>
-                              <div class="font-mono text-[10px] font-normal opacity-75">{{ col.code }}</div>
-                            </th>
-                            <th class="px-3 py-2 text-right font-medium whitespace-nowrap">{{ isZh ? "快捷预设" : "Presets" }}</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          <!-- Wildcard (*) Row -->
-                          <tr class="border-b bg-muted/30">
-                            <td class="px-3 py-2.5">
-                              <div class="flex items-center gap-1.5">
-                                <span class="font-semibold">{{ isZh ? "* 全部数据库 (连接级通配)" : "* All Databases (Wildcard)" }}</span>
-                                <LightTooltip v-if="inheritedTooltipForWildcard()" :text="isZh ? `用户组已继承: ${inheritedTooltipForWildcard()}` : `Inherited from group: ${inheritedTooltipForWildcard()}`">
-                                  <Badge variant="outline" class="rounded px-1.5 py-0 text-[10px] text-muted-foreground">{{ isZh ? "含组继承" : "Group" }}</Badge>
-                                </LightTooltip>
-                              </div>
-                            </td>
-                            <td v-for="col in matrixPermColumns" :key="`wc-${col.key}`" class="px-2 py-2.5 text-center">
-                              <Switch :model-value="matrixWildcardPerms[col.key]" size="sm" @update:model-value="(val) => setMatrixWildcardCell(col.key, Boolean(val))" />
-                            </td>
-                            <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
-                              <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
-                              <span class="text-muted-foreground/40">·</span>
-                              <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
-                              <span class="text-muted-foreground/40">·</span>
-                              <button type="button" class="text-[11px] text-muted-foreground hover:text-foreground hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'clear')">{{ isZh ? "清空" : "Clear" }}</button>
-                            </td>
-                          </tr>
+                    <!-- Role, Enabled Switch & Groups Strip -->
+                    <div class="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-md border bg-background px-3 py-2 text-xs">
+                      <div class="inline-flex items-center gap-2">
+                        <span class="text-muted-foreground">{{ isZh ? "角色：" : "Role:" }}</span>
+                        <Select :model-value="selectedUser.role" :disabled="selectedUser.id === currentUser?.id || loading" @update:model-value="(val) => handleChangeUserRole(selectedUser!, String(val))">
+                          <SelectTrigger size="sm" :class="`h-7 w-28 ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="member" class="text-xs">member</SelectItem>
+                            <SelectItem value="auditor" class="text-xs">auditor</SelectItem>
+                            <SelectItem value="admin" class="text-xs">admin</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
 
-                          <tr v-if="loadingDatabasesConnId === matrixConnectionId && visibleMatrixDatabases.length === 0">
-                            <td colspan="7" class="px-4 py-8 text-center text-muted-foreground">
-                              <Loader2 class="h-4 w-4 animate-spin inline mr-1.5" />
-                              <span>{{ isZh ? "正在从目标连接读取数据库列表..." : "Discovering databases from connection..." }}</span>
-                            </td>
-                          </tr>
-                          <tr v-else-if="visibleMatrixDatabases.length === 0">
-                            <td colspan="7" class="px-4 py-8 text-center text-muted-foreground">
-                              {{ isZh ? "暂无具体数据库行，可开启上方「* 全部数据库」或在输入框手动添加库名" : "No specific databases listed. Toggle Wildcard (*) above or add a database name manually." }}
-                            </td>
-                          </tr>
+                      <div class="inline-flex items-center gap-2">
+                        <Label for="team-selected-user-enabled" class="text-xs font-normal text-muted-foreground cursor-pointer">{{ isZh ? "启用状态：" : "Active:" }}</Label>
+                        <Switch id="team-selected-user-enabled" :model-value="selectedUser.enabled" :disabled="selectedUser.id === currentUser?.id || loading" size="sm" @update:model-value="(val) => handleToggleUserEnabled(selectedUser!, Boolean(val))" />
+                      </div>
 
-                          <tr v-for="dbName in visibleMatrixDatabases" :key="dbName" class="border-b last:border-b-0 hover:bg-muted/30">
-                            <td class="px-3 py-2">
-                              <div class="flex items-center gap-1.5">
-                                <span class="font-mono font-medium">{{ dbName }}</span>
-                                <LightTooltip v-if="inheritedTooltipForDb(dbName)" :text="isZh ? `用户组继承权限: ${inheritedTooltipForDb(dbName)}` : `Group inherited: ${inheritedTooltipForDb(dbName)}`">
-                                  <Badge variant="outline" class="rounded px-1.5 py-0 text-[10px] text-muted-foreground">{{ isZh ? "组继承" : "Group" }}</Badge>
-                                </LightTooltip>
-                              </div>
-                            </td>
-                            <td v-for="col in matrixPermColumns" :key="`${dbName}-${col.key}`" class="px-2 py-2 text-center">
-                              <Switch :model-value="getMatrixDbCell(dbName, col.key)" size="sm" @update:model-value="(val) => setMatrixDbCell(dbName, col.key, Boolean(val))" />
-                            </td>
-                            <td class="px-3 py-2 text-right whitespace-nowrap space-x-1">
-                              <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
-                              <span class="text-muted-foreground/40">·</span>
-                              <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
-                              <span class="text-muted-foreground/40">·</span>
-                              <button type="button" class="text-[11px] text-muted-foreground hover:text-foreground hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'clear')">{{ isZh ? "清空" : "Clear" }}</button>
-                            </td>
-                          </tr>
-                        </tbody>
-                      </table>
+                      <div v-if="selectedUser.role !== 'auditor'" class="inline-flex flex-wrap items-center gap-1.5">
+                        <span class="text-muted-foreground">{{ isZh ? "MCP 权限：" : "MCP:" }}</span>
+                        <Select :model-value="selectedUser.mcpMode ?? 'disabled'" :disabled="loading" @update:model-value="(val) => handleChangeUserMcpMode(selectedUser!, String(val))">
+                          <SelectTrigger size="sm" :class="`h-7 w-40 ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="disabled" class="text-xs">{{ isZh ? "未授权 (关闭)" : "Disabled" }}</SelectItem>
+                            <SelectItem value="read_only" class="text-xs">{{ isZh ? "仅只读 (Read-only)" : "Read-only" }}</SelectItem>
+                            <SelectItem value="inherit" class="text-xs">{{ isZh ? "跟随用户权限" : "Follow User Perms" }}</SelectItem>
+                          </SelectContent>
+                        </Select>
+                        <LightTooltip
+                          v-if="inheritedGroupMcpForUser(selectedUser).mode !== 'disabled'"
+                          :text="isZh ? `所在用户组已授予 MCP: ${inheritedGroupMcpForUser(selectedUser).groupNames.join(', ')}；最终生效档位取直授与组权限的最高档（${mcpModeLabel(selectedUser.effectiveMcpMode)}）` : `Group MCP grant: ${inheritedGroupMcpForUser(selectedUser).groupNames.join(', ')}`"
+                        >
+                          <Badge variant="secondary" class="rounded px-1.5 py-0 text-[10px]" :class="mcpBadgeClass(selectedUser.effectiveMcpMode)">
+                            {{ isZh ? `生效: ${mcpModeLabel(selectedUser.effectiveMcpMode)}` : `Effective: ${mcpModeLabel(selectedUser.effectiveMcpMode)}` }}
+                          </Badge>
+                        </LightTooltip>
+                        <Button v-if="selectedUserMcpTokens.length > 0" size="sm" :variant="showSelectedUserTokens ? 'secondary' : 'outline'" class="h-7 px-2 text-[11px]" @click="showSelectedUserTokens = !showSelectedUserTokens"> MCP Token ({{ selectedUserMcpTokens.length }}) </Button>
+                      </div>
+
+                      <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <span class="text-muted-foreground">{{ isZh ? "所属分组：" : "Groups:" }}</span>
+                        <span v-if="groups.length === 0" class="text-muted-foreground">{{ isZh ? "暂无分组" : "No groups" }}</span>
+                        <button
+                          v-for="grp in groups"
+                          :key="grp.id"
+                          type="button"
+                          role="checkbox"
+                          :disabled="loading"
+                          :aria-checked="selectedUser.groupIds.includes(grp.id)"
+                          class="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] cursor-pointer transition-colors disabled:opacity-50"
+                          :class="selectedUser.groupIds.includes(grp.id) ? 'dbx-choice-selected font-medium' : 'bg-muted/20 text-muted-foreground hover:bg-muted/50'"
+                          @click="handleToggleUserGroupMembership(selectedUser, grp.id)"
+                        >
+                          <Check v-if="selectedUser.groupIds.includes(grp.id)" class="h-3 w-3 shrink-0" />
+                          <span>{{ grp.name }}</span>
+                        </button>
+                      </div>
                     </div>
-                  </template>
+
+                    <!-- Selected User Active MCP Tokens Drawer -->
+                    <div v-if="showSelectedUserTokens && selectedUserMcpTokens.length > 0" class="rounded-md border bg-background px-3 py-2 text-xs space-y-1.5">
+                      <div class="font-medium text-muted-foreground">{{ isZh ? `@${selectedUser.username} 已签发的个人 MCP Token：` : `Active MCP tokens for @${selectedUser.username}:` }}</div>
+                      <div v-for="tok in selectedUserMcpTokens" :key="tok.id" class="flex flex-wrap items-center justify-between gap-2 border-t pt-1.5">
+                        <div class="flex flex-wrap items-center gap-2">
+                          <span class="font-medium">{{ tok.name }}</span>
+                          <code class="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{{ tok.tokenPrefix }}...</code>
+                          <span class="text-muted-foreground">{{ isZh ? `最近使用：${tok.lastUsedAt ? formatTimeSec(tok.lastUsedAt) : "未使用"}` : `Last used: ${tok.lastUsedAt ? formatTimeSec(tok.lastUsedAt) : "never"}` }}</span>
+                        </div>
+                        <Button size="sm" variant="ghost" class="h-6 px-2 text-xs text-destructive hover:text-destructive" :disabled="loading" @click="requestAdminRevokeMcpToken(tok)">
+                          {{ isZh ? "强制吊销" : "Revoke" }}
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Non-member Role Info Banner -->
+                  <div v-if="selectedUser.role === 'admin'" class="flex-1 flex items-center justify-center p-6">
+                    <div class="max-w-md rounded-lg border bg-muted/20 p-5 text-center space-y-2">
+                      <Shield class="h-6 w-6 text-primary mx-auto" />
+                      <div class="text-sm font-semibold">{{ isZh ? "管理员拥有全部连接与数据库权限" : "Administrator Has Full Access" }}</div>
+                      <p class="text-xs text-muted-foreground leading-relaxed">
+                        {{ isZh ? "管理员 (admin) 默认可管理所有数据库连接并访问全部数据库，无需单独配置库级权限矩阵。若需按库隔离权限，请将该账号角色切换为 member。" : "Admin accounts automatically access all connections and databases. Switch role to member for per-database isolation." }}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div v-else-if="selectedUser.role === 'auditor'" class="flex-1 flex items-center justify-center p-6">
+                    <div class="max-w-md rounded-lg border bg-muted/20 p-5 text-center space-y-2">
+                      <ShieldCheck class="h-6 w-6 text-amber-500 mx-auto" />
+                      <div class="text-sm font-semibold">{{ isZh ? "独立审计员（仅审计只读，无业务库执行权限）" : "Auditor Role (Audit Read-Only)" }}</div>
+                      <p class="text-xs text-muted-foreground leading-relaxed">
+                        {{ isZh ? "审计员 (auditor) 仅可查看全团队统一审计网关日志、校验防篡改哈希链与导出审计报表，无法查看或操作任何业务数据库连接。" : "Auditors can inspect team audit logs and verify hash chains, with zero access to business database connections." }}
+                      </p>
+                    </div>
+                  </div>
+
+                  <!-- Member Database x 5-Action Switch Matrix -->
+                  <div v-else class="flex-1 min-h-0 flex flex-col p-3.5 gap-2.5 overflow-hidden">
+                    <div v-if="connections.length === 0" class="flex-1 flex items-center justify-center text-xs text-muted-foreground">
+                      {{ isZh ? "当前尚未创建任何数据库连接，请先在主界面左侧新建数据库连接后再为用户授权。" : "No database connections configured yet." }}
+                    </div>
+                    <template v-else>
+                      <!-- Connection Tabs Strip -->
+                      <div class="flex items-center gap-1.5 overflow-x-auto pb-1 shrink-0">
+                        <button
+                          v-for="conn in connections"
+                          :key="conn.id"
+                          type="button"
+                          class="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs whitespace-nowrap cursor-pointer transition-colors shrink-0"
+                          :class="matrixConnectionId === conn.id ? 'dbx-choice-selected font-semibold shadow-xs' : 'bg-muted/15 text-muted-foreground hover:bg-muted/50 hover:text-foreground'"
+                          @click="selectMatrixConnection(conn.id)"
+                        >
+                          <DatabaseIcon :dbType="conn.dbType" class="h-3.5 w-3.5 shrink-0" />
+                          <span>{{ conn.name }}</span>
+                          <Badge v-if="connectionGrantBadgeForSubject('user', selectedUser.id, conn.id)" variant="secondary" class="rounded px-1.5 py-0 text-[10px]">
+                            {{ connectionGrantBadgeForSubject("user", selectedUser.id, conn.id) }}
+                          </Badge>
+                        </button>
+                      </div>
+
+                      <!-- Matrix Action Toolbar -->
+                      <div class="flex flex-wrap items-center gap-2 shrink-0">
+                        <Input v-model="matrixDbSearch" :placeholder="isZh ? '过滤库名...' : 'Filter DBs...'" class="h-7 w-36 text-xs" />
+                        <div class="flex items-center gap-1">
+                          <Input v-model="matrixCustomDbInput" :placeholder="isZh ? '手动添加库名 (逗号分隔)...' : 'Add DB name...'" class="h-7 w-44 text-xs" @keydown.enter.prevent="appendMatrixCustomDb" />
+                          <Button size="sm" variant="outline" class="h-7 px-2 text-xs" :disabled="!matrixCustomDbInput.trim()" @click="appendMatrixCustomDb">
+                            <Plus class="h-3 w-3 mr-0.5" />
+                            {{ isZh ? "添加行" : "Add" }}
+                          </Button>
+                        </div>
+                        <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" :disabled="loadingDatabasesConnId === matrixConnectionId" @click="loadConnectionDatabases(matrixConnectionId, true)">
+                          <RefreshCw class="h-3 w-3 mr-1" :class="{ 'animate-spin': loadingDatabasesConnId === matrixConnectionId }" />
+                          {{ isZh ? "刷新库列表" : "Refresh DBs" }}
+                        </Button>
+
+                        <div class="ml-auto flex items-center gap-2">
+                          <Badge v-if="matrixDirty" variant="secondary" class="rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 px-2 py-0.5 text-[11px]">{{ isZh ? "有未保存更改" : "Unsaved changes" }}</Badge>
+                          <Button v-if="matrixDirty" size="sm" variant="ghost" class="h-7 px-2 text-xs" :disabled="loading" @click="hydrateMatrixDraft">{{ isZh ? "重置" : "Reset" }}</Button>
+                          <Button size="sm" class="h-7 px-3 text-xs" :disabled="loading || !matrixDirty" @click="handleSaveMatrixGrants">
+                            <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin mr-1" />
+                            {{ isZh ? "保存当前连接权限" : "Save Permissions" }}
+                          </Button>
+                        </div>
+                      </div>
+
+                      <div v-if="databaseDiscoveryError" class="text-[11px] text-amber-600 dark:text-amber-400 shrink-0">
+                        {{ isZh ? `提示：自动枚举目标连接库列表失败（${databaseDiscoveryError}），您仍可在上方手动输入库名添加授权行。` : `Auto-discovery unavailable (${databaseDiscoveryError}); add database names manually above.` }}
+                      </div>
+
+                      <!-- Matrix Table -->
+                      <div class="flex-1 min-h-0 border rounded-lg overflow-auto">
+                        <table class="w-full min-w-[640px] text-xs">
+                          <thead class="sticky top-0 z-10 bg-muted/90 backdrop-blur border-b text-muted-foreground">
+                            <tr>
+                              <th class="px-3 py-2 text-left font-medium whitespace-nowrap">{{ isZh ? `数据库 (${activeConnectionMap.get(matrixConnectionId)?.name || ""})` : "Database" }}</th>
+                              <th v-for="col in matrixPermColumns" :key="col.key" class="px-2 py-2 text-center font-medium whitespace-nowrap">
+                                <div>{{ col.label }}</div>
+                                <div class="font-mono text-[10px] font-normal opacity-75">{{ col.code }}</div>
+                              </th>
+                              <th class="px-3 py-2 text-right font-medium whitespace-nowrap">{{ isZh ? "快捷预设" : "Presets" }}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <!-- Wildcard (*) Row -->
+                            <tr class="border-b bg-muted/30">
+                              <td class="px-3 py-2.5">
+                                <div class="flex items-center gap-1.5">
+                                  <span class="font-semibold">{{ isZh ? "* 全部数据库 (连接级通配)" : "* All Databases (Wildcard)" }}</span>
+                                  <LightTooltip v-if="inheritedTooltipForWildcard()" :text="isZh ? `用户组已继承: ${inheritedTooltipForWildcard()}` : `Inherited from group: ${inheritedTooltipForWildcard()}`">
+                                    <Badge variant="outline" class="rounded px-1.5 py-0 text-[10px] text-muted-foreground">{{ isZh ? "含组继承" : "Group" }}</Badge>
+                                  </LightTooltip>
+                                </div>
+                              </td>
+                              <td v-for="col in matrixPermColumns" :key="`wc-${col.key}`" class="px-2 py-2.5 text-center">
+                                <Switch :model-value="matrixWildcardPerms[col.key]" size="sm" @update:model-value="(val) => setMatrixWildcardCell(col.key, Boolean(val))" />
+                              </td>
+                              <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
+                                <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
+                                <span class="text-muted-foreground/40">·</span>
+                                <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
+                                <span class="text-muted-foreground/40">·</span>
+                                <button type="button" class="text-[11px] text-muted-foreground hover:text-foreground hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'clear')">{{ isZh ? "清空" : "Clear" }}</button>
+                              </td>
+                            </tr>
+
+                            <tr v-if="loadingDatabasesConnId === matrixConnectionId && visibleMatrixDatabases.length === 0">
+                              <td colspan="7" class="px-4 py-8 text-center text-muted-foreground">
+                                <Loader2 class="h-4 w-4 animate-spin inline mr-1.5" />
+                                <span>{{ isZh ? "正在从目标连接读取数据库列表..." : "Discovering databases from connection..." }}</span>
+                              </td>
+                            </tr>
+                            <tr v-else-if="visibleMatrixDatabases.length === 0">
+                              <td colspan="7" class="px-4 py-8 text-center text-muted-foreground">
+                                {{ isZh ? "暂无具体数据库行，可开启上方「* 全部数据库」或在输入框手动添加库名" : "No specific databases listed. Toggle Wildcard (*) above or add a database name manually." }}
+                              </td>
+                            </tr>
+
+                            <tr v-for="dbName in visibleMatrixDatabases" :key="dbName" class="border-b last:border-b-0 hover:bg-muted/30">
+                              <td class="px-3 py-2">
+                                <div class="flex items-center gap-1.5">
+                                  <span class="font-mono font-medium">{{ dbName }}</span>
+                                  <LightTooltip v-if="inheritedTooltipForDb(dbName)" :text="isZh ? `用户组继承权限: ${inheritedTooltipForDb(dbName)}` : `Group inherited: ${inheritedTooltipForDb(dbName)}`">
+                                    <Badge variant="outline" class="rounded px-1.5 py-0 text-[10px] text-muted-foreground">{{ isZh ? "组继承" : "Group" }}</Badge>
+                                  </LightTooltip>
+                                </div>
+                              </td>
+                              <td v-for="col in matrixPermColumns" :key="`${dbName}-${col.key}`" class="px-2 py-2 text-center">
+                                <Switch :model-value="getMatrixDbCell(dbName, col.key)" size="sm" @update:model-value="(val) => setMatrixDbCell(dbName, col.key, Boolean(val))" />
+                              </td>
+                              <td class="px-3 py-2 text-right whitespace-nowrap space-x-1">
+                                <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
+                                <span class="text-muted-foreground/40">·</span>
+                                <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
+                                <span class="text-muted-foreground/40">·</span>
+                                <button type="button" class="text-[11px] text-muted-foreground hover:text-foreground hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'clear')">{{ isZh ? "清空" : "Clear" }}</button>
+                              </td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </div>
+                    </template>
+                  </div>
                 </div>
               </div>
             </div>
@@ -2042,7 +2428,10 @@ async function handleChangeOwnPassword() {
                 >
                   <div class="flex items-center justify-between gap-2">
                     <span class="truncate text-xs font-semibold text-foreground">{{ grp.name }}</span>
-                    <Badge variant="secondary" class="rounded px-1.5 py-0 text-[10px] shrink-0">{{ grp.memberUserIds.length }}</Badge>
+                    <div class="flex items-center gap-1 shrink-0">
+                      <Badge v-if="shortMcpBadge(grp.mcpMode)" variant="secondary" class="rounded px-1.5 py-0 text-[10px]" :class="mcpBadgeClass(grp.mcpMode)">{{ shortMcpBadge(grp.mcpMode) }}</Badge>
+                      <Badge variant="secondary" class="rounded px-1.5 py-0 text-[10px]">{{ grp.memberUserIds.length }}</Badge>
+                    </div>
                   </div>
                   <div class="mt-1 truncate text-[11px] text-muted-foreground">{{ groupDirectorySubtitle(grp) }}</div>
                 </button>
@@ -2068,6 +2457,17 @@ async function handleChangeOwnPassword() {
                   <div class="space-y-1.5">
                     <Label class="text-xs text-muted-foreground">{{ isZh ? "备注说明" : "Description" }}</Label>
                     <Input v-model="newGroupDescription" :placeholder="isZh ? '分组职责说明（可选）' : 'Group description'" class="h-8 text-xs" />
+                  </div>
+                  <div class="space-y-1.5">
+                    <Label class="text-xs text-muted-foreground">{{ isZh ? "组 MCP 权限（组内成员自动继承，数据库范围跟随成员有效库权限）" : "Group MCP Permission (inherited by group members)" }}</Label>
+                    <Select :model-value="newGroupMcpMode" @update:model-value="(val) => (newGroupMcpMode = String(val) as TeamMcpMode)">
+                      <SelectTrigger :class="`h-8 w-full ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="disabled" class="text-xs">{{ isZh ? "未授权 (不通过本组赋予 MCP 权限)" : "Disabled" }}</SelectItem>
+                        <SelectItem value="read_only" class="text-xs">{{ isZh ? "仅只读 (组内成员可使用 MCP 查询已授权库)" : "Read-only" }}</SelectItem>
+                        <SelectItem value="inherit" class="text-xs">{{ isZh ? "跟随用户权限 (组内成员 MCP 权限与各自有效库权限一致)" : "Follow User Perms" }}</SelectItem>
+                      </SelectContent>
+                    </Select>
                   </div>
                   <div class="space-y-1.5">
                     <Label class="text-xs text-muted-foreground">{{ isZh ? "初始包含成员" : "Initial Members" }}</Label>
@@ -2099,8 +2499,19 @@ async function handleChangeOwnPassword() {
                 <div class="border-b p-3.5 space-y-2.5 shrink-0 bg-muted/5">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="flex flex-wrap items-center gap-2 flex-1 min-w-0">
-                      <Input v-model="editGroupName" class="h-7 w-44 text-xs font-semibold bg-background" :placeholder="isZh ? '分组名称' : 'Group name'" />
-                      <Input v-model="editGroupDescription" class="h-7 w-64 text-xs bg-background" :placeholder="isZh ? '备注说明...' : 'Description...'" />
+                      <Input v-model="editGroupName" class="h-7 w-40 text-xs font-semibold bg-background" :placeholder="isZh ? '分组名称' : 'Group name'" />
+                      <Input v-model="editGroupDescription" class="h-7 w-52 text-xs bg-background" :placeholder="isZh ? '备注说明...' : 'Description...'" />
+                      <div class="inline-flex items-center gap-1.5 text-xs">
+                        <span class="text-muted-foreground">{{ isZh ? "组 MCP：" : "Group MCP:" }}</span>
+                        <Select :model-value="editGroupMcpMode" :disabled="loading" @update:model-value="(val) => handleChangeSelectedGroupMcpMode(String(val))">
+                          <SelectTrigger size="sm" :class="`h-7 w-40 bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="disabled" class="text-xs">{{ isZh ? "未授权 (关闭)" : "Disabled" }}</SelectItem>
+                            <SelectItem value="read_only" class="text-xs">{{ isZh ? "仅只读 (Read-only)" : "Read-only" }}</SelectItem>
+                            <SelectItem value="inherit" class="text-xs">{{ isZh ? "跟随用户权限" : "Follow User Perms" }}</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
                       <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="loading || !editGroupName.trim()" @click="handleUpdateSelectedGroup">{{ isZh ? "保存基本信息" : "Save Info" }}</Button>
                     </div>
                     <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs text-destructive hover:text-destructive" :disabled="loading" @click="requestDeleteGroup(selectedGroup)">
@@ -2452,7 +2863,94 @@ async function handleChangeOwnPassword() {
               </Button>
             </div>
 
-            <div class="col-span-7 border rounded-lg p-4 overflow-auto flex flex-col gap-3">
+            <div class="col-span-7 border rounded-lg p-4 overflow-auto flex flex-col gap-4">
+              <!-- Personal MCP Access & Tokens Card -->
+              <div v-if="currentUser?.role !== 'auditor'" class="rounded-lg border bg-muted/10 p-3.5 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex items-center gap-2">
+                    <span class="text-sm font-semibold">{{ isZh ? "我的 MCP 访问权限与个人 Token" : "My MCP Access & Personal Tokens" }}</span>
+                    <Badge variant="secondary" class="rounded px-2 py-0.5 text-[11px] font-medium" :class="mcpBadgeClass(myMcpState?.effectiveMcpMode ?? 'disabled')">
+                      {{ mcpModeLabel(myMcpState?.effectiveMcpMode ?? "disabled") }}
+                    </Badge>
+                  </div>
+                  <Badge v-if="myMcpState" variant="outline" class="rounded px-2 py-0.5 text-[11px]" :class="myMcpState.endpointEnabled ? 'border-emerald-500/40 text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'">
+                    {{ myMcpState.endpointEnabled ? (isZh ? "/mcp 服务已启用" : "/mcp Enabled") : isZh ? "管理员未启用 /mcp" : "/mcp Disabled" }}
+                  </Badge>
+                </div>
+
+                <p class="text-xs text-muted-foreground leading-relaxed">
+                  {{
+                    myMcpState?.effectiveMcpMode === "disabled" || !myMcpState
+                      ? isZh
+                        ? "当前账号尚未开通 MCP 权限。如需使用 Claude Code / Cursor 等 AI 客户端连接团队数据库，请联系管理员为您或所在用户组授权 MCP 权限。"
+                        : "MCP access is not enabled for your account. Contact an administrator to grant MCP permission to your user or group."
+                      : myMcpState.effectiveMcpMode === "read_only"
+                        ? isZh
+                          ? "当前档位为「仅只读」：MCP 可见的连接与数据库范围与下方有效授权完全一致，且所有通过 MCP 发起的操作均强制限制为只读查询，并纳入统一审计。"
+                          : "Read-only MCP mode: visible connections and databases match your effective grants below, and all MCP operations are restricted to read-only queries and audited."
+                        : isZh
+                          ? "当前档位为「跟随用户权限」：MCP 可见的连接、数据库与允许的操作（查询 / 变更 / 结构）与您下方的有效数据库授权完全一致，所有 SQL 与命令均纳入统一审计。"
+                          : "Follow User Perms mode: MCP visible connections, databases, and allowed actions match your effective grants below, with full execution auditing."
+                  }}
+                </p>
+
+                <template v-if="myMcpState && myMcpState.effectiveMcpMode !== 'disabled'">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <Input v-model="newMcpTokenName" class="h-8 w-52 text-xs bg-background" :placeholder="isZh ? 'Token 备注（如 Claude Code / Cursor）' : 'Token label (e.g. Claude Code)'" @keydown.enter.prevent="handleIssueMyMcpToken" />
+                    <Button size="sm" class="h-8 px-3 text-xs" :disabled="loading" @click="handleIssueMyMcpToken">
+                      <Plus class="h-3.5 w-3.5 mr-1" />
+                      {{ isZh ? "生成个人 Token" : "Generate Personal Token" }}
+                    </Button>
+                    <Button size="sm" variant="outline" class="h-8 px-2.5 text-xs ml-auto" @click="showMcpClientConfig = !showMcpClientConfig">
+                      {{ showMcpClientConfig ? (isZh ? "收起客户端配置" : "Hide Client Config") : isZh ? "查看客户端接入配置" : "Client Setup Config" }}
+                    </Button>
+                  </div>
+
+                  <div v-if="newlyIssuedMcpToken" class="rounded-md border border-emerald-500/40 bg-emerald-500/10 p-2.5 space-y-1.5 text-xs">
+                    <div class="font-medium text-emerald-800 dark:text-emerald-200">
+                      {{ isZh ? "新生成的个人 MCP Token（仅本次明文展示，请立即复制保存）：" : "Newly generated personal MCP token (shown only once — copy it now):" }}
+                    </div>
+                    <div class="flex items-center gap-2">
+                      <code class="min-w-0 flex-1 overflow-x-auto rounded border bg-background px-2 py-1 font-mono text-xs">{{ newlyIssuedMcpToken.rawToken }}</code>
+                      <Button type="button" size="sm" variant="outline" class="h-7 px-2.5 text-xs shrink-0" @click="copyNewlyIssuedMcpToken">
+                        <Check v-if="rawMcpTokenCopied" class="h-3.5 w-3.5 mr-1 text-emerald-600" />
+                        <Copy v-else class="h-3.5 w-3.5 mr-1" />
+                        {{ isZh ? "复制" : "Copy" }}
+                      </Button>
+                    </div>
+                  </div>
+
+                  <McpHttpClientConfigPanel v-if="showMcpClientConfig" v-model:tab="mcpClientConfigTab" :endpoint="myMcpEndpointUrl" :access-token="newlyIssuedMcpToken?.rawToken ?? null" :copied-tab="mcpClientConfigCopiedTab" @copy="onCopyMcpClientConfig" />
+
+                  <div v-if="myMcpState.tokens.length > 0" class="rounded-md border bg-background overflow-hidden">
+                    <table class="w-full text-xs">
+                      <thead class="bg-muted/70 border-b text-left text-muted-foreground">
+                        <tr>
+                          <th class="px-2.5 py-1.5 font-medium">{{ isZh ? "名称" : "Name" }}</th>
+                          <th class="px-2.5 py-1.5 font-medium">{{ isZh ? "Token 前缀" : "Prefix" }}</th>
+                          <th class="px-2.5 py-1.5 font-medium">{{ isZh ? "创建时间" : "Created" }}</th>
+                          <th class="px-2.5 py-1.5 font-medium">{{ isZh ? "最近使用" : "Last Used" }}</th>
+                          <th class="px-2.5 py-1.5 font-medium text-right">{{ isZh ? "操作" : "Action" }}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr v-for="tok in myMcpState.tokens" :key="tok.id" class="border-b last:border-b-0">
+                          <td class="px-2.5 py-1.5 font-medium">{{ tok.name }}</td>
+                          <td class="px-2.5 py-1.5 font-mono text-muted-foreground">{{ tok.tokenPrefix }}...</td>
+                          <td class="px-2.5 py-1.5 text-muted-foreground whitespace-nowrap">{{ formatTimeSec(tok.createdAt) }}</td>
+                          <td class="px-2.5 py-1.5 text-muted-foreground whitespace-nowrap">{{ tok.lastUsedAt ? formatTimeSec(tok.lastUsedAt) : isZh ? "未使用" : "Never" }}</td>
+                          <td class="px-2.5 py-1.5 text-right">
+                            <Button size="sm" variant="ghost" class="h-6 px-2 text-xs text-destructive hover:text-destructive" :disabled="loading" @click="requestRevokeMyMcpToken(tok)">
+                              {{ isZh ? "吊销" : "Revoke" }}
+                            </Button>
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </template>
+              </div>
+
               <div class="text-sm font-semibold flex items-center gap-1.5">
                 <UserCheck class="h-4 w-4" />
                 <span>{{ isZh ? "我当前的有效数据库授权" : "My Effective Database Authorizations" }}</span>

@@ -715,7 +715,13 @@ async fn serve() -> Result<(), String> {
     let demo_mode = demo::demo_mode_from_env();
 
     let migration_ready = storage_migration_ready(&app_state).await;
-    let web_mcp = Arc::new(if migration_ready && !team_mode {
+    let web_mcp = Arc::new(if let Some(team) = app_state.team_runtime().cloned() {
+        if migration_ready {
+            WebMcpRuntime::load_team(&app_state.storage, team).await.map_err(web_mcp_startup_error)?
+        } else {
+            WebMcpRuntime::disabled_team(team)
+        }
+    } else if migration_ready {
         WebMcpRuntime::load(&app_state.storage, !password_disabled && password_hash.is_some())
             .await
             .map_err(web_mcp_startup_error)?

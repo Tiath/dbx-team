@@ -1082,8 +1082,9 @@ export interface McpHttpServerStatus {
 
 export interface WebMcpHttpStatus {
   enabled: boolean;
+  teamMode?: boolean;
   endpointPath: string;
-  tokenSource: "environment" | "file" | "managed" | null;
+  tokenSource: "environment" | "file" | "managed" | "team_iam" | null;
   allowedHosts: string[];
   allowedOrigins: string[];
   deploymentManaged: boolean;

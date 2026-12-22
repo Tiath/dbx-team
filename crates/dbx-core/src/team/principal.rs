@@ -44,6 +44,46 @@ impl TeamRole {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamMcpMode {
+    #[default]
+    Disabled,
+    ReadOnly,
+    Inherit,
+}
+
+impl TeamMcpMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::ReadOnly => "read_only",
+            Self::Inherit => "inherit",
+        }
+    }
+
+    pub fn from_str_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "disabled" | "off" | "none" => Some(Self::Disabled),
+            "read_only" | "readonly" | "read" => Some(Self::ReadOnly),
+            "inherit" | "follow" | "full" => Some(Self::Inherit),
+            _ => None,
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self != Self::Disabled
+    }
+
+    pub fn is_read_only(self) -> bool {
+        self == Self::ReadOnly
+    }
+
+    pub fn merge(self, other: Self) -> Self {
+        self.max(other)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationPerm {
@@ -120,6 +160,8 @@ pub struct Principal {
     pub user_agent: Option<String>,
     #[serde(default)]
     pub is_system: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_mode: Option<TeamMcpMode>,
 }
 
 impl Principal {
@@ -133,13 +175,23 @@ impl Principal {
             client_ip: None,
             user_agent: None,
             is_system: true,
+            mcp_mode: None,
         }
+    }
+
+    pub fn is_mcp(&self) -> bool {
+        self.mcp_mode.is_some()
+    }
+
+    pub fn is_mcp_read_only(&self) -> bool {
+        self.mcp_mode == Some(TeamMcpMode::ReadOnly)
     }
 }
 
 tokio::task_local! {
     static CURRENT_PRINCIPAL: Arc<Principal>;
     static SQL_AUDIT_ACTIVE: bool;
+    static MCP_AUDIT_CAPTURE: Arc<std::sync::atomic::AtomicBool>;
 }
 
 pub async fn with_principal<F>(principal: Arc<Principal>, future: F) -> F::Output
@@ -160,16 +212,37 @@ pub fn current_principal() -> Option<Arc<Principal>> {
     CURRENT_PRINCIPAL.try_with(Arc::clone).ok()
 }
 
+pub async fn with_mcp_audit_capture<F>(flag: Arc<std::sync::atomic::AtomicBool>, future: F) -> F::Output
+where
+    F: Future,
+{
+    MCP_AUDIT_CAPTURE.scope(flag, future).await
+}
+
+pub fn mark_mcp_audit_recorded() {
+    let _ = MCP_AUDIT_CAPTURE.try_with(|flag| {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
 pub fn inherit_current_principal<F>(future: F) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
     let captured = current_principal();
+    let captured_audit = MCP_AUDIT_CAPTURE.try_with(Arc::clone).ok();
     async move {
-        if let Some(principal) = captured {
-            with_principal(principal, future).await
+        let fut = async move {
+            if let Some(principal) = captured {
+                with_principal(principal, future).await
+            } else {
+                future.await
+            }
+        };
+        if let Some(flag) = captured_audit {
+            with_mcp_audit_capture(flag, fut).await
         } else {
-            future.await
+            fut.await
         }
     }
 }

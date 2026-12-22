@@ -90,6 +90,11 @@ impl WebState {
     /// Test helper: full field set so new WebState fields don't break scattered test fixtures.
     #[cfg(test)]
     pub fn for_tests(app: Arc<AppState>, data_dir: PathBuf) -> Self {
+        let web_mcp = if let Some(team) = app.team_runtime().cloned() {
+            Arc::new(crate::web_mcp::WebMcpRuntime::disabled_team(team))
+        } else {
+            Arc::new(crate::web_mcp::WebMcpRuntime::disabled())
+        };
         Self {
             app,
             data_dir,
@@ -115,7 +120,7 @@ impl WebState {
             export_files: RwLock::new(HashMap::new()),
             ssh_prompts: Arc::new(crate::ssh_prompt::SshPromptHub::new()),
             migration_ready: Arc::new(AtomicBool::new(true)),
-            web_mcp: Arc::new(crate::web_mcp::WebMcpRuntime::disabled()),
+            web_mcp,
         }
     }
 }

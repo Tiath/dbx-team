@@ -9,8 +9,10 @@ use super::classifier::{
     classify_mongo_aggregate, classify_mongo_run_command, classify_redis_command, classify_sql,
     redact_sensitive_statement, ClassifiedOperation,
 };
-use super::iam::{CreateTeamUserInput, GrantSubjectType, SaveConnectionGrantInput, SaveTeamGroupInput};
-use super::principal::{with_principal, OperationPerm, PermSet, Principal, TeamRole};
+use super::iam::{
+    CreateTeamUserInput, GrantSubjectType, SaveConnectionGrantInput, SaveTeamGroupInput, UpdateTeamUserInput,
+};
+use super::principal::{with_principal, OperationPerm, PermSet, Principal, TeamMcpMode, TeamRole};
 use super::runtime::{TeamRuntime, TeamRuntimeConfig};
 
 fn sample_starrocks_config() -> ConnectionConfig {
@@ -120,6 +122,7 @@ async fn iam_group_grants_db_scope_and_fail_closed_audit_gateway_work_end_to_end
             enabled: true,
             must_change_password: false,
             group_ids: Vec::new(),
+            mcp_mode: None,
         })
         .expect("create alice");
 
@@ -129,6 +132,7 @@ async fn iam_group_grants_db_scope_and_fail_closed_audit_gateway_work_end_to_end
             name: "analysts".to_string(),
             description: "BI Analysts".to_string(),
             member_user_ids: vec![alice.id.clone()],
+            mcp_mode: TeamMcpMode::Disabled,
         })
         .expect("create group");
 
@@ -162,6 +166,7 @@ async fn iam_group_grants_db_scope_and_fail_closed_audit_gateway_work_end_to_end
         client_ip: Some("10.10.1.5".to_string()),
         user_agent: None,
         is_system: false,
+        mcp_mode: None,
     });
 
     let sr_cfg = sample_starrocks_config();
@@ -262,6 +267,7 @@ async fn iam_group_grants_db_scope_and_fail_closed_audit_gateway_work_end_to_end
         client_ip: Some("127.0.0.1".to_string()),
         user_agent: None,
         is_system: false,
+        mcp_mode: None,
     });
 
     with_principal(admin_principal, async {
@@ -334,6 +340,7 @@ async fn per_database_differentiated_grants_and_in_place_adjustment_enforce_exac
             enabled: true,
             must_change_password: false,
             group_ids: Vec::new(),
+            mcp_mode: None,
         })
         .expect("create charlie");
 
@@ -384,6 +391,7 @@ async fn per_database_differentiated_grants_and_in_place_adjustment_enforce_exac
         client_ip: Some("10.10.2.8".to_string()),
         user_agent: None,
         is_system: false,
+        mcp_mode: None,
     });
     let sr_cfg = sample_starrocks_config();
 
@@ -639,6 +647,7 @@ async fn audit_facets_and_nacos_mq_core_gates_scope_by_user_and_block_ungranted_
             enabled: true,
             must_change_password: false,
             group_ids: Vec::new(),
+            mcp_mode: None,
         })
         .expect("create alice");
 
@@ -710,6 +719,7 @@ async fn audit_facets_and_nacos_mq_core_gates_scope_by_user_and_block_ungranted_
         client_ip: Some("10.0.0.2".to_string()),
         user_agent: None,
         is_system: false,
+        mcp_mode: None,
     });
     let admin_principal = Arc::new(Principal {
         user_id: admin.id.clone(),
@@ -720,6 +730,7 @@ async fn audit_facets_and_nacos_mq_core_gates_scope_by_user_and_block_ungranted_
         client_ip: Some("10.0.0.1".to_string()),
         user_agent: None,
         is_system: false,
+        mcp_mode: None,
     });
 
     // 1. Ungranted member Alice calling Nacos & MQ core endpoints is blocked BEFORE network I/O and audited as Denied
@@ -881,4 +892,300 @@ async fn audit_facets_and_nacos_mq_core_gates_scope_by_user_and_block_ungranted_
 
     let chain = runtime.audit.verify_hash_chain(None).expect("verify hash chain");
     assert!(chain.valid, "hash chain broken: {}", chain.message);
+}
+
+#[tokio::test]
+async fn mcp_user_and_group_modes_token_revocation_and_readonly_ceiling_work_end_to_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runtime = Arc::new(
+        TeamRuntime::open(TeamRuntimeConfig {
+            iam_db_path: dir.path().join("team.db"),
+            audit_db_path: dir.path().join("audit.db"),
+            audit_metadata: false,
+            session_ttl_secs: 3600,
+            session_idle_secs: 1800,
+        })
+        .await
+        .expect("open team runtime"),
+    );
+
+    let admin = runtime.iam.bootstrap_admin("admin", "AdminPass#2026").expect("bootstrap admin");
+    assert_eq!(admin.mcp_mode, TeamMcpMode::Inherit);
+    assert_eq!(admin.effective_mcp_mode, TeamMcpMode::Inherit);
+
+    // 1. Auditor cannot hold MCP permission even if passed in input
+    let auditor = runtime
+        .iam
+        .create_user(CreateTeamUserInput {
+            username: "auditor_bob".to_string(),
+            display_name: Some("Bob".to_string()),
+            password: "AuditorPass#1".to_string(),
+            role: TeamRole::Auditor,
+            enabled: true,
+            must_change_password: false,
+            group_ids: Vec::new(),
+            mcp_mode: Some(TeamMcpMode::Inherit),
+        })
+        .expect("create auditor");
+    assert_eq!(auditor.mcp_mode, TeamMcpMode::Disabled);
+    assert_eq!(auditor.effective_mcp_mode, TeamMcpMode::Disabled);
+    assert!(runtime.iam.issue_mcp_token(&auditor.id, Some("cli"), None).is_err());
+
+    // 2. Member starts with Disabled MCP mode -> issuing token fails
+    let dev = runtime
+        .iam
+        .create_user(CreateTeamUserInput {
+            username: "dev_dana".to_string(),
+            display_name: Some("Dana".to_string()),
+            password: "DanaPassword#1".to_string(),
+            role: TeamRole::Member,
+            enabled: true,
+            must_change_password: false,
+            group_ids: Vec::new(),
+            mcp_mode: None,
+        })
+        .expect("create dana");
+    assert_eq!(dev.effective_mcp_mode, TeamMcpMode::Disabled);
+    assert!(runtime.iam.issue_mcp_token(&dev.id, Some("cursor"), None).is_err());
+
+    // Grant Dana Query + DML on `sandbox` and Query-only on `orders`
+    runtime
+        .iam
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "sr-prod".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: dev.id.clone(),
+                all_databases: false,
+                databases: vec!["sandbox".to_string()],
+                perms: PermSet { can_query: true, can_dml: true, can_ddl: false, can_export: false, can_admin: false },
+            },
+            "admin",
+        )
+        .expect("grant sandbox");
+    runtime
+        .iam
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "sr-prod".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: dev.id.clone(),
+                all_databases: false,
+                databases: vec!["orders".to_string()],
+                perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+            },
+            "admin",
+        )
+        .expect("grant orders");
+
+    // 3. Put Dana in a group with `ReadOnly` MCP mode -> effective_mcp_mode becomes ReadOnly!
+    let mcp_readers_group = runtime
+        .iam
+        .create_group(SaveTeamGroupInput {
+            name: "mcp-readers".to_string(),
+            description: "Read-only AI MCP group".to_string(),
+            member_user_ids: vec![dev.id.clone()],
+            mcp_mode: TeamMcpMode::ReadOnly,
+        })
+        .expect("create mcp-readers group");
+    assert_eq!(runtime.iam.effective_mcp_mode(&dev.id).unwrap(), TeamMcpMode::ReadOnly);
+
+    let issued = runtime.iam.issue_mcp_token(&dev.id, Some("claude-code"), None).expect("issue token");
+    assert!(issued.raw_token.starts_with("dbx_mcp_"));
+    let (resolved_user, resolved_info) =
+        runtime.iam.resolve_mcp_token(&issued.raw_token).expect("resolve").expect("valid token");
+    assert_eq!(resolved_user.id, dev.id);
+    assert_eq!(resolved_user.effective_mcp_mode, TeamMcpMode::ReadOnly);
+    assert_eq!(resolved_info.name, "claude-code");
+
+    let sr_cfg = sample_starrocks_config();
+
+    // Under ReadOnly MCP mode, SELECT on `sandbox` succeeds, while INSERT on `sandbox` is DENIED even though Dana has can_dml=true!
+    let dana_ro_mcp = Arc::new(Principal {
+        user_id: dev.id.clone(),
+        username: dev.username.clone(),
+        display_name: dev.display_name.clone(),
+        role: TeamRole::Member,
+        session_id: format!("mcp:{}", resolved_info.id),
+        client_ip: Some("10.0.0.9".to_string()),
+        user_agent: None,
+        is_system: false,
+        mcp_mode: Some(TeamMcpMode::ReadOnly),
+    });
+    with_principal(dana_ro_mcp, async {
+        let t_ok = runtime
+            .authorize_and_begin_sql("sr-prod", Some(&sr_cfg), "sandbox", None, "SELECT 1", "query", "user", None)
+            .expect("readonly mcp allows SELECT");
+        runtime.finish_ticket(
+            t_ok,
+            AuditFinishInput {
+                status: AuditStatus::Ok,
+                error_message: None,
+                affected_rows: None,
+                returned_rows: Some(1),
+                duration_ms_override: Some(1),
+            },
+        );
+        let dml_err = runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "sandbox",
+                None,
+                "INSERT INTO items VALUES (1)",
+                "query",
+                "user",
+                None,
+            )
+            .expect_err("readonly mcp must block DML even on DML-granted DB");
+        assert!(dml_err.contains("restricted to read-only"), "unexpected: {dml_err}");
+    })
+    .await;
+
+    // Even an Admin with ReadOnly MCP mode is blocked from DML/DDL via MCP!
+    let admin_ro_mcp = Arc::new(Principal {
+        user_id: admin.id.clone(),
+        username: admin.username.clone(),
+        display_name: admin.display_name.clone(),
+        role: TeamRole::Admin,
+        session_id: "mcp:admin-tok".to_string(),
+        client_ip: None,
+        user_agent: None,
+        is_system: false,
+        mcp_mode: Some(TeamMcpMode::ReadOnly),
+    });
+    with_principal(admin_ro_mcp, async {
+        let admin_ddl_err = runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "sandbox",
+                None,
+                "DROP TABLE items",
+                "query",
+                "user",
+                None,
+            )
+            .expect_err("admin readonly mcp must block DDL");
+        assert!(admin_ddl_err.contains("restricted to read-only"));
+    })
+    .await;
+
+    // 4. Upgrade Dana directly to `Inherit` ("跟随用户权限") -> overrides group `ReadOnly`!
+    let (updated_dana, _) = runtime
+        .iam
+        .update_user(
+            &dev.id,
+            UpdateTeamUserInput {
+                display_name: None,
+                role: None,
+                enabled: None,
+                must_change_password: None,
+                group_ids: None,
+                mcp_mode: Some(TeamMcpMode::Inherit),
+            },
+        )
+        .expect("upgrade dana mcp_mode");
+    assert_eq!(updated_dana.effective_mcp_mode, TeamMcpMode::Inherit);
+
+    let dana_inherit_mcp = Arc::new(Principal {
+        user_id: dev.id.clone(),
+        username: dev.username.clone(),
+        display_name: dev.display_name.clone(),
+        role: TeamRole::Member,
+        session_id: format!("mcp:{}", resolved_info.id),
+        client_ip: Some("10.0.0.9".to_string()),
+        user_agent: None,
+        is_system: false,
+        mcp_mode: Some(TeamMcpMode::Inherit),
+    });
+    with_principal(dana_inherit_mcp, async {
+        // DML on `sandbox` now succeeds; DML on `orders` (query-only DB) and DDL on `sandbox` still fail!
+        let t_dml = runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "sandbox",
+                None,
+                "INSERT INTO items VALUES (1)",
+                "query",
+                "user",
+                None,
+            )
+            .expect("inherit mcp allows granted DML");
+        runtime.finish_ticket(
+            t_dml,
+            AuditFinishInput {
+                status: AuditStatus::Ok,
+                error_message: None,
+                affected_rows: Some(1),
+                returned_rows: None,
+                duration_ms_override: Some(2),
+            },
+        );
+        assert!(runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "orders",
+                None,
+                "DELETE FROM orders WHERE id = 1",
+                "query",
+                "user",
+                None,
+            )
+            .is_err());
+        assert!(runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "sandbox",
+                None,
+                "DROP TABLE items",
+                "query",
+                "user",
+                None,
+            )
+            .is_err());
+    })
+    .await;
+
+    // 5. Revoke MCP mode on both user and group -> existing token resolves to None immediately!
+    runtime
+        .iam
+        .update_user(
+            &dev.id,
+            UpdateTeamUserInput {
+                display_name: None,
+                role: None,
+                enabled: None,
+                must_change_password: None,
+                group_ids: None,
+                mcp_mode: Some(TeamMcpMode::Disabled),
+            },
+        )
+        .expect("disable user mcp");
+    runtime
+        .iam
+        .update_group(
+            &mcp_readers_group.id,
+            SaveTeamGroupInput {
+                name: mcp_readers_group.name.clone(),
+                description: mcp_readers_group.description.clone(),
+                member_user_ids: vec![dev.id.clone()],
+                mcp_mode: TeamMcpMode::Disabled,
+            },
+        )
+        .expect("disable group mcp");
+    assert!(
+        runtime.iam.resolve_mcp_token(&issued.raw_token).expect("resolve").is_none(),
+        "token must stop authenticating immediately when MCP permission is revoked"
+    );
+
+    // Audit chain remains valid and records `mcp:*` sources
+    let events = runtime.audit.query_events(&AuditQueryFilter::default()).expect("audit events");
+    assert!(events.items.iter().all(|e| e.source.starts_with("mcp:")));
+    assert!(runtime.audit.verify_hash_chain(None).expect("verify").valid);
 }

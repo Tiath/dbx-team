@@ -421,6 +421,7 @@ impl TeamAuditStore {
             .map_err(|e| format!("Audit gateway write failed (fail-closed): {e}"))?;
             Ok(())
         })?;
+        crate::team::principal::mark_mcp_audit_recorded();
 
         Ok(AuditTicket { ticket_id, ts_start_ms, start, redacted_statement, statement_truncated, statement_hash })
     }
@@ -524,7 +525,9 @@ impl TeamAuditStore {
                 start.execution_id.as_deref(),
             )?;
             tx.commit().map_err(|e| format!("Audit gateway write failed (fail-closed): {e}"))
-        })
+        })?;
+        crate::team::principal::mark_mcp_audit_recorded();
+        Ok(())
     }
 
     /// Convenience helper for authentication and IAM management audit events.
@@ -903,6 +906,7 @@ pub fn anonymous_principal(username_attempt: &str, client_ip: Option<String>, us
         client_ip,
         user_agent,
         is_system: false,
+        mcp_mode: None,
     }
 }
 

@@ -20,12 +20,13 @@ pub use classifier::{
 };
 pub use iam::{
     AuthFailure, ConnectionGrant, CreateTeamUserInput, DatabaseScopedPerm, EffectiveConnectionAccess, GrantSubjectType,
-    SaveConnectionGrantInput, SaveTeamGroupInput, TeamGroup, TeamIamStore, TeamSessionInfo, TeamUser,
-    UpdateTeamUserInput,
+    IssuedTeamMcpToken, SaveConnectionGrantInput, SaveTeamGroupInput, TeamGroup, TeamIamStore, TeamMcpTokenInfo,
+    TeamSessionInfo, TeamUser, UpdateTeamUserInput,
 };
 pub use principal::{
-    current_principal, inherit_current_principal, is_sql_audit_active, with_principal, with_sql_audit_active,
-    with_system_principal, OperationPerm, PermSet, Principal, TeamRole,
+    current_principal, inherit_current_principal, is_sql_audit_active, mark_mcp_audit_recorded, with_mcp_audit_capture,
+    with_principal, with_sql_audit_active, with_system_principal, OperationPerm, PermSet, Principal, TeamMcpMode,
+    TeamRole,
 };
 pub use runtime::{
     backend_error_audit_text, base_connection_id, canonical_team_db_type, lookup_connection_config, team_audit_op,

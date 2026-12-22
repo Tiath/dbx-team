@@ -262,8 +262,11 @@ pub async fn load_web_capabilities(State(state): State<Arc<WebState>>) -> Json<W
 pub async fn load_web_mcp_http_status(State(state): State<Arc<WebState>>) -> impl IntoResponse {
     let endpoint_path =
         if state.public_base_path == "/" { "/mcp".to_string() } else { format!("{}/mcp", state.public_base_path) };
-    let management_available =
-        !state.password_disabled && state.password_hash.read().await.is_some() && !state.demo_mode;
+    let management_available = if state.is_team_mode() {
+        !state.demo_mode && dbx_core::team::current_principal().is_some_and(|p| p.role.is_admin())
+    } else {
+        !state.password_disabled && state.password_hash.read().await.is_some() && !state.demo_mode
+    };
     let mut status = state.web_mcp.status(endpoint_path, management_available);
     if state.demo_mode {
         status.enabled = false;
@@ -277,7 +280,20 @@ pub async fn save_web_mcp_http_settings(
     Json(request): Json<UpdateWebMcpRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     ensure_web_mcp_management_allowed(&state, &headers).await?;
+    let enabled = request.enabled;
+    let hosts_summary = request.allowed_hosts.join(",");
     state.web_mcp.update(&state.app.storage, request).await.map_err(AppError::bad_request)?;
+    if let (Some(team), Some(actor)) = (state.app.team_runtime(), dbx_core::team::current_principal()) {
+        let _ = team.audit.record_management_event(
+            &actor,
+            dbx_core::team::AuditCategory::Management,
+            "IAM:UPDATE_MCP_HTTP_SETTINGS",
+            &format!("Updated Team MCP HTTP endpoint (enabled={enabled}, allowed_hosts=[{hosts_summary}])"),
+            dbx_core::team::AuditDecision::Allowed,
+            dbx_core::team::AuditStatus::Ok,
+            None,
+        );
+    }
     let endpoint_path =
         if state.public_base_path == "/" { "/mcp".to_string() } else { format!("{}/mcp", state.public_base_path) };
     Ok(web_mcp_status_response(state.web_mcp.status(endpoint_path, true)))
@@ -299,7 +315,15 @@ fn web_mcp_status_response(status: WebMcpHttpStatus) -> impl IntoResponse {
 }
 
 async fn ensure_web_mcp_management_allowed(state: &WebState, headers: &HeaderMap) -> Result<(), AppError> {
-    if state.demo_mode || state.password_disabled || state.password_hash.read().await.is_none() {
+    if state.demo_mode {
+        return Err(AppError::forbidden("Web MCP management is unavailable in demo mode"));
+    }
+    if let Some(team) = state.app.team_runtime() {
+        let actor = team.require_principal().map_err(AppError::unauthorized)?;
+        if !actor.role.is_admin() {
+            return Err(AppError::forbidden("Administrator role required"));
+        }
+    } else if state.password_disabled || state.password_hash.read().await.is_none() {
         return Err(AppError::forbidden("Web MCP management requires password-protected DBX Web"));
     }
     if headers.get("x-dbx-mcp-settings").and_then(|value| value.to_str().ok()) != Some("1") {
