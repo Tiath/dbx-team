@@ -559,6 +559,8 @@ mod tests {
 
         let orders_db_path = dir.path().join("orders.sqlite");
         let secret_db_path = dir.path().join("secret.sqlite");
+        dbx_core::db::sqlite::connect_path_create_if_missing(orders_db_path.to_str().unwrap()).await.unwrap();
+        dbx_core::db::sqlite::connect_path_create_if_missing(secret_db_path.to_str().unwrap()).await.unwrap();
         let orders_cfg: dbx_core::models::connection::ConnectionConfig = serde_json::from_value(serde_json::json!({
             "id": "sqlite-orders",
             "name": "Orders SQLite",
@@ -567,7 +569,7 @@ mod tests {
             "port": 0,
             "username": "",
             "password": "",
-            "database": orders_db_path.to_string_lossy()
+            "database": "main"
         }))
         .unwrap();
         let secret_cfg: dbx_core::models::connection::ConnectionConfig = serde_json::from_value(serde_json::json!({
@@ -578,7 +580,7 @@ mod tests {
             "port": 0,
             "username": "",
             "password": "",
-            "database": secret_db_path.to_string_lossy()
+            "database": "main"
         }))
         .unwrap();
         app_state.storage.save_connections(&[orders_cfg.clone(), secret_cfg.clone()]).await.unwrap();
@@ -593,7 +595,7 @@ mod tests {
             dbx_core::query::execute_sql_statement_with_options(
                 &app_state,
                 "sqlite-orders",
-                "",
+                "main",
                 "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)",
                 None,
                 None,
@@ -604,7 +606,7 @@ mod tests {
             dbx_core::query::execute_sql_statement_with_options(
                 &app_state,
                 "sqlite-orders",
-                "",
+                "main",
                 "INSERT INTO items (id, name) VALUES (1, 'widget')",
                 None,
                 None,
@@ -615,7 +617,7 @@ mod tests {
             dbx_core::query::execute_sql_statement_with_options(
                 &app_state,
                 "sqlite-secret",
-                "",
+                "main",
                 "CREATE TABLE secrets (id INTEGER PRIMARY KEY, token TEXT)",
                 None,
                 None,
