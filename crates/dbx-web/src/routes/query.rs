@@ -848,7 +848,11 @@ pub async fn cancel_query(
             return Json(serde_json::json!({ "cancelled": false }));
         }
     }
-    let cancelled = state.app.running_queries.cancel(&req.execution_id);
+    let mut cancelled = state.app.running_queries.cancel(&req.execution_id);
+    if !cancelled && state.team_cluster().is_some() {
+        crate::team::cluster_web::broadcast_query_cancel(&state, &req.execution_id).await;
+        cancelled = true;
+    }
     Json(serde_json::json!({ "cancelled": cancelled }))
 }
 
@@ -940,19 +944,21 @@ pub async fn prepare_large_value_download(
     if let Some(team) = state.app.team_runtime() {
         team.claim_handle("export", &download_id);
     }
-    state.export_files.write().await.insert(
-        download_id.clone(),
-        crate::state::WebExportFile {
-            file_path: path.to_string_lossy().into_owned(),
-            download_filename: req.file_name,
-            format: "lob".to_string(),
-        },
-    );
+    state
+        .register_ready_export_file(
+            &download_id,
+            crate::state::WebExportFile {
+                file_path: path.to_string_lossy().into_owned(),
+                download_filename: req.file_name,
+                format: "lob".to_string(),
+            },
+        )
+        .await;
     let cleanup_state = state.clone();
     let cleanup_id = download_id.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-        if let Some(file) = cleanup_state.export_files.write().await.remove(&cleanup_id) {
+        if let Some(file) = cleanup_state.remove_export_file(&cleanup_id).await {
             let _ = tokio::fs::remove_file(file.file_path).await;
         }
     });
@@ -965,14 +971,11 @@ pub async fn download_large_value(
 ) -> Result<axum::response::Response, AppError> {
     if let Some(team) = state.app.team_runtime() {
         team.verify_handle_owner("export", &id).map_err(AppError::forbidden)?;
+    }
+    let file = state.take_export_file_for_stream(&id, "LOB download expired").await.map_err(AppError::from)?;
+    if let Some(team) = state.app.team_runtime() {
         team.release_handle("export", &id);
     }
-    let file = state
-        .export_files
-        .write()
-        .await
-        .remove(&id)
-        .ok_or_else(|| AppError::from("LOB download expired".to_string()))?;
     super::mongodb_import_export::export_file_response(file).await
 }
 
@@ -1008,19 +1011,21 @@ pub async fn prepare_snapshot_export(
     if let Some(team) = state.app.team_runtime() {
         team.claim_handle("export", &download_id);
     }
-    state.export_files.write().await.insert(
-        download_id.clone(),
-        crate::state::WebExportFile {
-            file_path: path.to_string_lossy().into_owned(),
-            download_filename: req.file_name,
-            format,
-        },
-    );
+    state
+        .register_ready_export_file(
+            &download_id,
+            crate::state::WebExportFile {
+                file_path: path.to_string_lossy().into_owned(),
+                download_filename: req.file_name,
+                format,
+            },
+        )
+        .await;
     let cleanup_state = state.clone();
     let cleanup_id = download_id.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-        if let Some(file) = cleanup_state.export_files.write().await.remove(&cleanup_id) {
+        if let Some(file) = cleanup_state.remove_export_file(&cleanup_id).await {
             let _ = tokio::fs::remove_file(file.file_path).await;
         }
     });

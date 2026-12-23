@@ -75,6 +75,112 @@ impl WebState {
         self.app.team_runtime().is_some()
     }
 
+    pub fn team_cluster(&self) -> Option<Arc<dbx_core::team::TeamClusterCoordinator>> {
+        self.app.team_runtime().and_then(|t| t.cluster.clone())
+    }
+
+    pub fn has_cluster_object_store(&self) -> bool {
+        self.app.team_runtime().is_some_and(|t| t.cluster.is_some() && t.object_store.is_some())
+    }
+
+    /// Register an already-written export file locally and upload it to S3/MinIO when cluster object storage is active.
+    pub async fn register_ready_export_file(&self, export_id: &str, file: WebExportFile) {
+        if let Some(cluster) = self.team_cluster() {
+            let owner = dbx_core::team::current_principal().map(|p| p.user_id.clone());
+            if let Err(err) = cluster
+                .publish_export_artifact(
+                    export_id,
+                    std::path::Path::new(&file.file_path),
+                    &file.download_filename,
+                    &file.format,
+                    owner.as_deref(),
+                )
+                .await
+            {
+                log::warn!("[team-cluster] Failed to upload ready export artifact '{export_id}' to S3/MinIO: {err}");
+            }
+        }
+        self.export_files.write().await.insert(export_id.to_string(), file);
+    }
+
+    /// Upload an in-place completed export file (already registered in `export_files`) to S3/MinIO before firing terminal SSE.
+    pub async fn publish_existing_export_file(&self, export_id: &str) {
+        let Some(cluster) = self.team_cluster() else {
+            return;
+        };
+        let Some(file) = self.export_files.read().await.get(export_id).cloned() else {
+            return;
+        };
+        let owner = dbx_core::team::current_principal().map(|p| p.user_id.clone());
+        if let Err(err) = cluster
+            .publish_export_artifact(
+                export_id,
+                std::path::Path::new(&file.file_path),
+                &file.download_filename,
+                &file.format,
+                owner.as_deref(),
+            )
+            .await
+        {
+            log::warn!("[team-cluster] Failed to upload completed export artifact '{export_id}' to S3/MinIO: {err}");
+        }
+    }
+
+    /// Remove an export file from both local state and cluster S3/MinIO registry.
+    pub async fn remove_export_file(&self, export_id: &str) -> Option<WebExportFile> {
+        let local = self.export_files.write().await.remove(export_id);
+        if let Some(cluster) = self.team_cluster() {
+            cluster.remove_export_artifact(export_id).await;
+        }
+        local
+    }
+
+    /// Consume an export file's bytes from local disk (fast path) or peer S3/MinIO storage (cross-Pod path).
+    pub async fn take_export_file_bytes(
+        &self,
+        export_id: &str,
+        not_found_msg: &str,
+    ) -> Result<(String, String, Vec<u8>), String> {
+        if let Some(export_file) = self.export_files.write().await.remove(export_id) {
+            if let Some(cluster) = self.team_cluster() {
+                cluster.remove_export_artifact(export_id).await;
+            }
+            let data = tokio::fs::read(&export_file.file_path).await.map_err(|e| e.to_string())?;
+            let _ = tokio::fs::remove_file(&export_file.file_path).await;
+            return Ok((export_file.download_filename, export_file.format, data));
+        }
+        if let Some(cluster) = self.team_cluster() {
+            if let Some(found) = cluster.consume_export_artifact(export_id).await? {
+                return Ok(found);
+            }
+        }
+        Err(not_found_msg.to_string())
+    }
+
+    /// Consume an export file as a `WebExportFile` path (materializing a temp file from S3/MinIO if produced on a peer Pod).
+    pub async fn take_export_file_for_stream(
+        &self,
+        export_id: &str,
+        not_found_msg: &str,
+    ) -> Result<WebExportFile, String> {
+        if let Some(export_file) = self.export_files.write().await.remove(export_id) {
+            if let Some(cluster) = self.team_cluster() {
+                cluster.remove_export_artifact(export_id).await;
+            }
+            return Ok(export_file);
+        }
+        if let Some(cluster) = self.team_cluster() {
+            if let Some((download_filename, format, bytes)) = cluster.consume_export_artifact(export_id).await? {
+                let tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+                let (mut file, path) = tmp.keep().map_err(|e| e.to_string())?;
+                use std::io::Write as _;
+                file.write_all(&bytes).map_err(|e| e.to_string())?;
+                return Ok(WebExportFile { file_path: path.to_string_lossy().into_owned(), download_filename, format });
+            }
+        }
+        Err(not_found_msg.to_string())
+    }
+
     pub fn effective_password_viewer_enabled(&self) -> bool {
         if self.is_team_mode() {
             let is_admin = dbx_core::team::current_principal().is_some_and(|p| p.role.is_admin());

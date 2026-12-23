@@ -1,10 +1,15 @@
 // Copyright 2026 Tiath — DBX Team Edition
 // SPDX-License-Identifier: Apache-2.0
 pub mod audit;
+mod audit_pg;
 pub mod classifier;
+pub mod cluster;
 pub mod iam;
+mod iam_pg;
+pub mod object_store;
 pub mod principal;
 pub mod runtime;
+pub mod storage_sync;
 
 #[cfg(test)]
 mod tests;
@@ -18,11 +23,16 @@ pub use classifier::{
     classify_mongo_aggregate, classify_mongo_run_command, classify_redis_command, classify_sql,
     redact_sensitive_statement, ClassifiedOperation,
 };
+pub use cluster::{
+    ClusterConfig, ClusterEvent, ClusterExportArtifact, ClusterPgBridge, TeamClusterCoordinator,
+    BACKUP_LEADER_LEASE_KEY, CLUSTER_NOTIFY_CHANNEL, DEFAULT_POD_LEASE_TTL_MS,
+};
 pub use iam::{
     AuthFailure, ConnectionGrant, CreateTeamUserInput, DatabaseScopedPerm, EffectiveConnectionAccess, GrantSubjectType,
     IssuedTeamMcpToken, SaveConnectionGrantInput, SaveTeamGroupInput, TeamGroup, TeamIamStore, TeamMcpTokenInfo,
     TeamSessionInfo, TeamUser, UpdateTeamUserInput,
 };
+pub use object_store::{ClusterObjectStore, ClusterS3Settings};
 pub use principal::{
     current_principal, inherit_current_principal, is_sql_audit_active, mark_mcp_audit_recorded, with_mcp_audit_capture,
     with_principal, with_sql_audit_active, with_system_principal, OperationPerm, PermSet, Principal, TeamMcpMode,
@@ -34,6 +44,7 @@ pub use runtime::{
     team_begin_sql, team_begin_sql_batch, team_check_sql_permission_only, team_finish_batch_tickets, team_finish_ok,
     team_finish_result, TeamRuntime, TeamRuntimeConfig,
 };
+pub use storage_sync::{StoragePullReport, StorageReplicator, REPLICATED_STORAGE_TABLES};
 
 pub fn gunzip_bytes(data: &[u8]) -> std::io::Result<Vec<u8>> {
     use std::io::Read;

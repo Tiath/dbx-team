@@ -515,8 +515,8 @@ pub async fn start_export(
 
         match result {
             Ok(_) => {
-                // The download must exist before a terminal event can reach the browser.
-                state_clone.export_files.write().await.insert(req.export_id.clone(), export_file);
+                // The download must exist (locally and in cluster S3/MinIO) before a terminal event reaches the browser.
+                state_clone.register_ready_export_file(&req.export_id, export_file).await;
             }
             Err(error) => {
                 let _ = tokio::fs::remove_file(&req.file_path).await;
@@ -564,6 +564,7 @@ pub async fn cancel_export(
         }
     }
     transfer::set_cancelled(&req.export_id).await;
+    crate::team::cluster_web::broadcast_export_cancel(&state, &req.export_id, None).await;
     Json(serde_json::json!({ "cancelled": true }))
 }
 
@@ -573,14 +574,12 @@ pub async fn export_download(
 ) -> Result<Response, AppError> {
     if let Some(team) = state.app.team_runtime() {
         team.verify_handle_owner("export", &export_id).map_err(AppError::forbidden)?;
+    }
+    let export_file =
+        state.take_export_file_for_stream(&export_id, "Export file not found").await.map_err(AppError::from)?;
+    if let Some(team) = state.app.team_runtime() {
         team.release_handle("export", &export_id);
     }
-    let export_file = state
-        .export_files
-        .write()
-        .await
-        .remove(&export_id)
-        .ok_or_else(|| AppError::from("Export file not found".to_string()))?;
     export_file_response(export_file).await
 }
 

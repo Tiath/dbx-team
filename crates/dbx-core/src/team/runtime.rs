@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,8 +17,11 @@ use super::classifier::{
     classify_mongo_aggregate, classify_mongo_run_command, classify_redis_command, classify_sql,
     extract_redis_select_db, ClassifiedOperation,
 };
+use super::cluster::{ClusterConfig, TeamClusterCoordinator};
 use super::iam::{EffectiveConnectionAccess, TeamIamStore};
+use super::object_store::ClusterObjectStore;
 use super::principal::{current_principal, is_sql_audit_active, OperationPerm, Principal, TeamMcpMode, TeamRole};
+use super::storage_sync::StorageReplicator;
 
 const HANDLE_TTL_SECS: i64 = 24 * 3600;
 const MAX_TRACKED_HANDLES: usize = 32_768;
@@ -28,10 +32,16 @@ pub struct TeamRuntimeConfig {
     pub audit_metadata: bool,
     pub session_ttl_secs: i64,
     pub session_idle_secs: i64,
+    pub cluster: Option<ClusterConfig>,
+    pub object_store: Option<ClusterObjectStore>,
 }
 
 impl TeamRuntimeConfig {
     pub fn from_data_dir(data_dir: &Path) -> Self {
+        Self::from_data_dir_checked(data_dir).unwrap_or_else(|err| panic!("Invalid team runtime configuration: {err}"))
+    }
+
+    pub fn from_data_dir_checked(data_dir: &Path) -> Result<Self, String> {
         let audit_dir =
             std::env::var_os("DBX_AUDIT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| data_dir.to_path_buf());
         let audit_metadata =
@@ -48,37 +58,92 @@ impl TeamRuntimeConfig {
             .filter(|&m| m > 0)
             .map(|m| m * 60)
             .unwrap_or(60 * 60);
-        Self {
+        let cluster = ClusterConfig::from_env()?;
+        if let Some(ref cluster_cfg) = cluster {
+            cluster_cfg.validate_secret_key_for_cluster(data_dir)?;
+        }
+        let object_store = ClusterObjectStore::from_env()?;
+        Ok(Self {
             iam_db_path: data_dir.join("team.db"),
             audit_db_path: audit_dir.join("audit.db"),
             audit_metadata,
             session_ttl_secs,
             session_idle_secs,
-        }
+            cluster,
+            object_store,
+        })
     }
 }
 
 pub struct TeamRuntime {
     pub iam: Arc<TeamIamStore>,
     pub audit: Arc<TeamAuditStore>,
+    pub cluster: Option<Arc<TeamClusterCoordinator>>,
+    pub storage_sync: Option<Arc<StorageReplicator>>,
+    pub object_store: Option<ClusterObjectStore>,
     pub audit_metadata: bool,
     pub session_ttl_secs: i64,
     pub session_idle_secs: i64,
+    draining: AtomicBool,
     handle_owners: Mutex<HashMap<String, (String, i64)>>,
 }
 
 impl TeamRuntime {
     pub async fn open(cfg: TeamRuntimeConfig) -> Result<Self, String> {
+        let object_store = cfg.object_store.clone();
+        if let Some(cluster_cfg) = cfg.cluster {
+            let coordinator = TeamClusterCoordinator::open(cluster_cfg, object_store.clone()).await?;
+            let iam = Arc::new(TeamIamStore::open_postgres(coordinator.pg.clone()).await?);
+            let audit = Arc::new(
+                TeamAuditStore::open_postgres(
+                    coordinator.pg.clone(),
+                    coordinator.pod_id.clone(),
+                    coordinator.pod_prefix.clone(),
+                    coordinator.lease_ttl_ms,
+                )
+                .await?,
+            );
+            let storage_sync = StorageReplicator::open(coordinator.pg.clone(), coordinator.pod_id.clone()).await?;
+            return Ok(Self {
+                iam,
+                audit,
+                cluster: Some(coordinator),
+                storage_sync: Some(storage_sync),
+                object_store,
+                audit_metadata: cfg.audit_metadata,
+                session_ttl_secs: cfg.session_ttl_secs,
+                session_idle_secs: cfg.session_idle_secs,
+                draining: AtomicBool::new(false),
+                handle_owners: Mutex::new(HashMap::new()),
+            });
+        }
+
         let iam = Arc::new(TeamIamStore::open(&cfg.iam_db_path).await?);
         let audit = Arc::new(TeamAuditStore::open(&cfg.audit_db_path).await?);
         Ok(Self {
             iam,
             audit,
+            cluster: None,
+            storage_sync: None,
+            object_store,
             audit_metadata: cfg.audit_metadata,
             session_ttl_secs: cfg.session_ttl_secs,
             session_idle_secs: cfg.session_idle_secs,
+            draining: AtomicBool::new(false),
             handle_owners: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn is_cluster_mode(&self) -> bool {
+        self.cluster.is_some()
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    pub fn set_draining(&self, draining: bool) {
+        self.draining.store(draining, Ordering::Release);
     }
 
     pub fn require_principal(&self) -> Result<Arc<Principal>, String> {
@@ -92,8 +157,11 @@ impl TeamRuntime {
         let Some(principal) = current_principal() else {
             return;
         };
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         let key = format!("{kind}:{handle_id}");
+        if let Some(ref cluster) = self.cluster {
+            cluster.claim_handle(&key, &principal.user_id);
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         if let Ok(mut map) = self.handle_owners.lock() {
             if map.len() >= MAX_TRACKED_HANDLES {
                 map.retain(|_, (_, ts)| now.saturating_sub(*ts) < HANDLE_TTL_SECS);
@@ -108,23 +176,30 @@ impl TeamRuntime {
             return Ok(());
         }
         let key = format!("{kind}:{handle_id}");
-        let owner_matches = self
+        let local_matches = self
             .handle_owners
             .lock()
             .ok()
             .and_then(|map| map.get(&key).map(|(owner, _)| owner == &principal.user_id))
             .unwrap_or(false);
-        if owner_matches {
-            Ok(())
-        } else {
-            Err("Resource not found or not owned by current user".to_string())
+        if local_matches {
+            return Ok(());
         }
+        if let Some(ref cluster) = self.cluster {
+            if cluster.verify_handle_owner(&key, &principal.user_id) {
+                return Ok(());
+            }
+        }
+        Err("Resource not found or not owned by current user".to_string())
     }
 
     pub fn release_handle(&self, kind: &str, handle_id: &str) {
         let key = format!("{kind}:{handle_id}");
         if let Ok(mut map) = self.handle_owners.lock() {
             map.remove(&key);
+        }
+        if let Some(ref cluster) = self.cluster {
+            cluster.release_handle(&key);
         }
     }
 

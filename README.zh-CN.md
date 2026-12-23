@@ -198,6 +198,31 @@ cd dbx-team-v0.6.84-team.2-linux-x86_64
 DBX_ADMIN_PASSWORD='ChangeMe-StrongPassword!' ./dbx-team
 ```
 
+### 方式三：企业级 Kubernetes 多副本高可用集群部署（Helm，`PostgreSQL` + `S3 / MinIO`）
+
+DBX Team Edition 原生支持**双模存储架构**：未配置 `DBX_CLUSTER_DATABASE_URL` 时保持零外部依赖的单二进制 / 单容器 SQLite 模式；配置 `DBX_CLUSTER_DATABASE_URL` 与 `DBX_S3_*` 后自动切换为 **L2 多副本双活/多活集群模式**：
+
+- **强一致 IAM 与全局串行审计哈希链**：用户、权限矩阵、登录会话、个人 MCP Token、登录验证码及 `audit_chain_head FOR UPDATE` 防篡改 SHA-256 哈希链统一存储在高可用 PostgreSQL 中，Pod 级租约隔离 `audit_inflight` 崩溃恢复，杜绝多副本哈希链分叉或重启误杀。
+- **跨 Pod 配置实时同步与连接池热驱逐**：基于行级增量复制 + PostgreSQL `LISTEN / NOTIFY` 事件总线，任一副本修改连接配置、加密凭据或全局 MCP 策略后，其余副本毫秒级同步并自动重建连接池（所有副本通过 K8s `Secret` 共享同一个 `DBX_SECRET_KEY`）。
+- **S3 / MinIO 跨节点导出与主备定时备份**：数据导出产物与定时备份归档自动持久化至 S3 / MinIO，定时备份通过 PostgreSQL 分布式租约（兼容 PgBouncer 事务池模式）自动选主与故障接管。
+- **云原生探针与零损滚动升级**：内置 `/healthz`（存活）与 `/readyz`（Fail-Closed 就绪探针 + `SIGTERM` 优雅摘流排空），配合 Helm Chart（[`deploy/helm/dbx-team`](deploy/helm/dbx-team)）开箱支持 Ingress Cookie 会话亲和与 `/mcp` 请求头一致性哈希。
+
+```bash
+helm upgrade --install dbx-team ./deploy/helm/dbx-team \
+  --namespace dbx-system --create-namespace \
+  --set replicaCount=2 \
+  --set auth.secretKey="ReplaceWith-32Char-ClusterMasterSecretKey!" \
+  --set auth.adminPassword="ChangeMe-StrongPassword!" \
+  --set cluster.databaseUrl="postgres://dbx_team:StrongPass@pg-rw.db.svc:5432/dbx_team" \
+  --set s3.endpoint="http://minio.minio.svc:9000" \
+  --set s3.bucket="dbx-team" \
+  --set s3.accessKeyId="minioadmin" \
+  --set s3.secretAccessKey="minioadmin-secret" \
+  --set ingress.host="dbx.example.com"
+```
+
+> 也可使用 [`deploy/docker-compose.team-ha.yml`](deploy/docker-compose.team-ha.yml) 在单机一键拉起 `PostgreSQL 16 + MinIO + 双副本 dbx-team` 验证集群高可用拓扑。
+
 ---
 
 ## 团队 MCP 网关接入指南（Claude Code / Cursor / VS Code）
@@ -247,6 +272,16 @@ DBX Team Edition 内置原生 Streamable HTTP MCP 服务端点（`/mcp`），让
 | `DBX_WEB_MCP_ALLOWED_HOSTS` | 空 | 当 `DBX_WEB_MCP_ENABLED=1` 时必填，允许访问 `/mcp` 的 `Host` 白名单（逗号分隔，如 `dbx.example.com,127.0.0.1:4224`） |
 | `DBX_WEB_MCP_ALLOWED_ORIGINS` | 空 | 可选允许跨域访问 `/mcp` 的浏览器 `Origin` 白名单（逗号分隔） |
 | `DBX_TEAM_UPDATE_REPO` | `Tiath/dbx-team` | 管理员在线检查更新时查询的 GitHub Release 仓库 |
+| `DBX_CLUSTER_DATABASE_URL` | 未设置（默认 SQLite 模式） | PostgreSQL 连接串；设置后自动开启 L2 多副本高可用集群模式（如 `postgres://user:pass@host:5432/db`） |
+| `DBX_SECRET_KEY` | 单机模式自动生成密钥文件 | **集群模式必填**：所有 Pod 共享的主加密密钥，用于统一加解密数据库连接凭据（`dbxenc1...`） |
+| `DBX_POD_ID` | `$HOSTNAME` | 当前 Pod 节点标识前缀，用于分布式选主租约、跨节点事件总线与 `audit_inflight` 崩溃恢复隔离 |
+| `DBX_S3_ENDPOINT` | 空（默认 AWS S3） | S3 兼容对象存储端点（例如 K8s 内网 MinIO：`http://minio.minio.svc:9000`） |
+| `DBX_S3_BUCKET` | 空 | 存放跨 Pod 导出文件与定时数据库备份归档的 S3 / MinIO Bucket 名称 |
+| `DBX_S3_ACCESS_KEY_ID` | 空 | S3 / MinIO Access Key（同时支持 `DBX_S3_ACCESS_KEY_ID_FILE`） |
+| `DBX_S3_SECRET_ACCESS_KEY` | 空 | S3 / MinIO Secret Key（同时支持 `DBX_S3_SECRET_ACCESS_KEY_FILE`） |
+| `DBX_S3_FORCE_PATH_STYLE` | 自定义 Endpoint 时默认 `1` | 启用 Path-Style 访问模式（`endpoint/bucket/key`，自建 MinIO 推荐开启） |
+| `DBX_SHUTDOWN_TIMEOUT_SECS` | `30`（Team 模式） | 收到 `SIGTERM` 后等待在途查询与审计落库排空的最长秒数 |
+| `DBX_READINESS_DRAIN_DELAY_MS` | `2000`（Cluster 模式） | 停机前 `/readyz` 切换为 `503` 的流量摘除等待毫秒数，确保滚动升级零 `502` |
 
 ---
 

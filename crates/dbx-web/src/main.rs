@@ -193,7 +193,13 @@ async fn migration_gate(
     let allowed = suffix.is_some_and(|path| {
         matches!(
             path,
-            "migration/status" | "migration/start" | "migration/retry" | "migration/cleanup-backups" | "ping"
+            "migration/status"
+                | "migration/start"
+                | "migration/retry"
+                | "migration/cleanup-backups"
+                | "ping"
+                | "healthz"
+                | "readyz"
         ) || path.starts_with("auth/")
     });
     if !allowed && !state.migration_ready.load(Ordering::Acquire) {
@@ -632,10 +638,22 @@ async fn serve() -> Result<(), String> {
 
     let app_state = {
         let db_path = data_dir.join("dbx.db");
+        let cluster_env_enabled = std::env::var_os("DBX_CLUSTER_DATABASE_URL").is_some()
+            || std::env::var_os("DBX_CLUSTER_DATABASE_URL_FILE").is_some()
+            || std::env::var_os("DBX_PG_URL").is_some()
+            || std::env::var_os("DBX_PG_URL_FILE").is_some();
+        let allow_ephemeral_key = std::env::var("DBX_CLUSTER_ALLOW_EPHEMERAL_SECRET_KEY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let secret_policy = if cluster_env_enabled && !allow_ephemeral_key {
+            SecretKeyPolicy::ExternalOnly
+        } else {
+            SecretKeyPolicy::ManagedDataDir
+        };
         let storage = Storage::open_unmigrated(&db_path)
             .await
             .expect("Failed to open storage")
-            .with_secret_key_policy(SecretKeyPolicy::ManagedDataDir);
+            .with_secret_key_policy(secret_policy);
 
         // Initialize core dialect registry and load external plugin dialects
         register_core_dialects();
@@ -756,6 +774,12 @@ async fn serve() -> Result<(), String> {
         web_mcp,
     });
 
+    team::cluster_web::bootstrap_cluster_state(&web_state)
+        .await
+        .map_err(|e| format!("Failed to bootstrap cluster state: {e}"))?;
+    let cluster_stop = tokio_util::sync::CancellationToken::new();
+    team::cluster_web::start_cluster_subscriber(web_state.clone(), cluster_stop.clone());
+
     ssh_prompt::install_web_ssh_prompt_bridge(web_state.ssh_prompts.clone());
     routes::sql_file::start_sql_file_cleanup(&web_state);
     routes::connection::start_connection_idle_sweeper(&web_state);
@@ -770,6 +794,8 @@ async fn serve() -> Result<(), String> {
 
     // API routes
     let api = Router::new()
+        .route("/healthz", get(team::cluster_web::healthz))
+        .route("/readyz", get(team::cluster_web::readyz))
         .route("/migration/status", get(routes::migration::status))
         .route("/migration/start", post(routes::migration::start))
         .route("/migration/retry", post(routes::migration::retry))
@@ -1751,6 +1777,7 @@ async fn serve() -> Result<(), String> {
         api
     };
     let api = api
+        .layer(middleware::from_fn_with_state(web_state.clone(), team::cluster_web::cluster_storage_sync_middleware))
         .layer(middleware::from_fn_with_state(web_state.clone(), migration_gate))
         .layer(middleware::from_fn_with_state(web_state.clone(), demo::demo_mode_gate))
         .layer(middleware::from_fn_with_state(web_state.clone(), auth::auth_middleware))
@@ -1758,6 +1785,8 @@ async fn serve() -> Result<(), String> {
 
     // Build app
     let mut app = Router::new()
+        .route("/healthz", get(team::cluster_web::healthz).with_state(web_state.clone()))
+        .route("/readyz", get(team::cluster_web::readyz).with_state(web_state.clone()))
         .nest("/api", api)
         .layer(DefaultBodyLimit::max(web_body_limit_bytes()))
         .layer(CompressionLayer::new().compress_when(web_compression_predicate()))
@@ -1766,6 +1795,10 @@ async fn serve() -> Result<(), String> {
     let mcp_router = web_mcp_router(&web_state).map_err(web_mcp_startup_error)?;
     app = app.merge(
         mcp_router
+            .layer(middleware::from_fn_with_state(
+                web_state.clone(),
+                team::cluster_web::cluster_storage_sync_middleware,
+            ))
             .layer(middleware::from_fn_with_state(web_state.clone(), web_mcp_demo_gate))
             .layer(middleware::from_fn_with_state(web_state.clone(), migration_gate)),
     );
@@ -1842,7 +1875,23 @@ async fn serve() -> Result<(), String> {
 
     let listener = tokio::net::TcpListener::bind(addr).await.expect("Failed to bind address");
     let shutdown_state = web_state.app.clone();
+    let drain_web_state = web_state.clone();
+    let cluster_for_shutdown = web_state.team_cluster();
+    let default_shutdown_secs: u64 = if team_mode { 30 } else { 5 };
+    let shutdown_timeout_secs: u64 = std::env::var("DBX_SHUTDOWN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| (1..=300).contains(&s))
+        .unwrap_or(default_shutdown_secs);
+    let default_drain_delay_ms: u64 = if cluster_for_shutdown.is_some() { 2000 } else { 0 };
+    let drain_delay_ms: u64 = std::env::var("DBX_READINESS_DRAIN_DELAY_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms <= 30_000)
+        .unwrap_or(default_drain_delay_ms);
+
     let server_shutdown_trigger = server_shutdown.clone();
+    let cluster_stop_trigger = cluster_stop.clone();
     tokio::spawn(async move {
         #[cfg(unix)]
         {
@@ -1882,7 +1931,15 @@ async fn serve() -> Result<(), String> {
                 tracing::info!("Shutdown signal received (Ctrl+C)");
             }
         }
+        team::cluster_web::mark_server_draining(&drain_web_state);
+        if drain_delay_ms > 0 {
+            tracing::info!(
+                "Readiness probe switched to 503 draining; waiting {drain_delay_ms}ms for endpoint propagation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(drain_delay_ms)).await;
+        }
         backup_stop.cancel();
+        cluster_stop_trigger.cancel();
         server_shutdown_trigger.cancel();
     });
 
@@ -1891,7 +1948,7 @@ async fn serve() -> Result<(), String> {
         shutdown_wait.cancelled().await;
     });
 
-    // If graceful shutdown of HTTP connections takes longer than 5 seconds, abort to ensure prompt termination on Ctrl+C.
+    // Drain in-flight HTTP/SQL requests within `shutdown_timeout_secs`.
     // Non-zero exit codes keep systemd's Restart=on-failure meaningful: a serve error or an
     // undrained backup worker must not look like a clean stop.
     let mut exit_code = 0i32;
@@ -1904,14 +1961,18 @@ async fn serve() -> Result<(), String> {
         }
         _ = async {
             server_shutdown.cancelled().await;
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(shutdown_timeout_secs)).await;
         } => {
-            tracing::warn!("Graceful HTTP shutdown timed out after 5s; proceeding with teardown");
+            tracing::warn!("Graceful HTTP shutdown timed out after {shutdown_timeout_secs}s; proceeding with teardown");
         }
     }
-    if tokio::time::timeout(std::time::Duration::from_secs(5), backup_worker).await.is_err() {
-        tracing::warn!("Scheduled backup worker did not drain within 5s; exiting with failure status");
+    if tokio::time::timeout(std::time::Duration::from_secs(shutdown_timeout_secs.min(15)), backup_worker).await.is_err()
+    {
+        tracing::warn!("Scheduled backup worker did not drain within timeout; exiting with failure status");
         exit_code = 1;
+    }
+    if let Some(cluster) = cluster_for_shutdown {
+        let _ = cluster.unregister_pod().await;
     }
     shutdown_state.shutdown(std::time::Duration::from_secs(3)).await;
     std::process::exit(exit_code);

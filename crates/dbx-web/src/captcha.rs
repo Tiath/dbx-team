@@ -108,6 +108,13 @@ impl CaptchaStore {
     /// Issue a challenge. Returns `(id, png_bytes)`; the expected answer never
     /// leaves the server.
     pub fn issue(&self) -> (String, Vec<u8>) {
+        let (id, _code, image) = self.issue_with_code();
+        (id, image)
+    }
+
+    /// Issue a challenge and return `(id, code, png_bytes)` so cluster deployments
+    /// can replicate the single-use challenge into shared PostgreSQL storage.
+    pub fn issue_with_code(&self) -> (String, String, Vec<u8>) {
         let mut entropy = [0u8; 32];
         if getrandom::fill(&mut entropy).is_err() {
             // A broken OS RNG must not lock the administrator out of the app;
@@ -142,8 +149,8 @@ impl CaptchaStore {
                 pending.remove(&id);
             }
         }
-        pending.insert(id.clone(), Challenge { code, issued: now });
-        (id, image)
+        pending.insert(id.clone(), Challenge { code: code.clone(), issued: now });
+        (id, code, image)
     }
 
     /// Single-use verification. The challenge is consumed even when the answer

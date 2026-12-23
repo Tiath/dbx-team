@@ -224,6 +224,54 @@ impl S3Client {
         Ok((snapshot, summary))
     }
 
+    pub async fn put_object_bytes(
+        &self,
+        object_key: &str,
+        bytes: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> Result<(), String> {
+        let key = object_key.trim_matches('/');
+        if key.is_empty() {
+            return Err("S3 object key cannot be empty".to_string());
+        }
+        let response = self.send(Method::PUT, Some(key), bytes, content_type).await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(s3_error("S3 put_object", status, &response.text().await.unwrap_or_default()))
+    }
+
+    pub async fn get_object_bytes(&self, object_key: &str) -> Result<Option<Vec<u8>>, String> {
+        let key = object_key.trim_matches('/');
+        if key.is_empty() {
+            return Err("S3 object key cannot be empty".to_string());
+        }
+        let response = self.send(Method::GET, Some(key), Vec::new(), None).await?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(s3_error("S3 get_object", status, &response.text().await.unwrap_or_default()));
+        }
+        let bytes = response.bytes().await.map_err(|e| format!("Failed to read S3 object body: {e}"))?;
+        Ok(Some(bytes.to_vec()))
+    }
+
+    pub async fn delete_object(&self, object_key: &str) -> Result<(), String> {
+        let key = object_key.trim_matches('/');
+        if key.is_empty() {
+            return Ok(());
+        }
+        let response = self.send(Method::DELETE, Some(key), Vec::new(), None).await?;
+        let status = response.status();
+        if status.is_success() || status == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        Err(s3_error("S3 delete_object", status, &response.text().await.unwrap_or_default()))
+    }
+
     async fn send(
         &self,
         method: Method,

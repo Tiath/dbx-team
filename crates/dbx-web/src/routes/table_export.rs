@@ -107,17 +107,27 @@ pub async fn start_table_export(
     // Exports interleave async fetches with synchronous row formatting and
     // buffered disk writes; run them off the async workers (see spawn_export_task).
     dbx_core::export_runtime::spawn_export_task(async move {
+        let defer_s3_complete = state_clone.has_cluster_object_store();
+        let deferred_complete: Arc<std::sync::Mutex<Option<TableExportProgress>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let deferred_complete_cb = deferred_complete.clone();
         let result = table_export::export_table_data_core(&app, &req, |progress| {
             if matches!(progress.status, ExportStatus::Cancelled) {
                 cancelled_progress.store(true, Ordering::SeqCst);
             }
-            send_table_export_progress(&tx, &progress);
+            if defer_s3_complete && matches!(progress.status, ExportStatus::Done) {
+                if let Ok(mut slot) = deferred_complete_cb.lock() {
+                    *slot = Some(progress);
+                }
+            } else {
+                send_table_export_progress(&tx, &progress);
+            }
         })
         .await;
 
         if let Err(e) = result {
             let _ = tokio::fs::remove_file(&req.file_path).await;
-            state_clone.export_files.write().await.remove(&req.export_id);
+            state_clone.remove_export_file(&req.export_id).await;
             let progress = TableExportProgress {
                 export_id: req.export_id.clone(),
                 table_name: req.table_name.clone(),
@@ -129,7 +139,12 @@ pub async fn start_table_export(
             send_table_export_progress(&tx, &progress);
         } else if cancelled.load(Ordering::SeqCst) {
             let _ = tokio::fs::remove_file(&req.file_path).await;
-            state_clone.export_files.write().await.remove(&req.export_id);
+            state_clone.remove_export_file(&req.export_id).await;
+        } else {
+            state_clone.publish_existing_export_file(&req.export_id).await;
+            if let Some(done) = deferred_complete.lock().ok().and_then(|mut s| s.take()) {
+                send_table_export_progress(&tx, &done);
+            }
         }
 
         dbx_core::database_export::clear_export_cancelled(&req.export_id).await;
@@ -164,6 +179,7 @@ pub async fn cancel_table_export(
         }
     }
     dbx_core::database_export::set_export_cancelled(&req.export_id).await;
+    crate::team::cluster_web::broadcast_export_cancel(&state, &req.export_id, None).await;
     Json(serde_json::json!({ "cancelled": true }))
 }
 
@@ -173,33 +189,27 @@ pub async fn table_export_download(
 ) -> Result<Response, AppError> {
     if let Some(team) = state.app.team_runtime() {
         team.verify_handle_owner("export", &export_id).map_err(AppError::forbidden)?;
+    }
+    let (download_filename, format, data) =
+        state.take_export_file_bytes(&export_id, "Export file not found").await.map_err(AppError::from)?;
+    if let Some(team) = state.app.team_runtime() {
         team.release_handle("export", &export_id);
     }
-    let export_file = state
-        .export_files
-        .write()
-        .await
-        .remove(&export_id)
-        .ok_or_else(|| AppError::from("Export file not found".to_string()))?;
 
-    let data = tokio::fs::read(&export_file.file_path).await.map_err(|e| AppError::from(e.to_string()))?;
-    // Clean up temp file
-    let _ = tokio::fs::remove_file(&export_file.file_path).await;
-
-    let content_type = match export_file.format.as_str() {
+    let content_type = match format.as_str() {
         "csv" => "text/csv; charset=utf-8",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "json" => "application/json; charset=utf-8",
         "markdown" | "md" => "text/markdown; charset=utf-8",
         "sql" => "application/sql; charset=utf-8",
         "zip" => "application/zip",
-        format => return Err(AppError::from(format!("Unknown format: {format}"))),
+        other => return Err(AppError::from(format!("Unknown format: {other}"))),
     };
 
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_DISPOSITION, attachment_content_disposition(&export_file.download_filename))
+        .header(header::CONTENT_DISPOSITION, attachment_content_disposition(&download_filename))
         .body(Body::from(data))
         .map_err(|e| AppError::from(e.to_string()))
 }

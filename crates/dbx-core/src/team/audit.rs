@@ -16,7 +16,7 @@ use super::classifier::redact_sensitive_statement;
 use super::principal::{OperationPerm, Principal, TeamRole};
 
 const MAX_STATEMENT_BYTES: usize = 64 * 1024;
-const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+pub(crate) const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -214,7 +214,7 @@ pub struct AuditFacetsResponse {
     pub connections: Vec<AuditConnectionFacet>,
 }
 
-fn now_unix_ms() -> i64 {
+pub(crate) fn now_unix_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
@@ -231,7 +231,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn prepare_statement_for_audit(raw: &str) -> (String, bool, String) {
+pub(crate) fn prepare_statement_for_audit(raw: &str) -> (String, bool, String) {
     let redacted = redact_sensitive_statement(raw);
     let hash = sha256_hex(redacted.as_bytes());
     if redacted.len() <= MAX_STATEMENT_BYTES {
@@ -245,7 +245,7 @@ fn prepare_statement_for_audit(raw: &str) -> (String, bool, String) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_event_hash(
+pub(crate) fn compute_event_hash(
     prev_hash: &str,
     event_id: &str,
     ts_start_ms: i64,
@@ -268,13 +268,29 @@ fn compute_event_hash(
 }
 
 #[derive(Clone)]
+enum TeamAuditBackend {
+    Sqlite(SqliteHandle),
+    Postgres(super::audit_pg::PgTeamAuditStore),
+}
+
+#[derive(Clone)]
 pub struct TeamAuditStore {
-    db: SqliteHandle,
+    backend: TeamAuditBackend,
     /// Test hook allowing tests to simulate `audit.db` disk/write failure and verify fail-closed rejection.
     fault_injected: Arc<AtomicBool>,
 }
 
 impl TeamAuditStore {
+    pub async fn open_postgres(
+        pg: super::cluster::ClusterPgBridge,
+        pod_id: String,
+        pod_prefix: String,
+        lease_ttl_ms: i64,
+    ) -> Result<Self, String> {
+        let store = super::audit_pg::PgTeamAuditStore::open(pg, pod_id, pod_prefix, lease_ttl_ms).await?;
+        Ok(Self { backend: TeamAuditBackend::Postgres(store), fault_injected: Arc::new(AtomicBool::new(false)) })
+    }
+
     pub async fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create audit directory: {e}"))?;
@@ -357,7 +373,18 @@ impl TeamAuditStore {
 
             recover_inflight_on_startup(conn)
         })?;
-        Ok(Self { db, fault_injected: Arc::new(AtomicBool::new(false)) })
+        Ok(Self { backend: TeamAuditBackend::Sqlite(db), fault_injected: Arc::new(AtomicBool::new(false)) })
+    }
+
+    pub async fn check_storage_ready(&self) -> Result<(), String> {
+        self.check_healthy()?;
+        match &self.backend {
+            TeamAuditBackend::Sqlite(db) => db.with_connection(|conn| {
+                let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+                Ok(())
+            }),
+            TeamAuditBackend::Postgres(pg) => pg.sweep_dead_pod_inflight().await,
+        }
     }
 
     pub fn set_fault_injected(&self, injected: bool) {
@@ -375,12 +402,16 @@ impl TeamAuditStore {
     /// If this write fails, execution MUST be rejected (Fail-Closed).
     pub fn begin_execution(&self, start: AuditStartInput) -> Result<AuditTicket, String> {
         self.check_healthy()?;
+        let db = match &self.backend {
+            TeamAuditBackend::Sqlite(db) => db,
+            TeamAuditBackend::Postgres(pg) => return pg.begin_execution(start),
+        };
         let ticket_id = Uuid::new_v4().to_string();
         let ts_start_ms = now_unix_ms();
         let (redacted_statement, statement_truncated, statement_hash) =
             prepare_statement_for_audit(&start.statement_text);
 
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             conn.execute(
                 "INSERT INTO audit_inflight (
                         ticket_id, ts_start_ms, user_id, username, role, session_id, client_ip,
@@ -428,9 +459,13 @@ impl TeamAuditStore {
 
     /// Finalize an inflight execution into the append-only hash-chained `audit_events` log.
     pub fn finish_execution(&self, ticket: AuditTicket, finish: AuditFinishInput) -> Result<(), String> {
+        let db = match &self.backend {
+            TeamAuditBackend::Sqlite(db) => db,
+            TeamAuditBackend::Postgres(pg) => return pg.finish_execution(ticket, finish),
+        };
         let ts_end_ms = now_unix_ms().max(ticket.ts_start_ms);
         let duration_ms = finish.duration_ms_override.unwrap_or_else(|| ts_end_ms.saturating_sub(ticket.ts_start_ms));
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| format!("Audit finalize tx failed: {e}"))?;
@@ -483,11 +518,17 @@ impl TeamAuditStore {
         error_message: Option<&str>,
     ) -> Result<(), String> {
         self.check_healthy()?;
+        let db = match &self.backend {
+            TeamAuditBackend::Sqlite(db) => db,
+            TeamAuditBackend::Postgres(pg) => {
+                return pg.record_immediate(start, decision, deny_reason, status, error_message);
+            }
+        };
         let ts = now_unix_ms();
         let event_id = Uuid::new_v4().to_string();
         let (redacted_statement, statement_truncated, statement_hash) =
             prepare_statement_for_audit(&start.statement_text);
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| format!("Audit gateway write failed (fail-closed): {e}"))?;
@@ -561,11 +602,15 @@ impl TeamAuditStore {
     }
 
     pub fn query_events(&self, filter: &AuditQueryFilter) -> Result<AuditQueryPage, String> {
+        let db = match &self.backend {
+            TeamAuditBackend::Sqlite(db) => db,
+            TeamAuditBackend::Postgres(pg) => return pg.query_events(filter),
+        };
         let limit = filter.limit.unwrap_or(100).clamp(1, 1000);
         let offset = filter.offset.unwrap_or(0);
         let (where_sql, bind_values) = build_filter_where_clause(filter);
 
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let count_sql = format!("SELECT COUNT(1) FROM audit_events {where_sql}");
             let total: i64 = conn
                 .query_row(&count_sql, params_from_iter(bind_values.iter()), |r| r.get(0))
@@ -601,8 +646,12 @@ impl TeamAuditStore {
     /// Aggregate distinct `db_type` and `connection_id` facets recorded in `audit_events`
     /// so the UI can surface historical/deleted connections and engines alongside active ones.
     pub fn query_facets(&self, user_id: Option<&str>) -> Result<AuditFacetsResponse, String> {
+        let db = match &self.backend {
+            TeamAuditBackend::Sqlite(db) => db,
+            TeamAuditBackend::Postgres(pg) => return pg.query_facets(user_id),
+        };
         let user_filter = user_id.map(str::trim).filter(|s| !s.is_empty());
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let mut db_types = Vec::new();
             let mut connections = Vec::new();
 
@@ -778,8 +827,12 @@ impl TeamAuditStore {
     }
 
     pub fn verify_hash_chain(&self, max_records: Option<usize>) -> Result<AuditChainVerifyResult, String> {
+        let db = match &self.backend {
+            TeamAuditBackend::Sqlite(db) => db,
+            TeamAuditBackend::Postgres(pg) => return pg.verify_hash_chain(max_records),
+        };
         let cap = max_records.unwrap_or(100_000).clamp(1, 500_000);
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT seq, event_id, prev_hash, event_hash, ts_start_ms, ts_end_ms,

@@ -317,7 +317,7 @@ async fn start_task(state: Arc<WebState>, task: Task) -> Result<Json<serde_json:
                 )
                 .await;
                 if result.is_ok() {
-                    state.export_files.write().await.insert(task_id.clone(), file);
+                    state.register_ready_export_file(&task_id, file).await;
                 }
                 result
             }
