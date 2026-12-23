@@ -90,7 +90,7 @@ import TabModeIcon from "@/components/layout/TabModeIcon.vue";
 import ReadOnlySessionControl from "@/components/connection/ReadOnlySessionControl.vue";
 import { EDITOR_TOOLBAR_ACTIONS, type SpecialPageTabsState } from "./editorToolbarActions";
 import { useConnectionStore } from "@/stores/connectionStore";
-import { QUERY_TAB_REVEAL_EVENT, useQueryStore } from "@/stores/queryStore";
+import { QUERY_TAB_GROUP_SELECT_EVENT, QUERY_TAB_REVEAL_EVENT, useQueryStore } from "@/stores/queryStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import type { EditorSettings, TabGroupMode } from "@/stores/settingsStore";
 import { useTabScroll } from "@/composables/useTabScroll";
@@ -447,6 +447,7 @@ function revealActiveTabAndRail() {
 // new strip has laid out, or it starts scrolled to the first tab (#14416).
 onMounted(() => {
   window.addEventListener(QUERY_TAB_REVEAL_EVENT, onTabRevealRequest);
+  window.addEventListener(QUERY_TAB_GROUP_SELECT_EVENT, onSidebarConnectionClick);
   nextTick(() => requestAnimationFrame(revealActiveTabAndRail));
 });
 
@@ -1823,6 +1824,15 @@ function closeSpecialPage(surface: SpecialPageSurface) {
   else emit("close-plugin-center");
 }
 
+function onSidebarConnectionClick(event: Event) {
+  if (!isTwoRowLayout.value || queryStore.focusedGroupId !== props.groupId || specialPageActive.value) return;
+  const mode = settingsStore.editorSettings.tabGroupMode;
+  if (mode !== "connection" && mode !== "sidebar") return;
+  const connectionId = (event as CustomEvent<string>).detail;
+  const group = twoRowGroupItems.value.find((item) => item.key === connectionId);
+  if (group) selectTwoRowGroup(group);
+}
+
 function selectTwoRowGroup(group: TwoRowGroupItem) {
   if (twoRowSelectedKey.value === group.key && !specialPageActive.value) return;
   twoRowFocusedGroupKey.value = group.key;
@@ -2358,6 +2368,16 @@ function getTabMenuItems(tab: QueryTab): ContextMenuItem[] {
         onReopen: () => queryStore.reopenClosedTab(),
       }),
     ),
+    ...(toolbar?.openRecentTabs
+      ? [
+          {
+            tabActionId: "recentTabs" as const,
+            label: `${t("tabs.recentTabsTitle")}…`,
+            shortcut: formatShortcut(settingsStore.editorSettings.shortcuts?.openRecentTabs ?? ""),
+            action: toolbar.openRecentTabs,
+          },
+        ]
+      : []),
     ...(toolbar?.openRecentTables
       ? [
           {
@@ -2642,6 +2662,7 @@ function handleTabPointerUp(event: PointerEvent) {
 
 onUnmounted(() => {
   window.removeEventListener(QUERY_TAB_REVEAL_EVENT, onTabRevealRequest);
+  window.removeEventListener(QUERY_TAB_GROUP_SELECT_EVENT, onSidebarConnectionClick);
   if (groupTabDrag.sourceGroupId === props.groupId) tabWindowTransfer?.cancel();
   cleanupTabDrag();
   clearSuppressNextTabGroupClickTimer();

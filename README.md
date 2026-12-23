@@ -141,7 +141,7 @@ When signed in as a `member`, host-level administration entry points (New Connec
 | **Execution Auditing** | User-mutable query history | Fail-Closed unified audit gateway (`audit.db`) + SHA-256 hash chain |
 | **MCP AI Gateway** | Single shared global token with full connection access | User/Group MCP modes (`disabled`/`read_only`/`inherit`), personal `dbx_mcp_*` tokens, DB-scoped RBAC & SQL audit |
 | **Host Admin Boundary** | All settings tabs open | Non-admin users locked out of Drivers, Plugins, Backups, Tunnels & global MCP settings |
-| **Versioning** | `v0.6.84` | `v0.6.84-team.2` (tracks upstream driver baseline explicitly) |
+| **Versioning** | `v0.6.84` | `v0.6.84-team.3` (tracks upstream driver baseline explicitly) |
 
 ---
 
@@ -193,8 +193,8 @@ Open `http://<server-ip>:4224`, sign in as `admin`, and open **Team & Audit** fr
 Download the prebuilt archive (with embedded frontend assets) for `x86_64` or `aarch64` from [GitHub Releases](https://github.com/Tiath/dbx-team/releases):
 
 ```bash
-tar -xzf dbx-team-v0.6.84-team.2-linux-x86_64.tar.gz
-cd dbx-team-v0.6.84-team.2-linux-x86_64
+tar -xzf dbx-team-v0.6.84-team.3-linux-x86_64.tar.gz
+cd dbx-team-v0.6.84-team.3-linux-x86_64
 DBX_ADMIN_PASSWORD='ChangeMe-StrongPassword!' ./dbx-team
 ```
 
@@ -287,7 +287,7 @@ DBX Team Edition exposes a built-in Streamable HTTP MCP endpoint (`/mcp`) govern
 
 ## Versioning & Upstream Synchronization
 
-- **Version Scheme**: `v<upstream-baseline>-team.<revision>` (e.g., `v0.6.84-team.2`), making both the upstream database driver baseline and the Team Edition iteration immediately clear.
+- **Version Scheme**: `v<upstream-baseline>-team.<revision>` (e.g., `v0.6.84-team.3`), making both the upstream database driver baseline and the Team Edition iteration immediately clear.
 - **Branch Strategy**:
   - `main`: Default primary branch for DBX Team Edition releases and continuous development.
   - `upstream-main`: Mirrors upstream `https://github.com/t8y2/dbx.git` (`main`). Because Team IAM and the audit gateway live in isolated `team/` modules (`crates/dbx-core/src/team/`, `crates/dbx-web/src/team/`, `apps/desktop/src/components/team/`), upstream driver and editor improvements can be merged cleanly via `git merge upstream-main`.

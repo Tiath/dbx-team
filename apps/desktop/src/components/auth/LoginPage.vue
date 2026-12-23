@@ -9,13 +9,15 @@ import LightTooltip from "@/components/ui/LightTooltip.vue";
 import PasswordInput from "@/components/ui/PasswordInput.vue";
 import { Lock, Loader2, ShieldCheck, ShieldQuestion, User } from "@lucide/vue";
 import AppLogo from "@/components/icons/AppLogo.vue";
-import { apiUrl } from "@/lib/common/webPath";
+import { apiUrl, webPath } from "@/lib/common/webPath";
+import type { LoginBranding } from "@/lib/startup/startupAuthentication";
 import { translateBackendError } from "@/i18n/backend-errors";
 
 const props = withDefaults(
   defineProps<{
     setupMode?: boolean;
     teamMode?: boolean;
+    branding?: LoginBranding;
   }>(),
   { setupMode: false, teamMode: false },
 );
@@ -24,6 +26,7 @@ const emit = defineEmits<{ authenticated: [] }>();
 const { t, locale } = useI18n();
 const isZh = computed(() => String(locale.value).toLowerCase().startsWith("zh"));
 
+const logoFailed = ref(false);
 const username = ref(props.setupMode && props.teamMode ? "admin" : "");
 watch(
   () => [props.setupMode, props.teamMode] as const,
@@ -149,9 +152,11 @@ onMounted(() => {
   <div class="flex items-center justify-center h-screen bg-gradient-to-br from-background via-background to-blue-950/20">
     <div class="w-[360px] space-y-8">
       <div class="flex flex-col items-center gap-4">
-        <AppLogo variant="tile" class="w-20 h-20 rounded-2xl shadow-lg shadow-cyan-500/15" />
-        <div class="text-center">
-          <h1 class="inline-flex items-center justify-center gap-2 text-2xl font-bold tracking-tight">
+        <img v-if="branding?.logo && !logoFailed" :src="webPath('/' + encodeURIComponent(branding.logo))" alt="" class="size-20 object-contain" @error="logoFailed = true" />
+        <AppLogo v-else variant="tile" class="w-20 h-20 rounded-2xl shadow-lg shadow-cyan-500/15" />
+        <div class="max-w-full text-center">
+          <h1 v-if="branding?.name" class="line-clamp-2 break-words text-2xl font-bold tracking-tight">{{ branding.name }}</h1>
+          <h1 v-else class="inline-flex items-center justify-center gap-2 text-2xl font-bold tracking-tight">
             <span>DBX</span>
             <span class="h-5 w-px bg-border" aria-hidden="true" />
             <span class="text-lg font-bold tracking-[0.18em] text-[#2B4ACB] dark:text-[#22D3EE]">TEAM</span>

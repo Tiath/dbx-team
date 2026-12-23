@@ -68,6 +68,28 @@ pub struct AuthCheckResponse {
     pub team_mode: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<AuthUserSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login_branding: Option<LoginBranding>,
+}
+
+#[derive(Serialize)]
+struct LoginBranding {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logo: Option<String>,
+}
+
+fn login_branding() -> Option<LoginBranding> {
+    let name = std::env::var("DBX_WEB_LOGIN_NAME").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    // Only expose a static asset filename. Never send a filesystem path or a remote URL to the login page.
+    let logo = std::env::var("DBX_WEB_LOGIN_LOGO").ok().map(|s| s.trim().to_owned()).filter(|file| {
+        let Some((stem, extension)) = file.rsplit_once('.') else { return false };
+        !stem.is_empty()
+            && stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && matches!(extension.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp")
+    });
+    (name.is_some() || logo.is_some()).then_some(LoginBranding { name, logo })
 }
 
 const MAX_ATTEMPTS: u32 = 5;
@@ -460,6 +482,7 @@ pub async fn check(State(state): State<Arc<WebState>>, req: Request<axum::body::
                 setup_required: true,
                 team_mode: true,
                 user: None,
+                login_branding: login_branding(),
             });
         }
         let resolved = extract_session_token(&req)
@@ -477,6 +500,7 @@ pub async fn check(State(state): State<Arc<WebState>>, req: Request<axum::body::
                     role: user.role,
                     must_change_password: user.must_change_password,
                 }),
+                login_branding: login_branding(),
             }),
             None => Json(AuthCheckResponse {
                 authenticated: false,
@@ -484,6 +508,7 @@ pub async fn check(State(state): State<Arc<WebState>>, req: Request<axum::body::
                 setup_required: false,
                 team_mode: true,
                 user: None,
+                login_branding: login_branding(),
             }),
         };
     }
@@ -495,6 +520,7 @@ pub async fn check(State(state): State<Arc<WebState>>, req: Request<axum::body::
             setup_required: false,
             team_mode: false,
             user: None,
+            login_branding: None,
         });
     }
     let has_password = state.password_hash.read().await.is_some();
@@ -505,13 +531,21 @@ pub async fn check(State(state): State<Arc<WebState>>, req: Request<axum::body::
             setup_required: true,
             team_mode: false,
             user: None,
+            login_branding: login_branding(),
         });
     }
     let authenticated = match extract_session_token(&req) {
         Some(token) => state.sessions.read().await.contains(&token),
         None => false,
     };
-    Json(AuthCheckResponse { authenticated, required: true, setup_required: false, team_mode: false, user: None })
+    Json(AuthCheckResponse {
+        authenticated,
+        required: true,
+        setup_required: false,
+        team_mode: false,
+        user: None,
+        login_branding: login_branding(),
+    })
 }
 
 pub async fn change_password(

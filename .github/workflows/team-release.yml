@@ -18,9 +18,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Semantic release tag (e.g. v0.6.84-team.2)"
+        description: "Semantic release tag (e.g. v0.6.84-team.3)"
         required: true
-        default: "v0.6.84-team.2"
+        default: "v0.6.84-team.3"
         type: string
       publish_github_release:
         description: "Create/update GitHub Release with tarballs, docker-compose.yml, and SHA256SUMS"
@@ -432,17 +432,23 @@ jobs:
 
           echo "image_repo=${image_repo}" >> "$GITHUB_OUTPUT"
 
-      - name: Generate version-pinned docker-compose.yml & SHA256SUMS
+      - name: Generate version-pinned docker-compose manifests, Helm Chart & SHA256SUMS
         run: |
           set -euo pipefail
           version="${{ needs.prepare.outputs.version }}"
           image_repo="${{ steps.push_images.outputs.image_repo }}"
           sed "s|\${DBX_TEAM_IMAGE:-ghcr.io/tiath/dbx-team:latest}|${image_repo}:${version}|g" \
             deploy/docker-compose.team.yml > release-assets/docker-compose.yml
+          sed "s|\${DBX_TEAM_IMAGE:-ghcr.io/tiath/dbx-team:latest}|${image_repo}:${version}|g" \
+            deploy/docker-compose.team-ha.yml > release-assets/docker-compose.team-ha.yml
+          if command -v helm >/dev/null 2>&1; then
+            helm package deploy/helm/dbx-team --app-version "${version}" -d release-assets
+          fi
 
           (
             cd release-assets
-            sha256sum dbx-team-*.tar.gz docker-compose.yml | tee SHA256SUMS
+            shopt -s nullglob
+            sha256sum dbx-team-*.tar.gz *.tgz docker-compose*.yml | tee SHA256SUMS
           )
 
       - name: Publish GitHub Release & upload deliverables
@@ -459,17 +465,31 @@ jobs:
           cat > /tmp/release-notes.md <<EOF
           ## DBX Team Edition ${tag}
 
-          Community multi-tenant IAM, credential isolation, and Fail-Closed SHA-256 hash-chained unified execution audit gateway built on upstream [t8y2/dbx](https://github.com/t8y2/dbx) \`v${base_ver}\` (Apache-2.0).
+          Enterprise multi-tenant IAM, credential isolation, multi-tenant MCP gateway, Fail-Closed SHA-256 hash-chained unified execution audit gateway, and **L2 Kubernetes Active-Active High Availability (PostgreSQL + S3/MinIO + Helm Chart)** built on upstream [t8y2/dbx](https://github.com/t8y2/dbx) \`v${base_ver}\` (Apache-2.0).
 
-          ### Multi-Arch Docker Quick Start (\`linux/amd64\` & \`linux/arm64\`)
+          ### 1. Single-Node Zero-Dependency Quick Start (SQLite, \`linux/amd64\` & \`linux/arm64\`)
 
           \`\`\`bash
           curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${tag}/docker-compose.yml
           DBX_ADMIN_PASSWORD='ChangeMe-StrongPassword!' docker compose up -d
           \`\`\`
 
-          - **Container Image**: \`${image_repo}:${version}\`
-          - **Standalone Linux Packages**: Self-contained \`dbx-web\` binaries with embedded frontend assets for \`x86_64\` and \`aarch64\` (see attached \`.tar.gz\` archives and \`SHA256SUMS\`).
+          ### 2. L2 Enterprise Kubernetes Active-Active HA (PostgreSQL + S3/MinIO)
+
+          \`\`\`bash
+          helm upgrade --install dbx-team ./deploy/helm/dbx-team \\
+            -n dbx-team --create-namespace \\
+            --set mode=cluster --set replicaCount=2 \\
+            --set image.tag=${version} \\
+            --set auth.secretKey="\$(openssl rand -hex 32)" \\
+            --set auth.adminPassword='ChangeMe-StrongPassword!' \\
+            --set cluster.databaseUrl='postgres://dbx_team:PASS@pg-rw:5432/dbx_team' \\
+            --set s3.endpoint='http://minio:9000' --set s3.bucket='dbx-team' \\
+            --set s3.accessKeyId='AK' --set s3.secretAccessKey='SK' --set s3.forcePathStyle=true
+          \`\`\`
+
+          - **Multi-Arch Container Image**: \`${image_repo}:${version}\` (\`linux/amd64\`, \`linux/arm64\`)
+          - **Standalone Linux Packages**: Self-contained \`dbx-web\` binaries with pre-compressed embedded frontend assets for \`x86_64\` and \`aarch64\` (see attached \`.tar.gz\` archives, Helm chart \`.tgz\`, \`docker-compose.team-ha.yml\`, and \`SHA256SUMS\`).
           EOF
           sed -i 's/^          //' /tmp/release-notes.md
 

@@ -13,7 +13,7 @@ use crate::error::AppError;
 use crate::state::WebState;
 
 const DEFAULT_TEAM_UPDATE_REPO: &str = "Tiath/dbx-team";
-const DEFAULT_TEAM_REVISION: &str = "team.2";
+const DEFAULT_TEAM_REVISION: &str = "team.3";
 
 fn team_update_repo() -> String {
     std::env::var("DBX_TEAM_UPDATE_REPO")
