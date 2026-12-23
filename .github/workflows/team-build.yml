@@ -544,8 +544,8 @@ jobs:
 
           docker run -d --name dbx-ha-minio --network dbx-ha-ci-net \
             -e MINIO_ROOT_USER=miniosmoke \
-            -e MINIO_ROOT_PASSWORD=MinioClusterSmoke123! \
-            minio/minio:latest server /data
+            -e MINIO_ROOT_PASSWORD=MinioClusterSmoke123456 \
+            cgr.dev/chainguard/minio:latest server /tmp/minio-data
 
           for i in $(seq 1 30); do
             if docker exec dbx-ha-pg pg_isready -U dbx_team -d dbx_team >/dev/null 2>&1; then
@@ -554,10 +554,22 @@ jobs:
             sleep 0.5
           done
 
-          docker run --rm --network dbx-ha-ci-net --entrypoint /bin/sh minio/mc:latest -c "
-            until mc alias set local http://dbx-ha-minio:9000 miniosmoke 'MinioClusterSmoke123!'; do sleep 0.5; done
-            mc mb --ignore-existing local/dbx-team
-          "
+          minio_ready="false"
+          for i in $(seq 1 30); do
+            if docker run --rm --network dbx-ha-ci-net \
+              -e MC_HOST_local='http://miniosmoke:MinioClusterSmoke123456@dbx-ha-minio:9000' \
+              cgr.dev/chainguard/minio-client:latest --config-dir /tmp/.mc mb --ignore-existing local/dbx-team >/dev/null 2>&1; then
+              minio_ready="true"
+              break
+            fi
+            sleep 0.5
+          done
+          if [[ "$minio_ready" != "true" ]]; then
+            docker logs dbx-ha-minio || true
+            docker run --rm --network dbx-ha-ci-net \
+              -e MC_HOST_local='http://miniosmoke:MinioClusterSmoke123456@dbx-ha-minio:9000' \
+              cgr.dev/chainguard/minio-client:latest --config-dir /tmp/.mc mb --ignore-existing local/dbx-team
+          fi
 
           COMMON_ENV=(
             -e DBX_TEAM_MODE=1
@@ -568,7 +580,7 @@ jobs:
             -e DBX_S3_ENDPOINT='http://dbx-ha-minio:9000'
             -e DBX_S3_BUCKET='dbx-team'
             -e DBX_S3_ACCESS_KEY_ID='miniosmoke'
-            -e DBX_S3_SECRET_ACCESS_KEY='MinioClusterSmoke123!'
+            -e DBX_S3_SECRET_ACCESS_KEY='MinioClusterSmoke123456'
             -e DBX_S3_FORCE_PATH_STYLE=1
             -e DBX_S3_READINESS_REQUIRED=1
           )
