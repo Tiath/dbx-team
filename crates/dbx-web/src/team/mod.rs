@@ -2237,7 +2237,7 @@ mod tests {
                 .await
                 .unwrap()
                 .status(),
-            StatusCode::BAD_REQUEST
+            StatusCode::FORBIDDEN
         );
         assert_eq!(
             client

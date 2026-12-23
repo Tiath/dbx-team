@@ -1401,7 +1401,7 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
     const scopedFolders = folders.value.filter((folder) => effectiveSavedSqlScope(folder.scope) === scopeKey);
     const folderIds = new Set<string | undefined>([undefined, ...scopedFolders.map((f) => f.id)]);
     const timestamp = nowIso();
-    const nextFiles: SavedSqlFile[] = [...files.value.filter((file) => effectiveSavedSqlScope(file.scope) !== scopeKey)];
+    const nextFiles: SavedSqlFile[] = files.value.filter((file) => effectiveSavedSqlScope(file.scope) !== scopeKey);
     for (const fId of folderIds) {
       const groupFiles = files.value.filter((file) => effectiveSavedSqlScope(file.scope) === scopeKey && (file.folderId || undefined) === fId);
       if (groupFiles.length <= 1) {
