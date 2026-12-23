@@ -1482,6 +1482,9 @@ export default withEnglishFallback({
     folderPlaceholder: "选择文件夹",
     searchPlaceholder: "搜索文件夹...",
     createFolderFailed: "创建文件夹失败：{message}",
+    saveScope: "保存空间",
+    personalSpace: "我的 SQL",
+    teamSpace: "团队共享",
   },
   sqlLibrary: {
     title: "SQL 库",
@@ -1552,6 +1555,15 @@ export default withEnglishFallback({
     collapseMatches: "收起",
     searchContentIncomplete: "搜索结果不完整：{count} 个文件的内容未能加载。",
     matchPreviewLimit: "共 {total} 行匹配，仅提供前 {limit} 行的预览。",
+    personalTab: "我的 SQL",
+    teamTab: "团队共享",
+    teamBadge: "团队",
+    readOnlyBadge: "只读",
+    copyToPersonal: "复制到我的 SQL",
+    copiedToPersonal: "已复制 {count} 个 SQL 到我的 SQL",
+    publishToTeam: "发布到团队共享",
+    publishedToTeam: "已发布 {count} 个 SQL 到团队共享",
+    emptyTeam: "暂无团队共享 SQL 脚本",
   },
 
   connection: {

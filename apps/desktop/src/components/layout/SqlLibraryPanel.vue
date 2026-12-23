@@ -33,6 +33,7 @@ import {
   Trash2,
   Settings,
   Upload,
+  Users,
   X,
 } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
@@ -79,7 +80,7 @@ import { resolveExternalSqlFileTarget, unassociatedExternalSqlFileTarget } from 
 import { catalogDatabaseOptionsKey, normalizedQueryTabCatalog, queryCatalogSelectorVisible, useDatabaseOptions } from "@/composables/useDatabaseOptions";
 import { formatDatabaseLabel } from "@/lib/database/defaultDatabase";
 import { sqlExecutionTargetCapabilities, targetDefaultDatabase, targetUsesConnectionOnlyScope } from "@/lib/database/sqlExecutionTargetCapabilities";
-import type { SavedSqlFile, SavedSqlFolder } from "@/types/database";
+import type { SavedSqlFile, SavedSqlFolder, SavedSqlScope } from "@/types/database";
 
 const { t } = useI18n();
 const { toast } = useToast();
@@ -110,11 +111,32 @@ let browserImportFolder: SavedSqlFolder | undefined;
 const searchInputPending = ref(false);
 const typedSearchQuery = ref("");
 
+const activeLibraryScope = ref<SavedSqlScope>("personal");
+const isCurrentScopeReadOnly = computed(() => settingsStore.isTeamMode && activeLibraryScope.value === "team" && !settingsStore.canManageServerAdmin);
+const activeWriteScope = computed<SavedSqlScope | undefined>(() => (settingsStore.isTeamMode ? activeLibraryScope.value : undefined));
+const personalFileCount = computed(() => savedSqlStore.allFiles.filter((file) => !file.isDefaultQuery && file.scope !== "team").length);
+const teamFileCount = computed(() => savedSqlStore.allFiles.filter((file) => !file.isDefaultQuery && file.scope === "team").length);
+const scopedFolders = computed(() => (settingsStore.isTeamMode ? savedSqlStore.allFolders.filter((folder) => (activeLibraryScope.value === "team" ? folder.scope === "team" : folder.scope !== "team")) : savedSqlStore.allFolders));
+const scopedFoldersTreeOrder = computed(() => (settingsStore.isTeamMode ? savedSqlStore.allFoldersTreeOrder.filter((folder) => (activeLibraryScope.value === "team" ? folder.scope === "team" : folder.scope !== "team")) : savedSqlStore.allFoldersTreeOrder));
+const scopedFiles = computed(() => (settingsStore.isTeamMode ? savedSqlStore.allFiles.filter((file) => (activeLibraryScope.value === "team" ? file.scope === "team" : file.scope !== "team")) : savedSqlStore.allFiles));
+
+function scopedFilesInFolder(folderId: string) {
+  return scopedFiles.value.filter((file) => file.folderId === folderId);
+}
+
+function scopedFilesWithoutFolder() {
+  return scopedFiles.value.filter((file) => !file.folderId);
+}
+
+function libraryScopeButtonClass(scope: SavedSqlScope) {
+  return activeLibraryScope.value === scope ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground";
+}
+
 const searchMode = useSqlPanelSearchMode("library");
 const todoMode = computed(() => searchMode.value === "todo");
 const searchQuery = computed(() => (todoMode.value ? "todo" : typedSearchQuery.value));
 const loadingSearchContent = ref(false);
-const unloadedSearchFiles = computed(() => savedSqlStore.allFiles.filter((file) => file.sqlLoaded === false));
+const unloadedSearchFiles = computed(() => scopedFiles.value.filter((file) => file.sqlLoaded === false));
 const contentSearchActive = computed(() => searchMode.value !== "name" && !!searchQuery.value);
 type SavedSqlTodoMatch = { sql: string; dialect: string; result: SavedSqlSearchMatchResult };
 let todoMatchCache = new Map<string, SavedSqlTodoMatch>();
@@ -122,7 +144,7 @@ const todoMatchesByFile = computed(() => {
   const matches = new Map<string, SavedSqlSearchMatchResult>();
   if (!todoMode.value) return matches;
   const nextCache = new Map<string, SavedSqlTodoMatch>();
-  for (const file of savedSqlStore.allFiles) {
+  for (const file of scopedFiles.value) {
     if (file.sqlLoaded === false) continue;
     const sql = file.sql;
     const dialect = resolveSqlDialectId({ databaseType: connectionStore.getConfig(file.connectionId)?.db_type });
@@ -212,7 +234,7 @@ function connectionColor(connectionId: string) {
 }
 
 function folderPath(folder: SavedSqlFolder) {
-  const folderById = new Map(savedSqlStore.allFolders.map((item) => [item.id, item]));
+  const folderById = new Map(scopedFolders.value.map((item) => [item.id, item]));
   const parts: string[] = [];
   const seen = new Set<string>();
   let current: SavedSqlFolder | undefined = folder;
@@ -264,11 +286,11 @@ async function exportSingleFile(file: SavedSqlFile) {
 async function writeSqlLibraryFolder(folder: SavedSqlFolder | undefined, path: string[], writeDirectory: (path: string[]) => Promise<void>, writeFile: (path: string[], content: string) => Promise<void>) {
   await writeDirectory(path);
   const exportedNames = new Set<string>();
-  for (const child of savedSqlStore.allFolders.filter((item) => (folder ? item.parentFolderId === folder.id : !item.parentFolderId))) {
+  for (const child of scopedFolders.value.filter((item) => (folder ? item.parentFolderId === folder.id : !item.parentFolderId))) {
     const name = uniqueExportDirectoryName(child.name, exportedNames);
     await writeSqlLibraryFolder(child, [...path, name], writeDirectory, writeFile);
   }
-  const files = folder ? savedSqlStore.filesInFolder(folder.id) : savedSqlStore.filesWithoutFolder();
+  const files = folder ? scopedFilesInFolder(folder.id) : scopedFilesWithoutFolder();
   if (!files.length) return;
   const fileDirectory = [...path];
   if (!folder) {
@@ -342,8 +364,8 @@ async function resolveImportedFolder(connectionId: string, rootFolderId: string 
     const cacheKey = importedFolderCacheKey(parentFolderId, name);
     let folder = folderCache.get(cacheKey);
     if (!folder) {
-      folder = savedSqlStore.listChildFolders(connectionId, parentFolderId).find((candidate) => candidate.name === name);
-      if (!folder) folder = await savedSqlStore.createFolder(connectionId, name, parentFolderId);
+      folder = savedSqlStore.listChildFolders(connectionId, parentFolderId, activeWriteScope.value).find((candidate) => candidate.name === name);
+      if (!folder) folder = await savedSqlStore.createFolder(connectionId, name, parentFolderId, activeWriteScope.value);
       folderCache.set(cacheKey, folder);
     }
     parentFolderId = folder.id;
@@ -352,6 +374,7 @@ async function resolveImportedFolder(connectionId: string, rootFolderId: string 
 }
 
 async function importDirectoryIntoLibrary(targetFolder?: SavedSqlFolder, browserFiles?: File[]) {
+  if (isCurrentScopeReadOnly.value) return;
   if (!isTauriRuntime() && !browserFiles) {
     browserImportFolder = targetFolder;
     directoryInput.value?.click();
@@ -400,7 +423,7 @@ async function importDirectoryIntoLibrary(targetFolder?: SavedSqlFolder, browser
       const nameScopeKey = savedSqlImportNameScopeKey(importTarget, folderId);
       let takenNames = takenNamesByScope.get(nameScopeKey);
       if (!takenNames) {
-        const filesInTargetFolder = folderId ? savedSqlStore.filesInFolder(folderId) : savedSqlStore.filesWithoutFolder();
+        const filesInTargetFolder = folderId ? scopedFilesInFolder(folderId) : scopedFilesWithoutFolder();
         takenNames = new Set(filesInTargetFolder.filter((savedFile) => savedSqlDatabaseScopeKey(savedFile) === savedSqlDatabaseScopeKey(importTarget)).map((savedFile) => savedFile.name));
         takenNamesByScope.set(nameScopeKey, takenNames);
       }
@@ -412,6 +435,7 @@ async function importDirectoryIntoLibrary(targetFolder?: SavedSqlFolder, browser
         database: importTarget.database,
         catalog: importTarget.catalog,
         sql: content,
+        scope: activeWriteScope.value,
       });
     }
 
@@ -496,7 +520,7 @@ function folderMatchesQuery(folder: SavedSqlFolder) {
 }
 
 function childFolders(parentFolderId?: string) {
-  return savedSqlStore.allFolders.filter((folder) => (folder.parentFolderId || "") === (parentFolderId || ""));
+  return scopedFolders.value.filter((folder) => (folder.parentFolderId || "") === (parentFolderId || ""));
 }
 
 function descendantFolders(parentFolderId: string): SavedSqlFolder[] {
@@ -506,26 +530,26 @@ function descendantFolders(parentFolderId: string): SavedSqlFolder[] {
 
 function folderBranchMatchesQuery(folder: SavedSqlFolder) {
   if (!searchQuery.value) return true;
-  return savedSqlFolderBranchMatches(folder, savedSqlStore.allFolders, savedSqlStore.allFiles, folderMatchesQuery, fileMatchesQuery);
+  return savedSqlFolderBranchMatches(folder, scopedFolders.value, scopedFiles.value, folderMatchesQuery, fileMatchesQuery);
 }
 
 function filesInFolder(folderId: string) {
-  const folder = savedSqlStore.allFolders.find((item) => item.id === folderId);
+  const folder = scopedFolders.value.find((item) => item.id === folderId);
   const includeAllFilesForMatchedFolder = !!folder && !!searchQuery.value && folderMatchesQuery(folder);
-  return savedSqlStore.filesInFolder(folderId).filter((file) => includeAllFilesForMatchedFolder || fileMatchesQuery(file));
+  return scopedFilesInFolder(folderId).filter((file) => includeAllFilesForMatchedFolder || fileMatchesQuery(file));
 }
 
 function folderFileCount(folderId: string) {
-  return savedSqlFolderBranchFileCount(folderId, savedSqlStore.allFolders, filesInFolder);
+  return savedSqlFolderBranchFileCount(folderId, scopedFolders.value, filesInFolder);
 }
 
 function allFilesInFolderBranch(folderId: string): SavedSqlFile[] {
   const branchFolderIds = [folderId, ...descendantFolders(folderId).map((f) => f.id)];
-  return savedSqlStore.allFiles.filter((file) => file.folderId && branchFolderIds.includes(file.folderId));
+  return scopedFiles.value.filter((file) => file.folderId && branchFolderIds.includes(file.folderId));
 }
 
 const treeRows = computed<SavedSqlTreeRow[]>(() =>
-  buildSavedSqlTreeRows(savedSqlStore.allFolders, savedSqlStore.allFiles, {
+  buildSavedSqlTreeRows(scopedFolders.value, scopedFiles.value, {
     mode: sortMode.value,
     isFolderExpanded,
     folderMatches: searchQuery.value ? folderMatchesQuery : undefined,
@@ -546,7 +570,7 @@ function connectionGroupLabel(connectionId: string) {
 }
 
 const connectionGroups = computed(() => {
-  const connectionIds = new Set<string>([...savedSqlStore.allFolders.map((folder) => folder.connectionId), ...savedSqlStore.allFiles.map((file) => file.connectionId)]);
+  const connectionIds = new Set<string>([...scopedFolders.value.map((folder) => folder.connectionId), ...scopedFiles.value.map((file) => file.connectionId)]);
   const knownIds = new Set(connectionStore.connections.map((connection) => connection.id));
   const orderedIds = [
     ...connectionStore.connections.map((connection) => connection.id).filter((id) => connectionIds.has(id)),
@@ -555,8 +579,8 @@ const connectionGroups = computed(() => {
 
   return orderedIds
     .map((connectionId) => {
-      const folders = savedSqlStore.allFolders.filter((folder) => folder.connectionId === connectionId);
-      const files = savedSqlStore.allFiles.filter((file) => file.connectionId === connectionId);
+      const folders = scopedFolders.value.filter((folder) => folder.connectionId === connectionId);
+      const files = scopedFiles.value.filter((file) => file.connectionId === connectionId);
       const rows = buildSavedSqlTreeRows(folders, files, {
         mode: sortMode.value,
         isFolderExpanded,
@@ -636,7 +660,7 @@ function collapseAllFolders() {
 }
 
 function hasAnyFolder(): boolean {
-  return savedSqlStore.allFolders.length > 0 || connectionGroups.value.length > 0;
+  return scopedFolders.value.length > 0 || connectionGroups.value.length > 0;
 }
 
 function toggleFolder(folderId: string) {
@@ -645,7 +669,7 @@ function toggleFolder(folderId: string) {
   // visibility; toggling them would only mutate hidden state that surprises
   // after the search is cleared, so treat the click as a no-op.
   if (searchQuery.value) {
-    const folder = savedSqlStore.allFolders.find((candidate) => candidate.id === folderId);
+    const folder = scopedFolders.value.find((candidate) => candidate.id === folderId);
     if (folder && folderBranchMatchesQuery(folder)) return;
   }
   const next = new Set(expandedFolders.value);
@@ -662,7 +686,8 @@ function isFolderExpanded(folder: SavedSqlFolder) {
 }
 
 async function openNewFolderInput(parentFolderId?: string) {
-  const parent = parentFolderId ? savedSqlStore.allFolders.find((folder) => folder.id === parentFolderId) : undefined;
+  if (isCurrentScopeReadOnly.value) return;
+  const parent = parentFolderId ? scopedFolders.value.find((folder) => folder.id === parentFolderId) : undefined;
   if (parentFolderId && !parent) return;
   const connectionId = parent?.connectionId || connectionStore.connections[0]?.id;
   if (!connectionId) return;
@@ -671,7 +696,7 @@ async function openNewFolderInput(parentFolderId?: string) {
     saveExpandedFoldersState();
   }
   try {
-    const folder = await savedSqlStore.createFolder(connectionId, t("savedSql.newFolderDefault"), parent?.id);
+    const folder = await savedSqlStore.createFolder(connectionId, t("savedSql.newFolderDefault"), parent?.id, activeWriteScope.value);
     searchInput.value?.clear();
     startRenameFolder(folder);
   } catch (e: any) {
@@ -680,6 +705,7 @@ async function openNewFolderInput(parentFolderId?: string) {
 }
 
 async function openNewQueryInFolder(folder?: SavedSqlFolder) {
+  if (isCurrentScopeReadOnly.value) return;
   const connectionId = folder?.connectionId || connectionStore.activeConnectionId || connectionStore.connections[0]?.id;
   if (!connectionId) return;
   if (folder?.id) {
@@ -687,7 +713,7 @@ async function openNewQueryInFolder(folder?: SavedSqlFolder) {
     saveExpandedFoldersState();
   }
 
-  const folderFiles = folder ? savedSqlStore.filesInFolder(folder.id) : [];
+  const folderFiles = folder ? scopedFilesInFolder(folder.id) : [];
   const folderFallbackDb = folderFiles.find((f) => f.database)?.database;
   const activeTab = queryStore.tabs.find((tab) => tab.id === queryStore.activeTabId);
   const activeTabDb = activeTab?.connectionId === connectionId && activeTab.database ? activeTab.database : undefined;
@@ -696,7 +722,7 @@ async function openNewQueryInFolder(folder?: SavedSqlFolder) {
   const database = folderFallbackDb || activeTabDb || defaultDb || "";
 
   const target = { connectionId, database };
-  const filesInTargetFolder = folder ? savedSqlStore.filesInFolder(folder.id) : savedSqlStore.filesWithoutFolder();
+  const filesInTargetFolder = folder ? scopedFilesInFolder(folder.id) : scopedFilesWithoutFolder();
   const takenNames = new Set(filesInTargetFolder.filter((file) => savedSqlDatabaseScopeKey(file) === savedSqlDatabaseScopeKey(target)).map((file) => file.name));
   const name = uniqueImportedName("new_query.sql", takenNames);
   try {
@@ -706,6 +732,7 @@ async function openNewQueryInFolder(folder?: SavedSqlFolder) {
       name,
       database,
       sql: "",
+      scope: activeWriteScope.value,
     });
     const tabId = queryStore.openSavedSql(file);
     connectionStore.activeConnectionId = queryStore.tabs.find((tab) => tab.id === tabId)?.connectionId ?? file.connectionId;
@@ -729,10 +756,25 @@ const activeSavedSqlId = computed(() => queryStore.tabs.find((tab) => tab.id ===
 const libraryTree = ref<HTMLElement | null>(null);
 const currentSavedSqlFile = computed(() => (activeSavedSqlId.value ? savedSqlStore.getFile(activeSavedSqlId.value) : undefined));
 
+function switchLibraryScope(nextScope: SavedSqlScope) {
+  if (activeLibraryScope.value === nextScope) return;
+  cancelRename();
+  resetDragState();
+  clearPanelSelection();
+  activeLibraryScope.value = nextScope;
+}
+
 async function locateFile(fileId: string) {
   lastClickedKey = null;
   const file = savedSqlStore.getFile(fileId);
   if (!file) return;
+  if (settingsStore.isTeamMode) {
+    const fileScope: SavedSqlScope = file.scope === "team" ? "team" : "personal";
+    if (activeLibraryScope.value !== fileScope) {
+      switchLibraryScope(fileScope);
+      await nextTick();
+    }
+  }
   if (searchInputPending.value || !selectableTreeRows.value.some((row) => row.type === "file" && row.file.id === file.id)) {
     if (todoMode.value) searchMode.value = "name";
     searchInput.value?.clear();
@@ -1083,6 +1125,7 @@ function prepareRenameInput() {
 }
 
 function startRenameFolder(folder: SavedSqlFolder) {
+  if (isCurrentScopeReadOnly.value || savedSqlStore.isReadOnlyFolder(folder)) return;
   prepareRenameInput();
   setActiveItem(folder.id, "folder");
   renamingTarget.value = { type: "folder", id: folder.id };
@@ -1093,6 +1136,7 @@ function startRenameFolder(folder: SavedSqlFolder) {
 }
 
 function startRenameFile(file: SavedSqlFile, options: { restoreFocusAfterEditorMount?: boolean } = {}) {
+  if (isCurrentScopeReadOnly.value || savedSqlStore.isReadOnlyFile(file)) return;
   prepareRenameInput();
   setActiveItem(file.id, "file");
   renamingTarget.value = { type: "file", id: file.id };
@@ -1358,15 +1402,40 @@ async function copyLibraryFiles(fileIds: readonly string[]) {
 }
 
 async function pasteLibraryFiles(target: SavedSqlFolder | SavedSqlFile | "panel") {
+  if (isCurrentScopeReadOnly.value) return;
   const clipboard = connectionStore.treeClipboard;
   const destination = pasteTargetForLibraryContext(target);
   if (clipboard?.kind !== "saved-sql-copy" || clipboard.fileIds.length === 0 || !destination) return;
   try {
-    const files = await savedSqlStore.copyFilesToDatabase(clipboard.fileIds, destination);
+    const files = await savedSqlStore.copyFilesToDatabase(clipboard.fileIds, destination, { scope: activeWriteScope.value });
     if (files.length > 0) toast(t("savedSql.pasted", { count: files.length }), 2000);
     else toast(t("savedSql.nothingToPaste"), 3000);
   } catch (error) {
     toast(t("savedSql.pasteFailed", { message: savedSqlErrorMessage(error, t) }), 5000);
+  }
+}
+
+async function copyFilesToTargetScope(fileIds: readonly string[], targetScope: SavedSqlScope) {
+  try {
+    const copies = await savedSqlStore.copyFilesToScope(fileIds, targetScope);
+    if (copies.length > 0) {
+      clearSelection();
+      toast(t(targetScope === "team" ? "sqlLibrary.publishedToTeam" : "sqlLibrary.copiedToPersonal", { count: copies.length }), 2500);
+    }
+  } catch (error) {
+    toast(t("savedSql.saveFailed", { message: savedSqlErrorMessage(error, t) }), 5000);
+  }
+}
+
+async function copyFolderToTargetScope(folderId: string, targetScope: SavedSqlScope) {
+  try {
+    const copies = await savedSqlStore.copyFolderToScope(folderId, targetScope);
+    if (copies.length > 0) {
+      clearSelection();
+      toast(t(targetScope === "team" ? "sqlLibrary.publishedToTeam" : "sqlLibrary.copiedToPersonal", { count: copies.length }), 2500);
+    }
+  } catch (error) {
+    toast(t("savedSql.saveFailed", { message: savedSqlErrorMessage(error, t) }), 5000);
   }
 }
 
@@ -1381,7 +1450,7 @@ function isContextFolder(folderId: string): boolean {
 function folderMoveMenuItems(fileIds: string[]): CtxMenuItem[] {
   const files = [...new Set(fileIds)].map((id) => savedSqlStore.getFile(id)).filter((file): file is SavedSqlFile => Boolean(file));
   const allInUnfiled = files.length > 0 && files.every((file) => !file.folderId);
-  const folderItems = savedSqlStore.allFoldersTreeOrder.map((folder) => ({
+  const folderItems = scopedFoldersTreeOrder.value.map((folder) => ({
     label: folderPath(folder),
     action: () =>
       moveFilesToFolder(
@@ -1409,7 +1478,7 @@ function folderMoveMenuItems(fileIds: string[]): CtxMenuItem[] {
 
 async function handleSortFolderFiles(folderId: string | undefined, mode: SavedSqlFileSortMode) {
   try {
-    await savedSqlStore.sortFolderFiles(folderId, mode);
+    await savedSqlStore.sortFolderFiles(folderId, mode, activeWriteScope.value);
     toast(t("sqlLibrary.sortSuccess"));
   } catch (error) {
     toast(t("sqlLibrary.moveFailed", { message: savedSqlErrorMessage(error, t) }), 5000);
@@ -1418,7 +1487,7 @@ async function handleSortFolderFiles(folderId: string | undefined, mode: SavedSq
 
 async function handleSortFolderChildren(parentFolderId: string | undefined, mode: SavedSqlFolderSortMode) {
   try {
-    await savedSqlStore.sortFolderChildren(parentFolderId, mode);
+    await savedSqlStore.sortFolderChildren(parentFolderId, mode, activeWriteScope.value);
     toast(t("sqlLibrary.sortSuccess"));
   } catch (error) {
     toast(t("sqlLibrary.moveFailed", { message: savedSqlErrorMessage(error, t) }), 5000);
@@ -1427,7 +1496,7 @@ async function handleSortFolderChildren(parentFolderId: string | undefined, mode
 
 async function handleSortAllFolderFiles(mode: SavedSqlFileSortMode) {
   try {
-    await savedSqlStore.sortAllFolderFiles(mode);
+    await savedSqlStore.sortAllFolderFiles(mode, activeWriteScope.value);
     toast(t("sqlLibrary.sortSuccess"));
   } catch (error) {
     toast(t("sqlLibrary.moveFailed", { message: savedSqlErrorMessage(error, t) }), 5000);
@@ -1437,16 +1506,49 @@ async function handleSortAllFolderFiles(mode: SavedSqlFileSortMode) {
 const contextMenuItems = computed<CtxMenuItem[]>(() => {
   const target = contextTarget.value;
   if (!target) return [];
+  const readOnly = isCurrentScopeReadOnly.value;
+  const inTeamScope = settingsStore.isTeamMode && activeLibraryScope.value === "team";
+  const canPublishToTeam = settingsStore.isTeamMode && !inTeamScope && settingsStore.canManageServerAdmin;
 
-  // If there's selection, show batch delete option
+  // If there's selection, show batch actions
   if (hasSelection.value) {
     const selectedFiles = [...new Set([...Array.from(selectedFileIds.value), ...Array.from(selectedFolderIds.value).flatMap((folderId) => allFilesInFolderBranch(folderId).map((f) => f.id))])];
+    if (readOnly) {
+      return [
+        {
+          label: t("savedSql.copyFile"),
+          action: () => copyLibraryFiles(selectedFiles),
+          icon: Copy,
+          visible: selectedFiles.length > 0,
+        },
+        {
+          label: t("sqlLibrary.copyToPersonal"),
+          action: () => copyFilesToTargetScope(selectedFiles, "personal"),
+          icon: FilePlus2,
+          visible: selectedFiles.length > 0,
+        },
+        { label: "", separator: true, visible: selectedFiles.length > 0 },
+        { label: t("sqlLibrary.clearSelection"), action: clearSelection, icon: X },
+      ];
+    }
     return [
       {
         label: t("savedSql.copyFile"),
         action: () => copyLibraryFiles(selectedFiles),
         icon: Copy,
         visible: selectedFiles.length > 0,
+      },
+      {
+        label: t("sqlLibrary.copyToPersonal"),
+        action: () => copyFilesToTargetScope(selectedFiles, "personal"),
+        icon: FilePlus2,
+        visible: inTeamScope && selectedFiles.length > 0,
+      },
+      {
+        label: t("sqlLibrary.publishToTeam"),
+        action: () => copyFilesToTargetScope(selectedFiles, "team"),
+        icon: Users,
+        visible: canPublishToTeam && selectedFiles.length > 0,
       },
       {
         label: t("sqlLibrary.changeTarget", { count: selectedFiles.length }),
@@ -1473,11 +1575,14 @@ const contextMenuItems = computed<CtxMenuItem[]>(() => {
   }
 
   if (target === "panel") {
-    const unfiledFiles = savedSqlStore.filesWithoutFolder();
+    if (readOnly) {
+      return [{ label: t("sqlLibrary.exportLibrary"), action: () => exportFolderContents(), icon: Upload }];
+    }
+    const unfiledFiles = scopedFilesWithoutFolder();
     const rootFolders = childFolders();
-    const hasSortOptions = unfiledFiles.length > 1 || rootFolders.length > 1 || savedSqlStore.allFiles.length > 1;
+    const hasSortOptions = unfiledFiles.length > 1 || rootFolders.length > 1 || scopedFiles.value.length > 1;
     return [
-      { label: t("savedSql.newFolder"), action: openNewFolderInput, icon: FolderPlus },
+      { label: t("savedSql.newFolder"), action: () => openNewFolderInput(), icon: FolderPlus },
       { label: t("savedSql.newQuery"), action: () => openNewQueryInFolder(), icon: FilePlus2 },
       {
         label: t("savedSql.pasteFile"),
@@ -1513,7 +1618,7 @@ const contextMenuItems = computed<CtxMenuItem[]>(() => {
             {
               label: t("sqlLibrary.sortAllFiles"),
               icon: ArrowUpDown,
-              visible: savedSqlStore.allFiles.length > 1,
+              visible: scopedFiles.value.length > 1,
               children: [
                 { label: t("sqlLibrary.sortNameAsc"), action: () => handleSortAllFolderFiles("name-asc"), icon: ArrowDownAZ },
                 { label: t("sqlLibrary.sortNameDesc"), action: () => handleSortAllFolderFiles("name-desc"), icon: ArrowUpAZ },
@@ -1523,18 +1628,37 @@ const contextMenuItems = computed<CtxMenuItem[]>(() => {
             },
           ]
         : []),
-      { label: "", separator: true },
-      { label: t("sqlLibrary.openStorageDirectory"), action: openSqlStorageDirectory, icon: LocateFixed },
-      { label: t("sqlLibrary.chooseSyncDirectory"), action: chooseSyncDirectory, icon: FolderCog },
-      {
-        label: t("sqlLibrary.disableSyncDirectory"),
-        action: disableSyncDirectory,
-        icon: X,
-        visible: !!settingsStore.desktopSettings.saved_sql_sync_dir,
-      },
+      ...(!settingsStore.isTeamMode
+        ? [
+            { label: "", separator: true },
+            { label: t("sqlLibrary.openStorageDirectory"), action: openSqlStorageDirectory, icon: LocateFixed },
+            { label: t("sqlLibrary.chooseSyncDirectory"), action: chooseSyncDirectory, icon: FolderCog },
+            {
+              label: t("sqlLibrary.disableSyncDirectory"),
+              action: disableSyncDirectory,
+              icon: X,
+              visible: !!settingsStore.desktopSettings.saved_sql_sync_dir,
+            },
+          ]
+        : []),
     ];
   }
   if ("sql" in target) {
+    if (readOnly) {
+      return [
+        { label: t("savedSql.open"), action: () => openFile(target), icon: FileText },
+        {
+          label: t("sqlLibrary.openInCurrentDatabase"),
+          action: () => openFile(target, "current"),
+          icon: Play,
+          disabled: !hasCurrentSavedSqlExecutionTarget.value,
+        },
+        { label: "", separator: true },
+        { label: t("savedSql.copyFile"), action: () => copyLibraryFiles([target.id]), icon: Copy },
+        { label: t("sqlLibrary.copyToPersonal"), action: () => copyFilesToTargetScope([target.id], "personal"), icon: FilePlus2 },
+        { label: t("sqlLibrary.exportFile"), action: () => exportSingleFile(target), icon: Upload },
+      ];
+    }
     return [
       { label: t("savedSql.open"), action: () => openFile(target), icon: FileText },
       {
@@ -1545,6 +1669,18 @@ const contextMenuItems = computed<CtxMenuItem[]>(() => {
       },
       { label: t("sqlLibrary.changeTarget", { count: 1 }), action: () => openChangeTarget([target.id]), icon: ArrowRightLeft },
       { label: t("savedSql.copyFile"), action: () => copyLibraryFiles([target.id]), icon: Copy },
+      {
+        label: t("sqlLibrary.copyToPersonal"),
+        action: () => copyFilesToTargetScope([target.id], "personal"),
+        icon: FilePlus2,
+        visible: inTeamScope,
+      },
+      {
+        label: t("sqlLibrary.publishToTeam"),
+        action: () => copyFilesToTargetScope([target.id], "team"),
+        icon: Users,
+        visible: canPublishToTeam,
+      },
       {
         label: t("savedSql.pasteFile"),
         action: () => pasteLibraryFiles(target),
@@ -1565,8 +1701,19 @@ const contextMenuItems = computed<CtxMenuItem[]>(() => {
     ];
   }
   const folderFiles = allFilesInFolderBranch(target.id);
-  const directFiles = savedSqlStore.filesInFolder(target.id);
+  const directFiles = scopedFilesInFolder(target.id);
   const directFolders = childFolders(target.id);
+  if (readOnly) {
+    return [
+      {
+        label: t("sqlLibrary.copyToPersonal"),
+        action: () => copyFolderToTargetScope(target.id, "personal"),
+        icon: FilePlus2,
+        disabled: folderFiles.length === 0,
+      },
+      { label: t("sqlLibrary.exportFolder"), action: () => exportFolderContents(target), icon: Upload },
+    ];
+  }
   return [
     { label: t("savedSql.newSubfolder"), action: () => openNewFolderInput(target.id), icon: FolderPlus },
     { label: t("savedSql.newQuery"), action: () => openNewQueryInFolder(target), icon: FilePlus2 },
@@ -1575,6 +1722,20 @@ const contextMenuItems = computed<CtxMenuItem[]>(() => {
       action: () => pasteLibraryFiles(target),
       icon: Clipboard,
       disabled: connectionStore.treeClipboard?.kind !== "saved-sql-copy",
+    },
+    {
+      label: t("sqlLibrary.copyToPersonal"),
+      action: () => copyFolderToTargetScope(target.id, "personal"),
+      icon: FilePlus2,
+      visible: inTeamScope,
+      disabled: folderFiles.length === 0,
+    },
+    {
+      label: t("sqlLibrary.publishToTeam"),
+      action: () => copyFolderToTargetScope(target.id, "team"),
+      icon: Users,
+      visible: canPublishToTeam,
+      disabled: folderFiles.length === 0,
     },
     {
       label: t("sqlLibrary.changeTarget", { count: folderFiles.length }),
@@ -1778,6 +1939,7 @@ function onDocumentMouseMove(event: MouseEvent) {
 }
 
 async function performDrop() {
+  if (isCurrentScopeReadOnly.value) return;
   const draggedId = dragState.draggedId;
   const draggedType = dragState.draggedType;
   const targetId = dragState.targetId;
@@ -1843,6 +2005,7 @@ onBeforeUnmount(() => {
 
 function handleDragMouseDown(event: MouseEvent, id: string, type: Extract<DragItemType, "folder" | "file">) {
   clearSuppressedClick();
+  if (isCurrentScopeReadOnly.value) return;
   if (!isPrimaryDragStartEvent(event)) return;
   // Batch actions use the context menu. Starting a single-item drag here can
   // suppress the plain click that is supposed to exit batch selection.
@@ -1960,11 +2123,11 @@ defineExpose({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" class="w-44">
-          <DropdownMenuItem @select="openNewFolderInput()">
+          <DropdownMenuItem v-if="!isCurrentScopeReadOnly" @select="openNewFolderInput()">
             <FolderPlus class="h-3.5 w-3.5" />
             {{ t("savedSql.newFolder") }}
           </DropdownMenuItem>
-          <DropdownMenuItem @select="importDirectoryIntoLibrary()">
+          <DropdownMenuItem v-if="!isCurrentScopeReadOnly" @select="importDirectoryIntoLibrary()">
             <Download class="h-3.5 w-3.5" />
             {{ t("sqlLibrary.importDirectory") }}
           </DropdownMenuItem>
@@ -1979,6 +2142,21 @@ defineExpose({
           <X class="h-3 w-3" />
         </Button>
       </LightTooltip>
+    </div>
+
+    <div v-if="settingsStore.isTeamMode" class="border-b shrink-0 px-2 py-1 bg-muted/10">
+      <div class="grid grid-cols-2 gap-1 rounded-md bg-muted/60 p-0.5 text-[12px]">
+        <button type="button" data-sql-library-scope="personal" class="flex h-6 items-center justify-center gap-1 rounded px-2 font-medium transition-colors" :class="libraryScopeButtonClass('personal')" @click="switchLibraryScope('personal')">
+          <span class="truncate">{{ t("sqlLibrary.personalTab") }}</span>
+          <span class="text-[11px] opacity-75">({{ personalFileCount }})</span>
+        </button>
+        <button type="button" data-sql-library-scope="team" class="flex h-6 items-center justify-center gap-1 rounded px-2 font-medium transition-colors" :class="libraryScopeButtonClass('team')" @click="switchLibraryScope('team')">
+          <Users class="h-3 w-3 shrink-0" />
+          <span class="truncate">{{ t("sqlLibrary.teamTab") }}</span>
+          <span class="text-[11px] opacity-75">({{ teamFileCount }})</span>
+          <span v-if="!settingsStore.canManageServerAdmin" class="ml-0.5 rounded bg-muted px-1 text-[10px] font-normal text-muted-foreground">{{ t("sqlLibrary.readOnlyBadge") }}</span>
+        </button>
+      </div>
     </div>
 
     <div class="border-b shrink-0 px-2 py-1">
@@ -2067,7 +2245,7 @@ defineExpose({
                   <span class="ml-1 text-muted-foreground">({{ folderFileCount(row.folder.id) }})</span>
                 </span>
                 <span v-if="connectionColor(row.folder.connectionId)" data-sql-library-connection-color class="size-1.5 shrink-0 rounded-full" :style="{ backgroundColor: connectionColor(row.folder.connectionId) }" aria-hidden="true" />
-                <LightTooltip v-if="!isRenamingFolder(row.folder.id)" :text="t('savedSql.newSubfolder')" side="left" :delay="0" :close-delay="0" nowrap>
+                <LightTooltip v-if="!isCurrentScopeReadOnly && !isRenamingFolder(row.folder.id)" :text="t('savedSql.newSubfolder')" side="left" :delay="0" :close-delay="0" nowrap>
                   <button
                     type="button"
                     data-no-drag="true"
@@ -2133,7 +2311,7 @@ defineExpose({
 
             <div v-else-if="!hasAnyVisibleItem && !(searchInputPending || (contentSearchActive && (loadingSearchContent || unloadedSearchFiles.length)))" class="flex h-full flex-col items-center justify-center gap-2 text-muted-foreground">
               <Library class="h-8 w-8 opacity-30" />
-              <p class="text-[13px]">{{ t(searchQuery ? "grid.noSearchResults" : "sqlLibrary.empty") }}</p>
+              <p class="text-[13px]">{{ t(searchQuery ? "grid.noSearchResults" : settingsStore.isTeamMode && activeLibraryScope === "team" ? "sqlLibrary.emptyTeam" : "sqlLibrary.empty") }}</p>
             </div>
           </div>
         </template>

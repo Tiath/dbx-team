@@ -4,6 +4,13 @@ fn default_sql_loaded() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedSqlScope {
+    Personal,
+    Team,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedSqlFolder {
@@ -15,6 +22,8 @@ pub struct SavedSqlFolder {
     pub order_index: i64,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SavedSqlScope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +50,8 @@ pub struct SavedSqlFile {
     pub opened_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SavedSqlScope>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -52,7 +63,7 @@ pub struct SavedSqlLibrary {
 
 #[cfg(test)]
 mod tests {
-    use super::SavedSqlFile;
+    use super::{SavedSqlFile, SavedSqlScope};
 
     #[test]
     fn saved_sql_file_deserializes_legacy_json_without_catalog() {
@@ -70,5 +81,31 @@ mod tests {
         .unwrap();
 
         assert_eq!(file.catalog, None);
+        assert_eq!(file.scope, None);
+        let serialized = serde_json::to_value(&file).unwrap();
+        assert!(serialized.get("scope").is_none());
+    }
+
+    #[test]
+    fn saved_sql_file_roundtrips_team_and_personal_scopes() {
+        let mut file: SavedSqlFile = serde_json::from_value(serde_json::json!({
+            "id": "team-1",
+            "connectionId": "conn-1",
+            "folderId": null,
+            "name": "shared.sql",
+            "database": "analytics",
+            "schema": null,
+            "sql": "SELECT 1;",
+            "createdAt": "2026-12-23",
+            "updatedAt": "2026-12-23",
+            "scope": "team"
+        }))
+        .unwrap();
+
+        assert_eq!(file.scope, Some(SavedSqlScope::Team));
+        assert_eq!(serde_json::to_value(&file).unwrap()["scope"], "team");
+
+        file.scope = Some(SavedSqlScope::Personal);
+        assert_eq!(serde_json::to_value(&file).unwrap()["scope"], "personal");
     }
 }

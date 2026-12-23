@@ -1548,6 +1548,9 @@ export default {
     folderPlaceholder: "Select a folder",
     searchPlaceholder: "Search folders...",
     createFolderFailed: "Failed to create folder: {message}",
+    saveScope: "Library space",
+    personalSpace: "My SQL",
+    teamSpace: "Team Shared",
   },
   sqlLibrary: {
     title: "SQL Library",
@@ -1618,6 +1621,15 @@ export default {
     collapseMatches: "Collapse",
     searchContentIncomplete: "Search results are incomplete: content could not be loaded for {count} files.",
     matchPreviewLimit: "Previews are limited to the first {limit} of {total} matching lines.",
+    personalTab: "My SQL",
+    teamTab: "Team Shared",
+    teamBadge: "Team",
+    readOnlyBadge: "Read-only",
+    copyToPersonal: "Copy to My SQL",
+    copiedToPersonal: "Copied {count} SQL file(s) to My SQL",
+    publishToTeam: "Publish to Team Shared",
+    publishedToTeam: "Published {count} SQL file(s) to Team Shared",
+    emptyTeam: "No team-shared SQL scripts yet",
   },
 
   connection: {

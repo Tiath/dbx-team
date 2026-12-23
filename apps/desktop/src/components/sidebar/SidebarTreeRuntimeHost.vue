@@ -1891,6 +1891,7 @@ function requestRenameSelectedNode(): boolean {
     return true;
   }
   if (activeNode.value.type === "saved-sql-file" && activeNode.value.savedSqlId) {
+    if (savedSqlStore.isReadOnlyFile(savedSqlStore.getFile(activeNode.value.savedSqlId))) return false;
     emit("request-saved-sql-rename", activeNode.value.id);
     return true;
   }
@@ -1957,6 +1958,7 @@ function requestDeleteSelectedNode(): boolean {
   ensureDangerDialogRouting();
   routeTreeItemDialogController();
   if (activeNode.value.type === "saved-sql-file" && activeNode.value.savedSqlId) {
+    if (savedSqlStore.isReadOnlyFile(savedSqlStore.getFile(activeNode.value.savedSqlId))) return false;
     showDeleteSavedSqlConfirm.value = true;
     return true;
   }
@@ -2290,14 +2292,27 @@ async function exportSavedSqlFile() {
   }
 }
 
+async function copySavedSqlFileToPersonal() {
+  const node = activeNode.value;
+  if (node.type !== "saved-sql-file" || !node.savedSqlId) return;
+  try {
+    const copies = await savedSqlStore.copyFilesToScope([node.savedSqlId], "personal");
+    if (copies.length > 0) toast(t("sqlLibrary.copiedToPersonal", { count: copies.length }), 2500);
+  } catch (e: unknown) {
+    toast(t("savedSql.saveFailed", { message: savedSqlErrorMessage(e, t) }), 5000);
+  }
+}
+
 function renameSavedSqlFile() {
   const node = activeNode.value;
-  if (node.type === "saved-sql-file" && node.savedSqlId) emit("request-saved-sql-rename", node.id);
+  if (node.type === "saved-sql-file" && node.savedSqlId && !savedSqlStore.isReadOnlyFile(savedSqlStore.getFile(node.savedSqlId))) {
+    emit("request-saved-sql-rename", node.id);
+  }
 }
 
 function deleteSavedSqlFile() {
   const node = activeNode.value;
-  if (node.type !== "saved-sql-file" || !node.savedSqlId) return;
+  if (node.type !== "saved-sql-file" || !node.savedSqlId || savedSqlStore.isReadOnlyFile(savedSqlStore.getFile(node.savedSqlId))) return;
   claimTreeItemDialogOwnership();
   ensureDangerDialogRouting();
   showDeleteSavedSqlConfirm.value = true;
@@ -8814,12 +8829,18 @@ function buildSpecialSidebarMenu(context: SidebarMenuFactoryContext): boolean {
   }
 
   if (node.type === "saved-sql-file") {
+    const file = node.savedSqlId ? savedSqlStore.getFile(node.savedSqlId) : undefined;
+    const isReadOnly = savedSqlStore.isReadOnlyFile(file);
+    const isTeamShared = settingsStore.isTeamMode && file?.scope === "team";
     items.push({ label: t("savedSql.open"), action: openSavedSqlFile, icon: FileCode });
     if (supportsConnectionQueryActions(currentDatabaseType())) {
       items.push({ label: t("contextMenu.newQuery"), action: newQuery, icon: FilePlus2, shortcut: settingsStore.editorSettings.shortcuts.newQuery });
     }
     items.push({ label: "", separator: true });
     items.push({ label: t("savedSql.copyFile"), action: copySavedSqlFiles, icon: Copy, shortcut: shortcutCopyName.value });
+    if (isTeamShared) {
+      items.push({ label: t("sqlLibrary.copyToPersonal"), action: copySavedSqlFileToPersonal, icon: FilePlus2 });
+    }
     items.push({
       label: t("savedSql.pasteFile"),
       action: () => requestPasteTreeClipboard(),
@@ -8828,10 +8849,12 @@ function buildSpecialSidebarMenu(context: SidebarMenuFactoryContext): boolean {
       disabled: connectionStore.treeClipboard?.kind !== "saved-sql-copy" || !savedSqlPasteTargetForNode(node),
     });
     items.push({ label: t("sqlLibrary.exportFile"), action: exportSavedSqlFile, icon: Upload });
-    items.push({ label: "", separator: true });
-    items.push({ label: t("savedSql.renameFile"), action: renameSavedSqlFile, icon: Pencil, shortcut: shortcutRename });
-    items.push({ label: "", separator: true });
-    items.push({ label: t("savedSql.deleteFile"), action: deleteSavedSqlFile, icon: Trash2, shortcut: shortcutDelete, variant: "destructive" as const });
+    if (!isReadOnly) {
+      items.push({ label: "", separator: true });
+      items.push({ label: t("savedSql.renameFile"), action: renameSavedSqlFile, icon: Pencil, shortcut: shortcutRename });
+      items.push({ label: "", separator: true });
+      items.push({ label: t("savedSql.deleteFile"), action: deleteSavedSqlFile, icon: Trash2, shortcut: shortcutDelete, variant: "destructive" as const });
+    }
     return true;
   }
   // 5. Redis DB / Mongo DB

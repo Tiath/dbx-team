@@ -3268,6 +3268,8 @@ export interface QueryTab extends ResultPayload, ResultViewState, ResultResidenc
   autoCommitSessionTxnRolledBackNotified?: boolean;
 }
 
+export type SavedSqlScope = "personal" | "team";
+
 export interface SavedSqlFolder {
   id: string;
   connectionId: string;
@@ -3276,6 +3278,7 @@ export interface SavedSqlFolder {
   orderIndex?: number;
   createdAt: string;
   updatedAt: string;
+  scope?: SavedSqlScope;
 }
 
 export interface SavedSqlFile {
@@ -3296,6 +3299,7 @@ export interface SavedSqlFile {
   openedAt?: string;
   createdAt: string;
   updatedAt: string;
+  scope?: SavedSqlScope;
 }
 
 export interface SavedSqlLibrary {

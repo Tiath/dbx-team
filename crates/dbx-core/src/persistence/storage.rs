@@ -54,7 +54,7 @@ use crate::persistence::task_history::{
     TransferRunMode, TransferRunOwnershipPolicy, TransferRunTargetTableNameCase,
 };
 use crate::prompt_template::PromptTemplate;
-use crate::saved_sql::{SavedSqlFile, SavedSqlFolder, SavedSqlLibrary};
+use crate::saved_sql::{SavedSqlFile, SavedSqlFolder, SavedSqlLibrary, SavedSqlScope};
 
 #[path = "credential_reset.rs"]
 mod credential_reset;
@@ -1503,7 +1503,8 @@ const SCHEMA_STATEMENTS: &[&str] = &[
         name TEXT NOT NULL DEFAULT '',
         order_index INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL DEFAULT '',
-        updated_at TEXT NOT NULL DEFAULT ''
+        updated_at TEXT NOT NULL DEFAULT '',
+        owner_user_id TEXT NOT NULL DEFAULT ''
     )",
     "CREATE TABLE IF NOT EXISTS saved_sql_files (
         is_default_query INTEGER NOT NULL DEFAULT 0,
@@ -1519,7 +1520,8 @@ const SCHEMA_STATEMENTS: &[&str] = &[
         open_count INTEGER NOT NULL DEFAULT 0,
         opened_at TEXT,
         created_at TEXT NOT NULL DEFAULT '',
-        updated_at TEXT NOT NULL DEFAULT ''
+        updated_at TEXT NOT NULL DEFAULT '',
+        owner_user_id TEXT NOT NULL DEFAULT ''
     )",
     "CREATE TABLE IF NOT EXISTS ai_configs (
         id TEXT PRIMARY KEY,
@@ -3574,22 +3576,31 @@ fn ensure_history_columns_sync(conn: &Connection) -> Result<(), String> {
 }
 
 fn ensure_saved_sql_columns_sync(conn: &Connection) -> Result<(), String> {
-    const FOLDER_COLUMNS: &[(&str, &str)] =
-        &[("parent_folder_id", "TEXT"), ("order_index", "INTEGER NOT NULL DEFAULT 0")];
+    const FOLDER_COLUMNS: &[(&str, &str)] = &[
+        ("parent_folder_id", "TEXT"),
+        ("order_index", "INTEGER NOT NULL DEFAULT 0"),
+        ("owner_user_id", "TEXT NOT NULL DEFAULT ''"),
+    ];
     const FILE_COLUMNS: &[(&str, &str)] = &[
         ("is_default_query", "INTEGER NOT NULL DEFAULT 0"),
         ("catalog_name", "TEXT"),
         ("order_index", "INTEGER NOT NULL DEFAULT 0"),
         ("open_count", "INTEGER NOT NULL DEFAULT 0"),
         ("opened_at", "TEXT"),
+        ("owner_user_id", "TEXT NOT NULL DEFAULT ''"),
     ];
 
     ensure_table_columns(conn, "saved_sql_folders", FOLDER_COLUMNS)?;
     ensure_table_columns(conn, "saved_sql_files", FILE_COLUMNS)?;
     conn.execute_batch(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_saved_sql_default_scope
-         ON saved_sql_files(connection_id, COALESCE(catalog_name, ''), database_name)
-         WHERE is_default_query = 1;",
+        "DROP INDEX IF EXISTS idx_saved_sql_default_scope;
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_saved_sql_default_owner_scope
+         ON saved_sql_files(owner_user_id, connection_id, COALESCE(catalog_name, ''), database_name)
+         WHERE is_default_query = 1;
+         CREATE INDEX IF NOT EXISTS idx_saved_sql_folders_owner
+         ON saved_sql_folders(owner_user_id);
+         CREATE INDEX IF NOT EXISTS idx_saved_sql_files_owner
+         ON saved_sql_files(owner_user_id);",
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -6664,6 +6675,8 @@ impl Storage {
             )
             .map_err(|e| e.to_string())?;
             tx.execute("DELETE FROM ai_conversations WHERE owner_user_id = ?1", [&uid]).map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM saved_sql_files WHERE owner_user_id = ?1", [&uid]).map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM saved_sql_folders WHERE owner_user_id = ?1", [&uid]).map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())
         })
         .await
@@ -9575,6 +9588,7 @@ impl Storage {
                         order_index: row.get(4)?,
                         created_at: row.get(5)?,
                         updated_at: row.get(6)?,
+                        scope: None,
                     })
                 })
                 .map_err(|e| e.to_string())?
@@ -9605,6 +9619,7 @@ impl Storage {
                         created_at: row.get(11)?,
                         updated_at: row.get(12)?,
                         is_default_query: row.get(13)?,
+                        scope: None,
                     })
                 })
                 .map_err(|e| e.to_string())?
@@ -9642,6 +9657,7 @@ impl Storage {
                         created_at: row.get(11)?,
                         updated_at: row.get(12)?,
                         is_default_query: row.get(13)?,
+                        scope: None,
                     })
                 })
                 .map_err(|e| e.to_string())?
@@ -9670,6 +9686,7 @@ impl Storage {
                         order_index: row.get(4)?,
                         created_at: row.get(5)?,
                         updated_at: row.get(6)?,
+                        scope: None,
                     })
                 })
                 .map_err(|e| e.to_string())?
@@ -9700,6 +9717,7 @@ impl Storage {
                         created_at: row.get(10)?,
                         updated_at: row.get(11)?,
                         is_default_query: row.get(12)?,
+                        scope: None,
                     })
                 })
                 .map_err(|e| e.to_string())?
@@ -9737,6 +9755,7 @@ impl Storage {
                     created_at: row.get(11)?,
                     updated_at: row.get(12)?,
                     is_default_query: row.get(13)?,
+                    scope: None,
                 })
             }) {
                 Ok(file) => Ok(Some(file)),
@@ -9872,6 +9891,385 @@ impl Storage {
         let id = id.to_string();
         self.with_conn(move |conn| {
             conn.execute("DELETE FROM saved_sql_files WHERE id = ?1", [id]).map(|_| ()).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    pub async fn load_team_saved_sql_library_summary(&self, user_id: &str) -> Result<SavedSqlLibrary, String> {
+        let uid = user_id.trim().to_string();
+        self.with_conn(move |conn| {
+            let scope_for_owner = |owner: &str| {
+                if owner.is_empty() {
+                    SavedSqlScope::Team
+                } else {
+                    SavedSqlScope::Personal
+                }
+            };
+
+            let mut folder_stmt = conn
+                .prepare(
+                    "SELECT id, connection_id, parent_folder_id, name, order_index, created_at, updated_at, owner_user_id \
+                     FROM saved_sql_folders \
+                     WHERE owner_user_id = ?1 OR owner_user_id = '' \
+                     ORDER BY COALESCE(parent_folder_id, ''), order_index, connection_id, name COLLATE NOCASE",
+                )
+                .map_err(|e| e.to_string())?;
+            let folders = folder_stmt
+                .query_map([&uid], |row| {
+                    let owner: String = row.get(7)?;
+                    Ok(SavedSqlFolder {
+                        id: row.get(0)?,
+                        connection_id: row.get(1)?,
+                        parent_folder_id: row.get(2)?,
+                        name: row.get(3)?,
+                        order_index: row.get(4)?,
+                        created_at: row.get(5)?,
+                        updated_at: row.get(6)?,
+                        scope: Some(scope_for_owner(&owner)),
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+
+            let mut file_stmt = conn
+                .prepare(
+                    "SELECT id, connection_id, folder_id, name, database_name, catalog_name, schema_name, order_index, open_count, opened_at, created_at, updated_at, is_default_query, owner_user_id \
+                     FROM saved_sql_files \
+                     WHERE owner_user_id = ?1 OR (owner_user_id = '' AND is_default_query = 0) \
+                     ORDER BY COALESCE(folder_id, ''), order_index, connection_id, name COLLATE NOCASE",
+                )
+                .map_err(|e| e.to_string())?;
+            let files = file_stmt
+                .query_map([&uid], |row| {
+                    let owner: String = row.get(13)?;
+                    Ok(SavedSqlFile {
+                        id: row.get(0)?,
+                        connection_id: row.get(1)?,
+                        folder_id: row.get(2)?,
+                        name: row.get(3)?,
+                        database: row.get(4)?,
+                        catalog: row.get(5)?,
+                        schema: row.get(6)?,
+                        sql: String::new(),
+                        sql_loaded: false,
+                        order_index: row.get(7)?,
+                        open_count: row.get(8)?,
+                        opened_at: row.get(9)?,
+                        created_at: row.get(10)?,
+                        updated_at: row.get(11)?,
+                        is_default_query: row.get(12)?,
+                        scope: Some(scope_for_owner(&owner)),
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+
+            Ok(SavedSqlLibrary { folders, files })
+        })
+        .await
+    }
+
+    pub async fn load_team_saved_sql_file_with_owner(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, SavedSqlFile)>, String> {
+        let id = id.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, connection_id, folder_id, name, database_name, catalog_name, schema_name, sql_text, order_index, open_count, opened_at, created_at, updated_at, is_default_query, owner_user_id \
+                     FROM saved_sql_files WHERE id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            match stmt.query_row([id], |row| {
+                let is_default_query: bool = row.get(13)?;
+                let owner: String = row.get(14)?;
+                let scope = if owner.is_empty() {
+                    SavedSqlScope::Team
+                } else {
+                    SavedSqlScope::Personal
+                };
+                Ok((
+                    owner,
+                    SavedSqlFile {
+                        id: row.get(0)?,
+                        connection_id: row.get(1)?,
+                        folder_id: row.get(2)?,
+                        name: row.get(3)?,
+                        database: row.get(4)?,
+                        catalog: row.get(5)?,
+                        schema: row.get(6)?,
+                        sql: row.get(7)?,
+                        sql_loaded: true,
+                        order_index: row.get(8)?,
+                        open_count: row.get(9)?,
+                        opened_at: row.get(10)?,
+                        created_at: row.get(11)?,
+                        updated_at: row.get(12)?,
+                        is_default_query,
+                        scope: Some(scope),
+                    },
+                ))
+            }) {
+                Ok((owner, file)) => {
+                    if owner.is_empty() && file.is_default_query {
+                        Ok(None)
+                    } else {
+                        Ok(Some((owner, file)))
+                    }
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(err) => Err(err.to_string()),
+            }
+        })
+        .await
+    }
+
+    pub async fn load_team_saved_sql_folder_owner(&self, id: &str) -> Result<Option<String>, String> {
+        let id = id.to_string();
+        self.with_conn(move |conn| {
+            match conn.query_row("SELECT owner_user_id FROM saved_sql_folders WHERE id = ?1", [id], |row| {
+                row.get::<_, String>(0)
+            }) {
+                Ok(owner) => Ok(Some(owner)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(err) => Err(err.to_string()),
+            }
+        })
+        .await
+    }
+
+    pub async fn save_team_saved_sql_folder(
+        &self,
+        target_owner_user_id: &str,
+        folder: &SavedSqlFolder,
+    ) -> Result<SavedSqlFolder, String> {
+        let owner = target_owner_user_id.trim().to_string();
+        let folder = folder.clone();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+            if let Ok(existing_owner) = tx.query_row(
+                "SELECT owner_user_id FROM saved_sql_folders WHERE id = ?1",
+                [&folder.id],
+                |row| row.get::<_, String>(0),
+            ) {
+                if existing_owner != owner {
+                    return Err("Saved SQL folder belongs to another scope or user".to_string());
+                }
+            }
+            if let Some(ref parent_id) = folder.parent_folder_id {
+                if parent_id == &folder.id {
+                    return Err("Folder cannot be its own parent".to_string());
+                }
+                match tx.query_row(
+                    "SELECT owner_user_id FROM saved_sql_folders WHERE id = ?1",
+                    [parent_id],
+                    |row| row.get::<_, String>(0),
+                ) {
+                    Ok(parent_owner) if parent_owner == owner => {}
+                    Ok(_) => return Err("Parent folder belongs to another scope or user".to_string()),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => {
+                        return Err("Parent folder does not exist in target scope".to_string());
+                    }
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
+
+            tx.execute(
+                "INSERT INTO saved_sql_folders (id, connection_id, parent_folder_id, name, order_index, created_at, updated_at, owner_user_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                 connection_id = excluded.connection_id, \
+                 parent_folder_id = excluded.parent_folder_id, \
+                 name = excluded.name, \
+                 order_index = excluded.order_index, \
+                 updated_at = excluded.updated_at \
+                 WHERE saved_sql_folders.owner_user_id = excluded.owner_user_id",
+                params![
+                    folder.id,
+                    folder.connection_id,
+                    folder.parent_folder_id,
+                    folder.name,
+                    folder.order_index,
+                    folder.created_at,
+                    folder.updated_at,
+                    owner
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+
+            let scope = if owner.is_empty() { SavedSqlScope::Team } else { SavedSqlScope::Personal };
+            Ok(SavedSqlFolder { scope: Some(scope), ..folder })
+        })
+        .await
+    }
+
+    pub async fn delete_team_saved_sql_folder(&self, target_owner_user_id: &str, id: &str) -> Result<bool, String> {
+        let owner = target_owner_user_id.trim().to_string();
+        let id = id.to_string();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+            let exists = match tx.query_row("SELECT owner_user_id FROM saved_sql_folders WHERE id = ?1", [&id], |row| {
+                row.get::<_, String>(0)
+            }) {
+                Ok(existing_owner) if existing_owner == owner => true,
+                Ok(_) => return Err("Saved SQL folder belongs to another scope or user".to_string()),
+                Err(rusqlite::Error::QueryReturnedNoRows) => false,
+                Err(err) => return Err(err.to_string()),
+            };
+            if !exists {
+                return Ok(false);
+            }
+            let mut folder_ids = vec![id];
+            let mut index = 0;
+            while index < folder_ids.len() {
+                let parent_id = folder_ids[index].clone();
+                let mut stmt = tx
+                    .prepare("SELECT id FROM saved_sql_folders WHERE parent_folder_id = ?1 AND owner_user_id = ?2")
+                    .map_err(|e| e.to_string())?;
+                let child_ids = stmt
+                    .query_map(params![parent_id.as_str(), owner.as_str()], |row| row.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                folder_ids.extend(child_ids);
+                index += 1;
+            }
+            for folder_id in folder_ids.iter().rev() {
+                tx.execute(
+                    "DELETE FROM saved_sql_files WHERE folder_id = ?1 AND owner_user_id = ?2",
+                    params![folder_id.as_str(), owner.as_str()],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.execute(
+                    "DELETE FROM saved_sql_folders WHERE id = ?1 AND owner_user_id = ?2",
+                    params![folder_id.as_str(), owner.as_str()],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(true)
+        })
+        .await
+    }
+
+    pub async fn save_team_saved_sql_file(
+        &self,
+        target_owner_user_id: &str,
+        file: &SavedSqlFile,
+    ) -> Result<SavedSqlFile, String> {
+        let owner = target_owner_user_id.trim().to_string();
+        let mut file = file.clone();
+        if owner.is_empty() {
+            file.is_default_query = false;
+        }
+        self.with_conn(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+            if let Ok(existing_owner) = tx.query_row(
+                "SELECT owner_user_id FROM saved_sql_files WHERE id = ?1",
+                [&file.id],
+                |row| row.get::<_, String>(0),
+            ) {
+                if existing_owner != owner {
+                    return Err("Saved SQL file belongs to another scope or user".to_string());
+                }
+            }
+            if let Some(ref folder_id) = file.folder_id {
+                match tx.query_row(
+                    "SELECT owner_user_id FROM saved_sql_folders WHERE id = ?1",
+                    [folder_id],
+                    |row| row.get::<_, String>(0),
+                ) {
+                    Ok(folder_owner) if folder_owner == owner => {}
+                    Ok(_) => return Err("Target folder belongs to another scope or user".to_string()),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => {
+                        return Err("Target folder does not exist in target scope".to_string());
+                    }
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
+
+            tx.execute(
+                "INSERT INTO saved_sql_files \
+                 (id, connection_id, folder_id, name, database_name, catalog_name, schema_name, sql_text, order_index, open_count, opened_at, created_at, updated_at, is_default_query, owner_user_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                 connection_id = excluded.connection_id, \
+                 folder_id = excluded.folder_id, \
+                 name = excluded.name, \
+                 database_name = excluded.database_name, \
+                 catalog_name = excluded.catalog_name, \
+                 schema_name = excluded.schema_name, \
+                 sql_text = CASE WHEN ?16 THEN excluded.sql_text ELSE saved_sql_files.sql_text END, \
+                 order_index = excluded.order_index, \
+                 open_count = excluded.open_count, \
+                 opened_at = excluded.opened_at, \
+                 updated_at = excluded.updated_at, \
+                 is_default_query = excluded.is_default_query \
+                 WHERE saved_sql_files.owner_user_id = excluded.owner_user_id",
+                params![
+                    file.id,
+                    file.connection_id,
+                    file.folder_id,
+                    file.name,
+                    file.database,
+                    file.catalog,
+                    file.schema,
+                    file.sql,
+                    file.order_index,
+                    file.open_count,
+                    file.opened_at,
+                    file.created_at,
+                    file.updated_at,
+                    file.is_default_query,
+                    owner,
+                    file.sql_loaded
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+
+            let scope = if owner.is_empty() { SavedSqlScope::Team } else { SavedSqlScope::Personal };
+            Ok(SavedSqlFile { scope: Some(scope), ..file })
+        })
+        .await
+    }
+
+    pub async fn save_team_default_query_content(
+        &self,
+        user_id: &str,
+        id: &str,
+        sql: &str,
+        updated_at: &str,
+    ) -> Result<(), String> {
+        let (uid, id, sql, updated_at) =
+            (user_id.trim().to_string(), id.to_string(), sql.to_string(), updated_at.to_string());
+        self.with_conn(move |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE saved_sql_files SET sql_text = ?2, updated_at = ?3 WHERE id = ?1 AND is_default_query = 1 AND owner_user_id = ?4",
+                    params![id, sql, updated_at, uid],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Err("Default query no longer exists".to_string());
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_team_saved_sql_file(&self, target_owner_user_id: &str, id: &str) -> Result<bool, String> {
+        let owner = target_owner_user_id.trim().to_string();
+        let id = id.to_string();
+        self.with_conn(move |conn| {
+            let changed = conn
+                .execute("DELETE FROM saved_sql_files WHERE id = ?1 AND owner_user_id = ?2", params![id, owner])
+                .map_err(|e| e.to_string())?;
+            Ok(changed > 0)
         })
         .await
     }
@@ -11708,7 +12106,7 @@ mod tests {
     #[cfg(feature = "mq-admin")]
     use crate::mqtt::types::{MqttMessage, MqttMessageDirection};
     use crate::persistence::secret_codec::{managed_key_path, SecretCodec, SecretKeyPolicy};
-    use crate::saved_sql::{SavedSqlFile, SavedSqlFolder, SavedSqlLibrary};
+    use crate::saved_sql::{SavedSqlFile, SavedSqlFolder, SavedSqlLibrary, SavedSqlScope};
     use rusqlite::{Connection, TransactionBehavior};
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17382,6 +17780,7 @@ mod tests {
             opened_at: None,
             created_at: "2026-06-27T00:00:00Z".to_string(),
             updated_at: "2026-06-27T00:00:00Z".to_string(),
+            scope: None,
         };
 
         storage.save_saved_sql_file(&file).await.unwrap();
@@ -17424,6 +17823,7 @@ mod tests {
             opened_at: None,
             created_at: "2026-06-27T00:00:00Z".to_string(),
             updated_at: "2026-06-27T00:00:00Z".to_string(),
+            scope: None,
         };
         storage.save_saved_sql_file(&file).await.unwrap();
 
@@ -17493,6 +17893,7 @@ mod tests {
             opened_at: None,
             created_at: "2026-08-12".to_string(),
             updated_at: "2026-08-12".to_string(),
+            scope: None,
         };
         storage.save_saved_sql_file(&external).await.unwrap();
         drop(storage);
@@ -18654,6 +19055,7 @@ mod tests {
                         order_index: 0,
                         created_at: String::new(),
                         updated_at: String::new(),
+                        scope: None,
                     },
                     SavedSqlFolder {
                         id: "duplicate-folder".to_string(),
@@ -18663,6 +19065,7 @@ mod tests {
                         order_index: 1,
                         created_at: String::new(),
                         updated_at: String::new(),
+                        scope: None,
                     },
                 ],
                 files: Vec::new(),

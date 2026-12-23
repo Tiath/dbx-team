@@ -137,7 +137,7 @@ import { rememberExternalSqlFileTarget, resolveExternalSqlFileTarget, resolveExt
 import { localSqlSaveFileName } from "@/lib/sql/localSqlSaveFileName";
 import { externalSqlFileOpenErrorMessage, externalSqlEditorMaxBytes, isSqlFilePath, isSqlOrScriptFilePath, queryTabExternalFilePath, sqlFileTitleFromPath } from "@/lib/sql/sqlFileOpen";
 
-import type { ConnectionConfig, DatabaseType, ObjectBrowserFilter, ObjectSourceKind, PackageMemberFocus, QueryTab, TableInfoTab, TabOutputView, TreeNode } from "@/types/database";
+import type { ConnectionConfig, DatabaseType, ObjectBrowserFilter, ObjectSourceKind, PackageMemberFocus, QueryTab, SavedSqlScope, TableInfoTab, TabOutputView, TreeNode } from "@/types/database";
 import { OPEN_PLUGIN_SETTINGS, type PluginCenterFocus } from "@/lib/plugins/pluginCenterNavigation";
 import { parsePluginInstallDeepLink } from "@/lib/plugins/pluginInstallDeepLink";
 import { createFrontendPluginRegistry, pluginConnectionProviderDefaultPort } from "@/lib/plugins/frontendPlugin";
@@ -827,6 +827,7 @@ const showMultiDbExecuteDialog = ref(false);
 const multiExecuteSql = ref("");
 const multiExecuteSourceTabId = ref("");
 const saveSqlName = ref("");
+const saveSqlTargetScope = ref<SavedSqlScope>("personal");
 // The name we suggested from the tab title. Only a name that is still
 // untouched can be auto-adjusted on a conflict — a name the user typed is
 // never quietly saved under a different one.
@@ -2158,7 +2159,9 @@ const savedSqlHistoryItems = computed(() => {
   });
 });
 const saveSqlFolders = computed(() => {
-  const folderById = new Map(savedSqlStore.allFolders.map((folder) => [folder.id, folder]));
+  const scopedAllFolders = settingsStore.isTeamMode ? savedSqlStore.allFolders.filter((folder) => (saveSqlTargetScope.value === "team" ? folder.scope === "team" : folder.scope !== "team")) : savedSqlStore.allFolders;
+  const scopedTreeOrder = settingsStore.isTeamMode ? savedSqlStore.allFoldersTreeOrder.filter((folder) => (saveSqlTargetScope.value === "team" ? folder.scope === "team" : folder.scope !== "team")) : savedSqlStore.allFoldersTreeOrder;
+  const folderById = new Map(scopedAllFolders.map((folder) => [folder.id, folder]));
   const pathForFolder = (folderId: string) => {
     const parts: string[] = [];
     const seen = new Set<string>();
@@ -2170,7 +2173,7 @@ const saveSqlFolders = computed(() => {
     }
     return parts.join(" / ");
   };
-  return savedSqlStore.allFoldersTreeOrder.map((folder) => ({
+  return scopedTreeOrder.map((folder) => ({
     ...folder,
     displayName: pathForFolder(folder.id) || folder.name,
   }));
@@ -2179,7 +2182,7 @@ const newSaveSqlFolderName = computed(() => {
   const context = saveSqlDialogFolderContext();
   if (!context) return undefined;
   const database = defaultSaveSqlFolderNameForContext(context);
-  if (!database || savedSqlStore.listFolders(context.connectionId).some((folder) => folder.name === database)) return undefined;
+  if (!database || savedSqlStore.listFolders(context.connectionId, settingsStore.isTeamMode ? saveSqlTargetScope.value : undefined).some((folder) => folder.name === database)) return undefined;
   return database;
 });
 
@@ -3057,18 +3060,37 @@ function defaultSaveSqlFolderName(tab: QueryTab): string | undefined {
   return tab.mode === "query" ? defaultSaveSqlFolderNameForContext(tab) : undefined;
 }
 
-function resetSaveSqlFolderForContext(context: { connectionId: string; database: string }) {
+function resetSaveSqlFolderForContext(context: { connectionId: string; database: string }, scope: SavedSqlScope = "personal") {
+  saveSqlTargetScope.value = settingsStore.isTeamMode && settingsStore.canManageServerAdmin ? scope : "personal";
   const database = defaultSaveSqlFolderNameForContext(context);
-  const folder = database ? savedSqlStore.listFolders(context.connectionId).find((candidate) => candidate.name === database) : undefined;
+  const folder = database ? savedSqlStore.listFolders(context.connectionId, settingsStore.isTeamMode ? saveSqlTargetScope.value : undefined).find((candidate) => candidate.name === database) : undefined;
   resetSaveSqlFolderSelection(folder?.id ?? (database ? DATABASE_SAVED_SQL_FOLDER : ROOT_SAVED_SQL_FOLDER));
 }
 
-function resetSaveSqlFolderForTab(tab: QueryTab) {
+function resetSaveSqlFolderForTab(tab: QueryTab, scope: SavedSqlScope = "personal") {
+  saveSqlTargetScope.value = settingsStore.isTeamMode && settingsStore.canManageServerAdmin ? scope : "personal";
   if (tab.mode !== "query") {
     resetSaveSqlFolderSelection(ROOT_SAVED_SQL_FOLDER);
     return;
   }
-  resetSaveSqlFolderForContext(tab);
+  resetSaveSqlFolderForContext(tab, saveSqlTargetScope.value);
+}
+
+function selectSaveSqlTargetScope(nextScope: SavedSqlScope) {
+  const allowedScope: SavedSqlScope = settingsStore.isTeamMode && settingsStore.canManageServerAdmin ? nextScope : "personal";
+  if (saveSqlTargetScope.value === allowedScope) return;
+  cancelCreateSaveSqlFolder();
+  const context = saveSqlDialogFolderContext();
+  if (context) {
+    resetSaveSqlFolderForContext(context, allowedScope);
+  } else {
+    saveSqlTargetScope.value = allowedScope;
+    resetSaveSqlFolderSelection(ROOT_SAVED_SQL_FOLDER);
+  }
+}
+
+function saveSqlScopeButtonClass(scope: SavedSqlScope) {
+  return saveSqlTargetScope.value === scope ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground";
 }
 
 /**
@@ -3127,19 +3149,22 @@ async function saveTabForCloseAll(tabId: string): Promise<boolean> {
   if (await saveExternalSqlPath(tab)) return !queryStore.isTabDirty(tab);
 
   const existing = tab.savedSqlId ? savedSqlStore.getFile(tab.savedSqlId) : undefined;
+  const writableExisting = existing && !savedSqlStore.isReadOnlyFile(existing) ? existing : undefined;
   const target = savedSqlTargetForSave(tab);
   let saveName = existing?.name || suggestedSavedSqlName(tab);
   for (let attempt = 0; attempt < SAVE_SQL_NAME_ATTEMPTS; attempt++) {
     try {
+      const writeScope = writableExisting?.scope ?? (settingsStore.isTeamMode ? "personal" : undefined);
       const saved = await savedSqlStore.saveFile({
-        id: existing?.id,
+        id: writableExisting?.id,
         connectionId: target.connectionId,
-        folderId: existing ? existing.folderId : await savedSqlStore.ensureDatabaseFolder(target.connectionId, defaultSaveSqlFolderName(tab)),
+        folderId: writableExisting ? writableExisting.folderId : await savedSqlStore.ensureDatabaseFolder(target.connectionId, defaultSaveSqlFolderName(tab), writeScope),
         name: saveName,
         database: target.database,
         catalog: target.catalog,
         schema: target.schema,
         sql: await formattedSqlForSave(tab),
+        scope: writeScope,
       });
       queryStore.linkSavedSql(tab.id, saved.id, saved.name);
       queryStore.markTabClean(tab);
@@ -3228,7 +3253,7 @@ async function handleSaveTab(tabId: string) {
     return;
   }
   const existing = tab.savedSqlId ? savedSqlStore.getFile(tab.savedSqlId) : undefined;
-  if (existing) {
+  if (existing && !savedSqlStore.isReadOnlyFile(existing)) {
     try {
       const target = savedSqlTargetForSave(tab);
       const updated = await savedSqlStore.saveFile({
@@ -3240,6 +3265,7 @@ async function handleSaveTab(tabId: string) {
         catalog: target.catalog,
         schema: target.schema,
         sql: await formattedSqlForSave(tab),
+        scope: existing.scope,
       });
       queryStore.linkSavedSql(tab.id, updated.id, updated.name);
       queryStore.markTabClean(tab);
@@ -3282,7 +3308,7 @@ async function openSaveSqlDialog(tabId?: string) {
   }
   if (await saveExternalSqlPath(tab)) return;
   const existing = tab.savedSqlId ? savedSqlStore.getFile(tab.savedSqlId) : undefined;
-  if (existing) {
+  if (existing && !savedSqlStore.isReadOnlyFile(existing)) {
     try {
       const target = savedSqlTargetForSave(tab);
       const updated = await savedSqlStore.saveFile({
@@ -3294,6 +3320,7 @@ async function openSaveSqlDialog(tabId?: string) {
         catalog: target.catalog,
         schema: target.schema,
         sql: await formattedSqlForSave(tab),
+        scope: existing.scope,
       });
       queryStore.linkSavedSql(tab.id, updated.id, updated.name);
       queryStore.markTabClean(tab);
@@ -3416,9 +3443,10 @@ async function handleSaveSqlFolderSelect(value: string) {
   const context = saveSqlDialogFolderContext();
   if (!context) return;
   const target = savedSqlDefaultTargetForWrite(context);
+  const dialogScope = settingsStore.isTeamMode ? saveSqlTargetScope.value : undefined;
   await selectSaveSqlFolder(
     value,
-    async () => (await savedSqlStore.createFolder(target.connectionId, value)).id,
+    async () => (await savedSqlStore.createFolder(target.connectionId, value, undefined, dialogScope)).id,
     (error: any) => toast(t("savedSql.createFolderFailed", { message: error?.message || String(error) }), 5000),
   );
 }
@@ -3445,9 +3473,10 @@ async function handleSaveSqlNewFolderConfirm(): Promise<boolean> {
   }
 
   const target = savedSqlDefaultTargetForWrite(context);
+  const dialogScope = settingsStore.isTeamMode ? saveSqlTargetScope.value : undefined;
   return await confirmCreateSaveSqlFolder(
     async (folderName) => {
-      const created = await savedSqlStore.createFolder(target.connectionId, folderName);
+      const created = await savedSqlStore.createFolder(target.connectionId, folderName, undefined, dialogScope);
       return created.id;
     },
     (error: any) => toast(t("savedSql.createFolderFailed", { message: error?.message || String(error) }), 5000),
@@ -3483,10 +3512,11 @@ async function confirmSaveSqlToLibrary() {
   const name = saveSqlName.value.trim();
   if ((!objectPayload && (!tab || !tab.sql.trim())) || (objectPayload && !objectPayload.sql.trim()) || !name) return;
   const folderContext = objectPayload ?? tab!;
+  const dialogScope = settingsStore.isTeamMode ? saveSqlTargetScope.value : undefined;
   if (saveSqlFolderId.value === DATABASE_SAVED_SQL_FOLDER) {
     const selected = await selectSaveSqlFolder(
       DATABASE_SAVED_SQL_FOLDER,
-      async () => (await savedSqlStore.ensureDatabaseFolder(folderContext.connectionId, defaultSaveSqlFolderNameForContext(folderContext))) ?? ROOT_SAVED_SQL_FOLDER,
+      async () => (await savedSqlStore.ensureDatabaseFolder(folderContext.connectionId, defaultSaveSqlFolderNameForContext(folderContext), dialogScope)) ?? ROOT_SAVED_SQL_FOLDER,
       (error: unknown) => toast(t("savedSql.createFolderFailed", { message: savedSqlErrorMessage(error, t) }), 5000),
     );
     if (!selected) return;
@@ -3504,12 +3534,14 @@ async function confirmSaveSqlToLibrary() {
       })
     : await formattedSqlForSave(tab!);
   if (!sql.trim()) return;
+  const existingTabFile = !objectPayload && tab?.savedSqlId ? savedSqlStore.getFile(tab.savedSqlId) : undefined;
+  const reusableSavedId = existingTabFile && !savedSqlStore.isReadOnlyFile(existingTabFile) && (!dialogScope || (existingTabFile.scope ?? "personal") === dialogScope) ? existingTabFile.id : undefined;
   let saveName = defaultSavedSqlName(name);
   let adjusted = false;
   for (let attempt = 0; ; attempt++) {
     try {
       const saved = await savedSqlStore.saveFile({
-        id: objectPayload ? undefined : tab!.savedSqlId,
+        id: reusableSavedId,
         connectionId: target.connectionId,
         folderId: selectedSaveSqlFolderId(),
         name: saveName,
@@ -3517,6 +3549,7 @@ async function confirmSaveSqlToLibrary() {
         catalog: target.catalog,
         schema: target.schema,
         sql,
+        scope: dialogScope,
       });
       if (!objectPayload && tab) {
         queryStore.linkSavedSql(tab.id, saved.id, saved.name);
@@ -6993,6 +7026,17 @@ onUnmounted(() => {
             <DialogTitle>{{ t("savedSql.saveToLibrary") }}</DialogTitle>
           </DialogHeader>
           <div class="space-y-3">
+            <div v-if="settingsStore.isTeamMode && settingsStore.canManageServerAdmin" class="space-y-1.5">
+              <label class="text-xs font-medium text-muted-foreground">{{ t("savedSql.saveScope") }}</label>
+              <div class="grid grid-cols-2 gap-1 rounded-md bg-muted/60 p-0.5 text-xs">
+                <button type="button" data-test="save-sql-scope-personal" class="h-7 rounded px-2 font-medium transition-colors" :class="saveSqlScopeButtonClass('personal')" @click="selectSaveSqlTargetScope('personal')">
+                  {{ t("savedSql.personalSpace") }}
+                </button>
+                <button type="button" data-test="save-sql-scope-team" class="h-7 rounded px-2 font-medium transition-colors" :class="saveSqlScopeButtonClass('team')" @click="selectSaveSqlTargetScope('team')">
+                  {{ t("savedSql.teamSpace") }}
+                </button>
+              </div>
+            </div>
             <div class="space-y-1.5">
               <label class="text-xs font-medium text-muted-foreground">{{ t("savedSql.fileName") }}</label>
               <Input v-model="saveSqlName" @keydown.enter.prevent="confirmSaveSqlToLibrary" />

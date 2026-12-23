@@ -1664,4 +1664,642 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn team_saved_sql_library_isolates_personal_and_filters_team_shared() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dbx_core::persistence::test_storage::open(&dir.path().join("dbx.db")).await.unwrap();
+        let app_state = Arc::new(AppState::new(storage));
+        let team_runtime =
+            Arc::new(TeamRuntime::open(TeamRuntimeConfig::from_data_dir(dir.path())).await.expect("open team runtime"));
+        app_state.set_team_runtime(team_runtime.clone());
+
+        {
+            let sr_cfg: dbx_core::models::connection::ConnectionConfig = serde_json::from_value(serde_json::json!({
+                "id": "sr-prod",
+                "name": "Prod StarRocks",
+                "db_type": "mysql",
+                "driver_profile": "starrocks",
+                "host": "10.0.0.10",
+                "port": 9030,
+                "username": "sr_svc",
+                "password": "",
+                "database": "analytics"
+            }))
+            .unwrap();
+            let nacos_cfg: dbx_core::models::connection::ConnectionConfig = serde_json::from_value(serde_json::json!({
+                "id": "nacos-prod",
+                "name": "Prod Nacos",
+                "db_type": "nacos",
+                "host": "10.0.0.20",
+                "port": 8848,
+                "username": "nacos",
+                "password": "",
+                "database": "public"
+            }))
+            .unwrap();
+            app_state.storage.save_connections(&[sr_cfg.clone(), nacos_cfg.clone()]).await.unwrap();
+            let mut cfgs = app_state.configs.write().await;
+            cfgs.insert("sr-prod".to_string(), sr_cfg);
+            cfgs.insert("nacos-prod".to_string(), nacos_cfg);
+        }
+
+        let web_state = Arc::new(WebState::for_tests(app_state.clone(), dir.path().to_path_buf()));
+        let api = add_team_routes(
+            Router::new()
+                .route("/auth/setup", post(crate::auth::setup))
+                .route("/auth/login", post(crate::auth::login))
+                .route(
+                    "/saved-sql",
+                    get(crate::routes::saved_sql::load_saved_sql_library)
+                        .post(crate::routes::saved_sql::save_saved_sql_file),
+                )
+                .route(
+                    "/saved-sql/{id}",
+                    get(crate::routes::saved_sql::load_saved_sql_file)
+                        .delete(crate::routes::saved_sql::delete_saved_sql_file),
+                )
+                .route("/saved-sql/{id}/default-content", post(crate::routes::saved_sql::save_default_query_content))
+                .route("/saved-sql/folders", post(crate::routes::saved_sql::save_saved_sql_folder))
+                .route("/saved-sql/folders/{id}", delete(crate::routes::saved_sql::delete_saved_sql_folder)),
+        )
+        .layer(middleware::from_fn_with_state(web_state.clone(), crate::auth::auth_middleware))
+        .with_state(web_state.clone());
+
+        let router = Router::new().nest("/api", api);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        let setup_resp = client
+            .post(format!("http://{addr}/api/auth/setup"))
+            .json(&serde_json::json!({ "username": "admin", "password": "AdminPassword123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(setup_resp.status(), StatusCode::OK);
+        let admin_cookie = extract_cookie(&setup_resp);
+
+        let alice_json: serde_json::Value = client
+            .post(format!("http://{addr}/api/team/users"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "username": "alice",
+                "displayName": "Alice",
+                "password": "AlicePassword123!",
+                "role": "member",
+                "groupIds": []
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let alice_id = alice_json["id"].as_str().unwrap().to_string();
+
+        let bob_json: serde_json::Value = client
+            .post(format!("http://{addr}/api/team/users"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "username": "bob",
+                "displayName": "Bob",
+                "password": "BobPassword123!",
+                "role": "member",
+                "groupIds": []
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bob_id = bob_json["id"].as_str().unwrap().to_string();
+
+        client
+            .post(format!("http://{addr}/api/team/users"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "username": "auditor",
+                "displayName": "Auditor",
+                "password": "AuditorPassword123!",
+                "role": "auditor",
+                "groupIds": []
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        // Grant Alice ONLY database `analytics` on `sr-prod` (NOT `finance_secret`, NOT `nacos-prod`)
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/team/grants"))
+                .header(header::COOKIE, &admin_cookie)
+                .json(&serde_json::json!({
+                    "connectionId": "sr-prod",
+                    "subjectType": "user",
+                    "subjectId": alice_id,
+                    "allDatabases": false,
+                    "databases": ["analytics"],
+                    "perms": { "canQuery": true, "canDml": true, "canDdl": false, "canExport": false, "canAdmin": false }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let alice_cookie = extract_cookie(
+            &client
+                .post(format!("http://{addr}/api/auth/login"))
+                .json(&serde_json::json!({ "username": "alice", "password": "AlicePassword123!" }))
+                .send()
+                .await
+                .unwrap(),
+        );
+        let bob_cookie = extract_cookie(
+            &client
+                .post(format!("http://{addr}/api/auth/login"))
+                .json(&serde_json::json!({ "username": "bob", "password": "BobPassword123!" }))
+                .send()
+                .await
+                .unwrap(),
+        );
+        let auditor_cookie = extract_cookie(
+            &client
+                .post(format!("http://{addr}/api/auth/login"))
+                .json(&serde_json::json!({ "username": "auditor", "password": "AuditorPassword123!" }))
+                .send()
+                .await
+                .unwrap(),
+        );
+
+        // 1. Two members create `isDefaultQuery: true` on the SAME (sr-prod, analytics) without unique-index collision!
+        for (cookie, id, sql_body) in [
+            (&alice_cookie, "default-alice", "SELECT 'alice-scratch';"),
+            (&bob_cookie, "default-bob", "SELECT 'bob-scratch';"),
+        ] {
+            let create_default = client
+                .post(format!("http://{addr}/api/saved-sql"))
+                .header(header::COOKIE, cookie)
+                .json(&serde_json::json!({
+                    "id": id,
+                    "isDefaultQuery": true,
+                    "connectionId": "sr-prod",
+                    "folderId": null,
+                    "name": "default.sql",
+                    "database": "analytics",
+                    "schema": null,
+                    "sql": "",
+                    "createdAt": "2026-12-23T00:00:00Z",
+                    "updatedAt": "2026-12-23T00:00:00Z"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(create_default.status(), StatusCode::OK);
+
+            let autosave_resp = client
+                .post(format!("http://{addr}/api/saved-sql/{id}/default-content"))
+                .header(header::COOKIE, cookie)
+                .json(&serde_json::json!({
+                    "sql": sql_body,
+                    "updatedAt": "2026-12-23T00:05:00Z"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(autosave_resp.status(), StatusCode::OK);
+        }
+
+        // Bob cannot autosave over Alice's default query
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/saved-sql/default-alice/default-content"))
+                .header(header::COOKIE, &bob_cookie)
+                .json(&serde_json::json!({
+                    "sql": "SELECT 'hijacked';",
+                    "updatedAt": "2026-12-23T00:06:00Z"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // 2. Personal folders & files are strictly isolated per user
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/saved-sql/folders"))
+                .header(header::COOKIE, &alice_cookie)
+                .json(&serde_json::json!({
+                    "id": "alice-folder-1",
+                    "connectionId": "sr-prod",
+                    "parentFolderId": null,
+                    "name": "Alice 私人排障",
+                    "orderIndex": 0,
+                    "createdAt": "2026-12-23T00:00:00Z",
+                    "updatedAt": "2026-12-23T00:00:00Z",
+                    "scope": "personal"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/saved-sql"))
+                .header(header::COOKIE, &alice_cookie)
+                .json(&serde_json::json!({
+                    "id": "alice-sql-1",
+                    "isDefaultQuery": false,
+                    "connectionId": "sr-prod",
+                    "folderId": "alice-folder-1",
+                    "name": "my_orders.sql",
+                    "database": "analytics",
+                    "schema": null,
+                    "sql": "SELECT * FROM orders LIMIT 10;",
+                    "createdAt": "2026-12-23T00:00:00Z",
+                    "updatedAt": "2026-12-23T00:00:00Z",
+                    "scope": "personal"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/saved-sql"))
+                .header(header::COOKIE, &bob_cookie)
+                .json(&serde_json::json!({
+                    "id": "bob-sql-1",
+                    "isDefaultQuery": false,
+                    "connectionId": "sr-prod",
+                    "folderId": null,
+                    "name": "bob_private.sql",
+                    "database": "analytics",
+                    "schema": null,
+                    "sql": "SELECT 42;",
+                    "createdAt": "2026-12-23T00:00:00Z",
+                    "updatedAt": "2026-12-23T00:00:00Z"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Bob cannot read, overwrite, or delete Alice's private SQL
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/api/saved-sql/alice-sql-1"))
+                .header(header::COOKIE, &bob_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/saved-sql"))
+                .header(header::COOKIE, &bob_cookie)
+                .json(&serde_json::json!({
+                    "id": "alice-sql-1",
+                    "connectionId": "sr-prod",
+                    "folderId": null,
+                    "name": "hijack.sql",
+                    "database": "analytics",
+                    "schema": null,
+                    "sql": "DROP TABLE orders;",
+                    "createdAt": "2026-12-23T00:00:00Z",
+                    "updatedAt": "2026-12-23T00:00:00Z"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .delete(format!("http://{addr}/api/saved-sql/alice-sql-1"))
+                .header(header::COOKIE, &bob_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. Admin publishes Team Shared folders & scripts across granted and ungranted connections/databases
+        for (fid, cid, name) in
+            [("team-folder-ops", "nacos-prod", "日常订单巡检"), ("team-folder-finance", "sr-prod", "财务核心报表")]
+        {
+            assert_eq!(
+                client
+                    .post(format!("http://{addr}/api/saved-sql/folders"))
+                    .header(header::COOKIE, &admin_cookie)
+                    .json(&serde_json::json!({
+                        "id": fid,
+                        "connectionId": cid,
+                        "parentFolderId": null,
+                        "name": name,
+                        "orderIndex": 0,
+                        "createdAt": "2026-12-23T01:00:00Z",
+                        "updatedAt": "2026-12-23T01:00:00Z",
+                        "scope": "team"
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+        }
+
+        for (id, cid, db, folder_id, name, sql) in [
+            (
+                "team-sr-analytics",
+                "sr-prod",
+                "analytics",
+                Some("team-folder-ops"),
+                "daily_orders.sql",
+                "SELECT count(*) FROM analytics.orders;",
+            ),
+            (
+                "team-sr-finance",
+                "sr-prod",
+                "finance_secret",
+                Some("team-folder-finance"),
+                "payroll.sql",
+                "SELECT * FROM finance_secret.payroll;",
+            ),
+            ("team-nacos", "nacos-prod", "public", None, "nacos_dump.sql", "SELECT * FROM config_info;"),
+        ] {
+            assert_eq!(
+                client
+                    .post(format!("http://{addr}/api/saved-sql"))
+                    .header(header::COOKIE, &admin_cookie)
+                    .json(&serde_json::json!({
+                        "id": id,
+                        "connectionId": cid,
+                        "folderId": folder_id,
+                        "name": name,
+                        "database": db,
+                        "schema": null,
+                        "sql": sql,
+                        "createdAt": "2026-12-23T01:00:00Z",
+                        "updatedAt": "2026-12-23T01:00:00Z",
+                        "scope": "team"
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+        }
+
+        // 4. Verify Alice sees her personal items + ONLY `team-sr-analytics` & `team-folder-ops` (sanitized connectionId)
+        let alice_lib: serde_json::Value = client
+            .get(format!("http://{addr}/api/saved-sql"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let alice_file_ids: Vec<&str> =
+            alice_lib["files"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+        assert!(alice_file_ids.contains(&"default-alice"));
+        assert!(alice_file_ids.contains(&"alice-sql-1"));
+        assert!(alice_file_ids.contains(&"team-sr-analytics"));
+        assert!(!alice_file_ids.contains(&"team-sr-finance"));
+        assert!(!alice_file_ids.contains(&"team-nacos"));
+        assert!(!alice_file_ids.contains(&"bob-sql-1"));
+
+        let alice_folders = alice_lib["folders"].as_array().unwrap();
+        assert_eq!(alice_folders.len(), 2);
+        let ops_folder = alice_folders.iter().find(|f| f["id"] == "team-folder-ops").unwrap();
+        assert_eq!(ops_folder["scope"], "team");
+        assert_eq!(ops_folder["connectionId"], "sr-prod");
+
+        // Direct GET allowed on granted team SQL, 404 on ungranted DB / connection team SQL
+        let loaded_team_sql: serde_json::Value = client
+            .get(format!("http://{addr}/api/saved-sql/team-sr-analytics"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(loaded_team_sql["sql"], "SELECT count(*) FROM analytics.orders;");
+        assert_eq!(loaded_team_sql["scope"], "team");
+
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/api/saved-sql/team-sr-finance"))
+                .header(header::COOKIE, &alice_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/api/saved-sql/team-nacos"))
+                .header(header::COOKIE, &alice_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Auditor sees empty library and 403 on direct file read
+        let auditor_lib: serde_json::Value = client
+            .get(format!("http://{addr}/api/saved-sql"))
+            .header(header::COOKIE, &auditor_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(auditor_lib["folders"].as_array().unwrap().is_empty());
+        assert!(auditor_lib["files"].as_array().unwrap().is_empty());
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/api/saved-sql/team-sr-analytics"))
+                .header(header::COOKIE, &auditor_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 5. Member read-only protection on Team Shared space (403 on create/overwrite/delete) + Copy-to-Personal works
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/saved-sql/folders"))
+                .header(header::COOKIE, &alice_cookie)
+                .json(&serde_json::json!({
+                    "id": "unauth-team-folder",
+                    "connectionId": "sr-prod",
+                    "parentFolderId": null,
+                    "name": "Hack",
+                    "orderIndex": 0,
+                    "createdAt": "2026-12-23T01:00:00Z",
+                    "updatedAt": "2026-12-23T01:00:00Z",
+                    "scope": "team"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/saved-sql"))
+                .header(header::COOKIE, &alice_cookie)
+                .json(&serde_json::json!({
+                    "id": "unauth-team-sql",
+                    "connectionId": "sr-prod",
+                    "folderId": null,
+                    "name": "hack.sql",
+                    "database": "analytics",
+                    "schema": null,
+                    "sql": "SELECT 1;",
+                    "createdAt": "2026-12-23T01:00:00Z",
+                    "updatedAt": "2026-12-23T01:00:00Z",
+                    "scope": "team"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/saved-sql"))
+                .header(header::COOKIE, &alice_cookie)
+                .json(&serde_json::json!({
+                    "id": "team-sr-analytics",
+                    "connectionId": "sr-prod",
+                    "folderId": null,
+                    "name": "daily_orders.sql",
+                    "database": "analytics",
+                    "schema": null,
+                    "sql": "SELECT 'overwritten';",
+                    "createdAt": "2026-12-23T01:00:00Z",
+                    "updatedAt": "2026-12-23T01:00:00Z",
+                    "scope": "personal"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/saved-sql"))
+                .header(header::COOKIE, &alice_cookie)
+                .json(&serde_json::json!({
+                    "id": "alice-cross-folder",
+                    "connectionId": "sr-prod",
+                    "folderId": "team-folder-ops",
+                    "name": "cross.sql",
+                    "database": "analytics",
+                    "schema": null,
+                    "sql": "SELECT 1;",
+                    "createdAt": "2026-12-23T01:00:00Z",
+                    "updatedAt": "2026-12-23T01:00:00Z",
+                    "scope": "personal"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .delete(format!("http://{addr}/api/saved-sql/team-sr-analytics"))
+                .header(header::COOKIE, &alice_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .delete(format!("http://{addr}/api/saved-sql/folders/team-folder-ops"))
+                .header(header::COOKIE, &alice_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Alice saves her own modified copy into personal space with the same file name `daily_orders.sql`
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/saved-sql"))
+                .header(header::COOKIE, &alice_cookie)
+                .json(&serde_json::json!({
+                    "id": "alice-copy-daily-orders",
+                    "connectionId": "sr-prod",
+                    "folderId": "alice-folder-1",
+                    "name": "daily_orders.sql",
+                    "database": "analytics",
+                    "schema": null,
+                    "sql": "SELECT count(*) FROM analytics.orders WHERE dt = CURRENT_DATE();",
+                    "createdAt": "2026-12-23T02:00:00Z",
+                    "updatedAt": "2026-12-23T02:00:00Z",
+                    "scope": "personal"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // 6. Deleting Bob cascades cleanup of Bob's private saved SQL while keeping Team Shared & Alice's SQL intact
+        assert_eq!(
+            client
+                .delete(format!("http://{addr}/api/team/users/{bob_id}"))
+                .header(header::COOKIE, &admin_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(app_state.storage.load_team_saved_sql_file_with_owner("bob-sql-1").await.unwrap().is_none());
+        assert!(app_state.storage.load_team_saved_sql_file_with_owner("default-bob").await.unwrap().is_none());
+        assert!(app_state.storage.load_team_saved_sql_file_with_owner("team-sr-analytics").await.unwrap().is_some());
+        assert!(app_state.storage.load_team_saved_sql_file_with_owner("alice-sql-1").await.unwrap().is_some());
+
+        server.abort();
+    }
 }

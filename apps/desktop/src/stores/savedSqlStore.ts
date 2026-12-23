@@ -10,7 +10,7 @@ import { savedSqlDatabaseScopeKey } from "@/lib/savedSql/savedSqlDatabaseTree";
 import { normalizeSqlExecutionTarget, sqlExecutionTargetCapabilities } from "@/lib/database/sqlExecutionTargetCapabilities";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
 import { useSettingsStore } from "@/stores/settingsStore";
-import type { SavedSqlFile, SavedSqlFolder, SavedSqlLibrary } from "@/types/database";
+import type { SavedSqlFile, SavedSqlFolder, SavedSqlLibrary, SavedSqlScope } from "@/types/database";
 
 const LEGACY_STORAGE_KEY = "dbx-saved-sql-library";
 
@@ -29,6 +29,7 @@ interface SaveFileInput {
   catalog?: string;
   schema?: string;
   sql: string;
+  scope?: SavedSqlScope;
 }
 
 interface SavedSqlExecutionTargetInput {
@@ -73,6 +74,7 @@ interface SavedSqlNameScope {
   database: string;
   folderId?: string;
   name: string;
+  scope?: SavedSqlScope;
 }
 
 /** Where a saved SQL name has to be unique: one folder of one database scope. */
@@ -81,6 +83,7 @@ interface SavedSqlNameScopeInput {
   catalog?: string;
   database: string;
   folderId?: string;
+  scope?: SavedSqlScope;
 }
 
 interface PendingSavedSqlName {
@@ -177,8 +180,12 @@ function savedSqlNameKey(name: string): string {
   return ensureSqlExtension(name).toLocaleLowerCase();
 }
 
-function savedSqlNameScopeKey(file: Pick<SavedSqlNameScope, "connectionId" | "catalog" | "database" | "folderId">): string {
-  return JSON.stringify(["library-folder", savedSqlDatabaseScopeKey(file), file.folderId || null]);
+function effectiveSavedSqlScope(scope?: SavedSqlScope): SavedSqlScope {
+  return scope === "team" ? "team" : "personal";
+}
+
+function savedSqlNameScopeKey(file: Pick<SavedSqlNameScope, "connectionId" | "catalog" | "database" | "folderId" | "scope">): string {
+  return JSON.stringify(["library-folder", effectiveSavedSqlScope(file.scope), savedSqlDatabaseScopeKey(file), file.folderId || null]);
 }
 
 function savedSqlNameIdentity(file: SavedSqlNameScope): string {
@@ -186,7 +193,7 @@ function savedSqlNameIdentity(file: SavedSqlNameScope): string {
 }
 
 function savedSqlTreeIdentity(file: SavedSqlFile): string {
-  return JSON.stringify([file.id, file.connectionId, normalizedCatalog(file.catalog) ?? null, file.database, file.schema ?? null, file.name]);
+  return JSON.stringify([file.id, effectiveSavedSqlScope(file.scope), file.connectionId, normalizedCatalog(file.catalog) ?? null, file.database, file.schema ?? null, file.name]);
 }
 
 function folderDepth(items: SavedSqlFolder[], folderId: string) {
@@ -313,20 +320,42 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
     applyLibrary(await api.loadSavedSqlLibrary());
   }
 
-  function listFolders(connectionId: string) {
-    return listChildFolders(connectionId);
+  function isReadOnlyScope(scope?: SavedSqlScope): boolean {
+    const settingsStore = useSettingsStore();
+    return settingsStore.isTeamMode && scope === "team" && !settingsStore.canManageServerAdmin;
   }
 
-  function listChildFolders(connectionId: string, parentFolderId?: string) {
-    return sortFoldersByOrder(folders.value.filter((folder) => folder.connectionId === connectionId && (folder.parentFolderId || "") === (parentFolderId || "")));
+  function isReadOnlyFile(file: Pick<SavedSqlFile, "scope"> | undefined | null): boolean {
+    return !!file && isReadOnlyScope(file.scope);
   }
 
-  function listFiles(connectionId: string, folderId?: string) {
-    return sortFilesByOrder(files.value.filter((file) => file.connectionId === connectionId && (file.folderId || "") === (folderId || "")));
+  function isReadOnlyFolder(folder: Pick<SavedSqlFolder, "scope"> | undefined | null): boolean {
+    return !!folder && isReadOnlyScope(folder.scope);
   }
 
-  function folderCreateKey(connectionId: string, name: string, parentFolderId?: string) {
-    return JSON.stringify([connectionId, parentFolderId || "", name]);
+  function resolveWriteScope(requestedScope?: SavedSqlScope): SavedSqlScope | undefined {
+    const settingsStore = useSettingsStore();
+    if (!settingsStore.isTeamMode) return requestedScope;
+    if (requestedScope === "team" && settingsStore.canManageServerAdmin) return "team";
+    return "personal";
+  }
+
+  function listFolders(connectionId: string, scope?: SavedSqlScope) {
+    return listChildFolders(connectionId, undefined, scope);
+  }
+
+  function listChildFolders(connectionId: string, parentFolderId?: string, scope?: SavedSqlScope) {
+    const settingsStore = useSettingsStore();
+    const targetScope = scope ?? (settingsStore.isTeamMode ? "personal" : undefined);
+    return sortFoldersByOrder(folders.value.filter((folder) => folder.connectionId === connectionId && (folder.parentFolderId || "") === (parentFolderId || "") && (!targetScope || effectiveSavedSqlScope(folder.scope) === targetScope)));
+  }
+
+  function listFiles(connectionId: string, folderId?: string, scope?: SavedSqlScope) {
+    return sortFilesByOrder(files.value.filter((file) => file.connectionId === connectionId && (file.folderId || "") === (folderId || "") && (!scope || effectiveSavedSqlScope(file.scope) === scope)));
+  }
+
+  function folderCreateKey(connectionId: string, name: string, parentFolderId?: string, scope?: SavedSqlScope) {
+    return JSON.stringify([effectiveSavedSqlScope(scope), connectionId, parentFolderId || "", name]);
   }
 
   function getFile(id: string) {
@@ -367,7 +396,7 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
 
   function getDefaultQuery(scope: SavedSqlExecutionTargetInput) {
     const key = savedSqlDatabaseScopeKey(scope);
-    return files.value.find((file) => file.isDefaultQuery && savedSqlDatabaseScopeKey(file) === key);
+    return files.value.find((file) => file.isDefaultQuery && file.scope !== "team" && savedSqlDatabaseScopeKey(file) === key);
   }
 
   async function ensureDefaultQuery(scope: SavedSqlExecutionTargetInput): Promise<SavedSqlFile> {
@@ -397,6 +426,7 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
                   catalog: normalized.catalog,
                   schema: undefined,
                   sql: normalized.sql,
+                  scope: resolveWriteScope("personal"),
                 });
           files.value = files.value.map((item) => (item.id === file.id ? file : item));
           bumpVersion({ tree: true });
@@ -405,17 +435,19 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
         files.value = files.value.filter((file) => file.id !== existing.id);
       }
       try {
+        const personalScope = resolveWriteScope("personal");
         return await saveFile({
           ...defaultScope,
           folderId: undefined,
-          name: nextAvailableSqlName("default.sql", takenFileNames({ ...defaultScope, folderId: undefined })),
+          name: nextAvailableSqlName("default.sql", takenFileNames({ ...defaultScope, folderId: undefined, scope: personalScope })),
           sql: "",
           isDefaultQuery: true,
+          scope: personalScope,
         });
       } catch (error) {
         // The unique scope constraint also protects creation from another window.
         const library = await api.loadSavedSqlLibrary();
-        const winner = library.files.find((file) => file.isDefaultQuery && savedSqlDatabaseScopeKey(file) === key);
+        const winner = library.files.find((file) => file.isDefaultQuery && file.scope !== "team" && savedSqlDatabaseScopeKey(file) === key);
         if (!winner) throw error;
         files.value = [...files.value.filter((file) => file.id !== winner.id), normalizeSavedSqlFile(winner)];
         bumpVersion({ tree: true });
@@ -509,21 +541,25 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
     return hydrated;
   }
 
-  async function createFolder(connectionId: string, name: string, parentFolderId?: string) {
-    const key = folderCreateKey(connectionId, name, parentFolderId);
+  async function createFolder(connectionId: string, name: string, parentFolderId?: string, scope?: SavedSqlScope) {
+    const parentFolder = parentFolderId ? folders.value.find((item) => item.id === parentFolderId) : undefined;
+    const resolvedScope = resolveWriteScope(scope ?? parentFolder?.scope);
+    const key = folderCreateKey(connectionId, name, parentFolderId, resolvedScope);
     const pending = pendingFolderCreates.get(key);
     if (pending) return pending;
 
     const createPromise = (async () => {
       const timestamp = nowIso();
+      const targetScopeKey = effectiveSavedSqlScope(resolvedScope);
       const folder: SavedSqlFolder = {
         id: uuid(),
         connectionId,
         parentFolderId: parentFolderId || undefined,
         name,
-        orderIndex: maxOrderIndex(folders.value.filter((item) => item.connectionId === connectionId && (item.parentFolderId || "") === (parentFolderId || ""))) + 1,
+        orderIndex: maxOrderIndex(folders.value.filter((item) => item.connectionId === connectionId && (item.parentFolderId || "") === (parentFolderId || "") && effectiveSavedSqlScope(item.scope) === targetScopeKey)) + 1,
         createdAt: timestamp,
         updatedAt: timestamp,
+        ...(resolvedScope ? { scope: resolvedScope } : {}),
       };
       const saved = await api.saveSavedSqlFolder(folder);
       folders.value = [...folders.value.filter((item) => item.id !== saved.id), saved];
@@ -544,18 +580,19 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
 
   async function renameFolder(id: string, name: string) {
     const existing = folders.value.find((folder) => folder.id === id);
-    if (!existing) return;
+    if (!existing || isReadOnlyFolder(existing)) return;
     const saved = await api.saveSavedSqlFolder({ ...existing, name, updatedAt: nowIso() });
     folders.value = folders.value.map((folder) => (folder.id === id ? saved : folder));
     bumpVersion();
     await syncToLocalDirectory();
   }
 
-  async function ensureDatabaseFolder(connectionId: string, database?: string): Promise<string | undefined> {
+  async function ensureDatabaseFolder(connectionId: string, database?: string, scope?: SavedSqlScope): Promise<string | undefined> {
     if (!connectionId || !database) return undefined;
     await initFromStorage();
-    const existing = listFolders(connectionId).find((folder) => folder.name === database);
-    return existing?.id ?? (await createFolder(connectionId, database)).id;
+    const resolvedScope = resolveWriteScope(scope);
+    const existing = listFolders(connectionId, resolvedScope).find((folder) => folder.name === database);
+    return existing?.id ?? (await createFolder(connectionId, database, undefined, resolvedScope)).id;
   }
 
   async function deleteFolder(id: string) {
@@ -590,12 +627,16 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
     const existing = input.id ? getFile(input.id) : undefined;
     const catalog = normalizedCatalog(input.catalog);
     const hasFolderIdInput = Object.prototype.hasOwnProperty.call(input, "folderId");
+    const nextFolderId = existing ? (hasFolderIdInput ? input.folderId || undefined : existing.folderId) : input.folderId || undefined;
+    const targetFolder = nextFolderId ? folders.value.find((folder) => folder.id === nextFolderId) : undefined;
+    const resolvedScope = existing ? (input.scope ? resolveWriteScope(input.scope) : existing.scope) : resolveWriteScope(input.isDefaultQuery ? "personal" : (input.scope ?? targetFolder?.scope));
+    const targetScopeKey = effectiveSavedSqlScope(resolvedScope);
     const file: SavedSqlFile = existing
       ? {
           ...existing,
           // Partial metadata updates should not move files out of their folder.
           // Callers that intentionally move to root pass `folderId: undefined`.
-          folderId: hasFolderIdInput ? input.folderId || undefined : existing.folderId,
+          folderId: nextFolderId,
           name: input.name,
           database: input.database,
           schema: input.schema,
@@ -604,21 +645,23 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
           connectionId: input.connectionId,
           catalog,
           updatedAt: timestamp,
+          ...(resolvedScope ? { scope: resolvedScope } : {}),
         }
       : {
           id: uuid(),
           isDefaultQuery: input.isDefaultQuery === true,
           connectionId: input.connectionId,
           catalog,
-          folderId: input.folderId || undefined,
+          folderId: nextFolderId,
           name: input.name,
           database: input.database,
           schema: input.schema,
           sql: input.sql,
           sqlLoaded: true,
-          orderIndex: maxOrderIndex(files.value.filter((file) => file.connectionId === input.connectionId && (file.folderId || "") === (input.folderId || undefined || ""))) + 1,
+          orderIndex: maxOrderIndex(files.value.filter((item) => item.connectionId === input.connectionId && (item.folderId || "") === (nextFolderId || "") && effectiveSavedSqlScope(item.scope) === targetScopeKey)) + 1,
           createdAt: timestamp,
           updatedAt: timestamp,
+          ...(resolvedScope ? { scope: resolvedScope } : {}),
         };
     const nameIdentityChanged = !existing || savedSqlNameIdentity(existing) !== savedSqlNameIdentity(file);
     const releaseName = nameIdentityChanged ? reserveFileName(file) : undefined;
@@ -650,7 +693,7 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
 
   function updateFileExecutionTarget(id: string, target: SavedSqlExecutionTargetInput, options: SavedSqlExecutionTargetUpdateOptions = {}): Promise<SavedSqlFile | undefined> {
     const existing = getFile(id);
-    if (!existing) return Promise.resolve(undefined);
+    if (!existing || isReadOnlyFile(existing)) return Promise.resolve(existing);
     const normalizedTarget = { ...target, catalog: normalizedCatalog(target.catalog) };
     if (existing.isDefaultQuery && savedSqlDatabaseScopeKey(existing) !== savedSqlDatabaseScopeKey(normalizedTarget)) {
       return copyFilesToDatabase([id], normalizedTarget).then((copies) => copies[0]);
@@ -805,7 +848,7 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
 
   async function renameFile(id: string, name: string) {
     const existing = getFile(id);
-    if (!existing) return;
+    if (!existing || isReadOnlyFile(existing)) return existing;
     const normalizedName = ensureSqlExtension(name);
     if (normalizedName === existing.name) return existing;
     const candidate = { ...existing, name: normalizedName, updatedAt: nowIso() };
@@ -831,7 +874,7 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
     }
   }
 
-  async function copyFilesToDatabase(fileIds: readonly string[], target: SavedSqlExecutionTargetInput): Promise<SavedSqlFile[]> {
+  async function copyFilesToDatabase(fileIds: readonly string[], target: SavedSqlExecutionTargetInput, options: { scope?: SavedSqlScope } = {}): Promise<SavedSqlFile[]> {
     const uniqueFileIds = [...new Set(fileIds)];
     const normalizedTarget = { ...target, catalog: normalizedCatalog(target.catalog) };
     const copies: SavedSqlFile[] = [];
@@ -841,8 +884,15 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
       if (!source) continue;
       const sourceFolder = source.folderId ? folders.value.find((folder) => folder.id === source.folderId) : undefined;
       const requestedFolder = normalizedTarget.folderId ? folders.value.find((folder) => folder.id === normalizedTarget.folderId) : undefined;
-      const folderId = requestedFolder?.connectionId === normalizedTarget.connectionId ? requestedFolder.id : sourceFolder?.connectionId === normalizedTarget.connectionId ? source.folderId : undefined;
-      const copyScope = { ...normalizedTarget, folderId };
+      const resolvedScope = resolveWriteScope(options.scope ?? requestedFolder?.scope);
+      const targetScopeKey = effectiveSavedSqlScope(resolvedScope);
+      const folderId =
+        requestedFolder?.connectionId === normalizedTarget.connectionId && effectiveSavedSqlScope(requestedFolder.scope) === targetScopeKey
+          ? requestedFolder.id
+          : sourceFolder?.connectionId === normalizedTarget.connectionId && effectiveSavedSqlScope(sourceFolder.scope) === targetScopeKey
+            ? source.folderId
+            : undefined;
+      const copyScope = { ...normalizedTarget, folderId, scope: resolvedScope };
       const name = nextSavedSqlCopyName(source.name, takenFileNames(copyScope));
       const keepSourceScope = savedSqlDatabaseScopeKey(source) === savedSqlDatabaseScopeKey(normalizedTarget);
       const saved = await saveFile({
@@ -853,6 +903,7 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
         database: normalizedTarget.database,
         schema: keepSourceScope ? source.schema : normalizedTarget.schema,
         sql: source.sql,
+        scope: resolvedScope,
       });
       copies.push({ ...saved, sqlLoaded: true });
     }
@@ -860,9 +911,86 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
     return copies;
   }
 
+  async function copyFilesToScope(fileIds: readonly string[], targetScope: SavedSqlScope, targetFolderId?: string): Promise<SavedSqlFile[]> {
+    const resolvedScope = resolveWriteScope(targetScope);
+    const targetScopeKey = effectiveSavedSqlScope(resolvedScope);
+    const uniqueFileIds = [...new Set(fileIds)];
+    const copies: SavedSqlFile[] = [];
+
+    for (const fileId of uniqueFileIds) {
+      const source = await ensureFileContent(fileId);
+      if (!source || source.isDefaultQuery) continue;
+      const destinationFolder = targetFolderId ? folders.value.find((folder) => folder.id === targetFolderId && effectiveSavedSqlScope(folder.scope) === targetScopeKey) : undefined;
+      let folderId = destinationFolder?.id;
+      if (!folderId && source.folderId) {
+        const sourceFolder = folders.value.find((folder) => folder.id === source.folderId);
+        if (sourceFolder && !sourceFolder.parentFolderId) {
+          const matchingRoot = folders.value.find((folder) => !folder.parentFolderId && effectiveSavedSqlScope(folder.scope) === targetScopeKey && folder.name === sourceFolder.name);
+          folderId = matchingRoot?.id ?? (await createFolder(source.connectionId || sourceFolder.connectionId, sourceFolder.name, undefined, resolvedScope)).id;
+        }
+      }
+      const taken = takenFileNames({
+        connectionId: source.connectionId,
+        catalog: source.catalog,
+        database: source.database,
+        folderId,
+        scope: resolvedScope,
+      });
+      const name = taken.has(source.name) ? nextAvailableSqlName(source.name, taken) : source.name;
+      const saved = await saveFile({
+        connectionId: source.connectionId,
+        catalog: source.catalog,
+        folderId,
+        name,
+        database: source.database,
+        schema: source.schema,
+        sql: source.sql,
+        scope: resolvedScope,
+      });
+      copies.push({ ...saved, sqlLoaded: true });
+    }
+
+    return copies;
+  }
+
+  async function copyFolderToScope(folderId: string, targetScope: SavedSqlScope): Promise<SavedSqlFile[]> {
+    const rootFolder = folders.value.find((folder) => folder.id === folderId);
+    if (!rootFolder) return [];
+    const resolvedScope = resolveWriteScope(targetScope);
+    const targetScopeKey = effectiveSavedSqlScope(resolvedScope);
+    const mappedFolderIds = new Map<string, string>();
+
+    const ensureMappedFolder = async (sourceFolder: SavedSqlFolder, targetParentId?: string): Promise<string> => {
+      const existingMapped = mappedFolderIds.get(sourceFolder.id);
+      if (existingMapped) return existingMapped;
+      const matching = folders.value.find((candidate) => (candidate.parentFolderId || "") === (targetParentId || "") && effectiveSavedSqlScope(candidate.scope) === targetScopeKey && candidate.name === sourceFolder.name);
+      const createdId = matching?.id ?? (await createFolder(sourceFolder.connectionId, sourceFolder.name, targetParentId, resolvedScope)).id;
+      mappedFolderIds.set(sourceFolder.id, createdId);
+      const children = sortFoldersByOrder(folders.value.filter((candidate) => candidate.parentFolderId === sourceFolder.id));
+      for (const child of children) {
+        await ensureMappedFolder(child, createdId);
+      }
+      return createdId;
+    };
+
+    await ensureMappedFolder(rootFolder, undefined);
+    const copies: SavedSqlFile[] = [];
+    for (const [srcFolderId, dstFolderId] of mappedFolderIds.entries()) {
+      const folderFiles = sortFilesByOrder(files.value.filter((file) => file.folderId === srcFolderId && !file.isDefaultQuery));
+      if (folderFiles.length === 0) continue;
+      const batch = await copyFilesToScope(
+        folderFiles.map((file) => file.id),
+        targetScope,
+        dstFolderId,
+      );
+      copies.push(...batch);
+    }
+    return copies;
+  }
+
   async function recordFileUsage(id: string) {
     const existing = getFile(id);
-    if (!existing) return;
+    if (!existing || isReadOnlyFile(existing)) return existing;
     try {
       const saved = await persistFile(
         {
@@ -905,24 +1033,49 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
   }
 
   async function persistFolders(nextFolders: SavedSqlFolder[]) {
+    const settingsStore = useSettingsStore();
+    const existingById = new Map(folders.value.map((folder) => [folder.id, folder]));
     const reindexed = nextFolders.map((folder) => ({ ...folder, updatedAt: folder.updatedAt || nowIso() }));
-    await Promise.all(reindexed.map((folder) => api.saveSavedSqlFolder(folder)));
-    folders.value = reindexed;
+    const savedFolders = await Promise.all(
+      reindexed.map(async (folder) => {
+        if (isReadOnlyFolder(folder)) return existingById.get(folder.id) ?? folder;
+        const prev = existingById.get(folder.id);
+        if (settingsStore.isTeamMode && prev && prev.parentFolderId === folder.parentFolderId && prev.orderIndex === folder.orderIndex && prev.name === folder.name && prev.connectionId === folder.connectionId && prev.updatedAt === folder.updatedAt) {
+          return prev;
+        }
+        return api.saveSavedSqlFolder(folder);
+      }),
+    );
+    folders.value = savedFolders;
     bumpVersion();
     await syncToLocalDirectory();
   }
 
   async function persistFiles(nextFiles: SavedSqlFile[]) {
+    const settingsStore = useSettingsStore();
+    const existingById = new Map(files.value.map((file) => [file.id, file]));
     const previousTreeIdentities = new Map(files.value.map((file) => [file.id, savedSqlTreeIdentity(file)]));
     const previousNameIdentities = new Map(files.value.map((file) => [file.id, savedSqlNameIdentity(file)]));
     const releaseNames: Array<() => void> = [];
     try {
       for (const file of nextFiles) {
+        if (isReadOnlyFile(file)) continue;
         if (previousNameIdentities.get(file.id) !== savedSqlNameIdentity(file)) releaseNames.push(reserveFileName(file));
       }
-      const savedFiles = await Promise.all(nextFiles.map((file) => persistFile(file, "metadata")));
+      const savedFiles = await Promise.all(
+        nextFiles.map(async (file) => {
+          const prev = existingById.get(file.id);
+          if (isReadOnlyFile(file)) return prev ?? file;
+          const sameTarget = prev && prev.connectionId === file.connectionId && prev.database === file.database && normalizedCatalog(prev.catalog) === normalizedCatalog(file.catalog) && prev.schema === file.schema;
+          const samePlacement = prev && prev.folderId === file.folderId && prev.orderIndex === file.orderIndex && prev.name === file.name && prev.updatedAt === file.updatedAt;
+          if (settingsStore.isTeamMode && sameTarget && samePlacement) {
+            return prev;
+          }
+          return persistFile(file, "metadata");
+        }),
+      );
       files.value = savedFiles.map((saved) => {
-        const existing = files.value.find((file) => file.id === saved.id);
+        const existing = existingById.get(saved.id);
         return { ...normalizeSavedSqlFile(saved), sql: existing?.sql ?? saved.sql, sqlLoaded: existing?.sqlLoaded ?? saved.sqlLoaded };
       });
       const treeChanged = files.value.length !== previousTreeIdentities.size || files.value.some((file) => previousTreeIdentities.get(file.id) !== savedSqlTreeIdentity(file));
@@ -1000,12 +1153,15 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
     const dragged = folders.value.find((folder) => folder.id === draggedId);
     const target = folders.value.find((folder) => folder.id === targetId);
     if (!dragged || !target || dragged.id === target.id) return;
+    if (isReadOnlyFolder(dragged) || isReadOnlyFolder(target)) return;
+    const scopeKey = effectiveSavedSqlScope(dragged.scope);
+    if (effectiveSavedSqlScope(target.scope) !== scopeKey) return;
     if (descendantFolderIds(draggedId).has(targetId)) return;
 
     const timestamp = nowIso();
     const targetParentFolderId = target.parentFolderId || undefined;
     const previousParentFolderId = dragged.parentFolderId || undefined;
-    const ordered = sortFoldersByOrder(folders.value.filter((folder) => (folder.parentFolderId || "") === (targetParentFolderId || "")));
+    const ordered = sortFoldersByOrder(folders.value.filter((folder) => effectiveSavedSqlScope(folder.scope) === scopeKey && (folder.parentFolderId || "") === (targetParentFolderId || "")));
     const remaining = ordered.filter((folder) => folder.id !== draggedId);
     const targetIndex = remaining.findIndex((folder) => folder.id === targetId);
     const insertIndex = position === "before" ? targetIndex : targetIndex + 1;
@@ -1019,11 +1175,11 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
     const updatedSourceGroup =
       previousParentFolderId === targetParentFolderId
         ? []
-        : reindexFolders(sortFoldersByOrder(folders.value.filter((folder) => folder.id !== draggedId && (folder.parentFolderId || "") === (previousParentFolderId || "")))).map((folder) => ({
+        : reindexFolders(sortFoldersByOrder(folders.value.filter((folder) => effectiveSavedSqlScope(folder.scope) === scopeKey && folder.id !== draggedId && (folder.parentFolderId || "") === (previousParentFolderId || "")))).map((folder) => ({
             ...folder,
             updatedAt: timestamp,
           }));
-    const untouched = folders.value.filter((folder) => folder.id !== draggedId && (folder.parentFolderId || "") !== (targetParentFolderId || "") && (folder.parentFolderId || "") !== (previousParentFolderId || ""));
+    const untouched = folders.value.filter((folder) => folder.id !== draggedId && (effectiveSavedSqlScope(folder.scope) !== scopeKey || ((folder.parentFolderId || "") !== (targetParentFolderId || "") && (folder.parentFolderId || "") !== (previousParentFolderId || ""))));
     await persistFolders([...untouched, ...updatedSourceGroup, ...updatedTargetGroup]);
   }
 
@@ -1044,32 +1200,44 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
 
   async function moveFolderToFolder(folderId: string, parentFolderId?: string) {
     const target = folders.value.find((folder) => folder.id === folderId);
-    if (!target) return;
+    if (!target || isReadOnlyFolder(target)) return;
+    const scopeKey = effectiveSavedSqlScope(target.scope);
     const nextParentFolderId = parentFolderId || undefined;
+    if (nextParentFolderId) {
+      const parentFolder = folders.value.find((folder) => folder.id === nextParentFolderId);
+      if (!parentFolder || effectiveSavedSqlScope(parentFolder.scope) !== scopeKey) return;
+    }
     if ((target.parentFolderId || undefined) === nextParentFolderId) return;
     if (nextParentFolderId && descendantFolderIds(folderId).has(nextParentFolderId)) return;
 
     const timestamp = nowIso();
     const previousParentFolderId = target.parentFolderId || undefined;
-    const sourceGroup = reindexFolders(sortFoldersByOrder(folders.value.filter((folder) => folder.id !== folderId && (folder.parentFolderId || "") === (previousParentFolderId || "")))).map((folder) => ({ ...folder, updatedAt: timestamp }));
-    const destinationGroup = reindexFolders([...sortFoldersByOrder(folders.value.filter((folder) => folder.id !== folderId && (folder.parentFolderId || "") === (nextParentFolderId || ""))), { ...target, parentFolderId: nextParentFolderId, updatedAt: timestamp }]).map((folder) => ({
+    const prevSiblings = sortFoldersByOrder(folders.value.filter((folder) => effectiveSavedSqlScope(folder.scope) === scopeKey && folder.id !== folderId && (folder.parentFolderId || "") === (previousParentFolderId || "")));
+    const sourceGroup = reindexFolders(prevSiblings).map((folder) => ({ ...folder, updatedAt: timestamp }));
+    const nextSiblings = sortFoldersByOrder(folders.value.filter((folder) => effectiveSavedSqlScope(folder.scope) === scopeKey && folder.id !== folderId && (folder.parentFolderId || "") === (nextParentFolderId || "")));
+    const destinationGroup = reindexFolders([...nextSiblings, { ...target, parentFolderId: nextParentFolderId, updatedAt: timestamp }]).map((folder) => ({
       ...folder,
       parentFolderId: nextParentFolderId,
       updatedAt: timestamp,
     }));
-    const untouched = folders.value.filter((folder) => folder.id !== folderId && (folder.parentFolderId || "") !== (previousParentFolderId || "") && (folder.parentFolderId || "") !== (nextParentFolderId || ""));
+    const untouched = folders.value.filter((folder) => folder.id !== folderId && (effectiveSavedSqlScope(folder.scope) !== scopeKey || ((folder.parentFolderId || "") !== (previousParentFolderId || "") && (folder.parentFolderId || "") !== (nextParentFolderId || ""))));
     await persistFolders([...untouched, ...sourceGroup, ...destinationGroup]);
   }
 
   async function moveFileToFolder(fileId: string, folderId?: string) {
     const target = files.value.find((file) => file.id === fileId);
-    if (!target) return;
+    if (!target || isReadOnlyFile(target)) return;
+    const scopeKey = effectiveSavedSqlScope(target.scope);
     const targetFolderId = folderId || undefined;
+    if (targetFolderId) {
+      const dstFolder = folders.value.find((folder) => folder.id === targetFolderId);
+      if (!dstFolder || effectiveSavedSqlScope(dstFolder.scope) !== scopeKey) return;
+    }
     if ((target.folderId || undefined) === targetFolderId) return;
 
     const timestamp = nowIso();
-    const sourceGroup = sortFilesByOrder(files.value.filter((file) => (file.folderId || "") === (target.folderId || ""))).filter((file) => file.id !== fileId);
-    const destinationGroup = sortFilesByOrder(files.value.filter((file) => file.id !== fileId && (file.folderId || "") === (targetFolderId || "")));
+    const sourceGroup = sortFilesByOrder(files.value.filter((file) => effectiveSavedSqlScope(file.scope) === scopeKey && (file.folderId || "") === (target.folderId || ""))).filter((file) => file.id !== fileId);
+    const destinationGroup = sortFilesByOrder(files.value.filter((file) => effectiveSavedSqlScope(file.scope) === scopeKey && file.id !== fileId && (file.folderId || "") === (targetFolderId || "")));
 
     const movedFile: SavedSqlFile = {
       ...target,
@@ -1086,7 +1254,7 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
       updatedAt: timestamp,
     }));
 
-    const untouched = files.value.filter((file) => file.id !== fileId && (file.folderId || "") !== (target.folderId || "") && (file.folderId || "") !== (targetFolderId || ""));
+    const untouched = files.value.filter((file) => file.id !== fileId && (effectiveSavedSqlScope(file.scope) !== scopeKey || ((file.folderId || "") !== (target.folderId || "") && (file.folderId || "") !== (targetFolderId || ""))));
 
     await persistFiles([...untouched, ...nextSource, ...nextDestination]);
   }
@@ -1096,8 +1264,12 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
     if (uniqueIds.length === 0) return;
 
     const targetFolderId = folderId || undefined;
-    const movingFiles = uniqueIds.map((id) => files.value.find((file) => file.id === id)).filter((file): file is SavedSqlFile => Boolean(file));
-    const filesToMove = movingFiles.filter((file) => (file.folderId || undefined) !== targetFolderId);
+    const dstFolder = targetFolderId ? folders.value.find((folder) => folder.id === targetFolderId) : undefined;
+    if (targetFolderId && (!dstFolder || isReadOnlyFolder(dstFolder))) return;
+    const movingFiles = uniqueIds.map((id) => files.value.find((file) => file.id === id)).filter((file): file is SavedSqlFile => Boolean(file) && !isReadOnlyFile(file));
+    if (movingFiles.length === 0) return;
+    const scopeKey = dstFolder ? effectiveSavedSqlScope(dstFolder.scope) : effectiveSavedSqlScope(movingFiles[0]!.scope);
+    const filesToMove = movingFiles.filter((file) => effectiveSavedSqlScope(file.scope) === scopeKey && (file.folderId || undefined) !== targetFolderId);
     if (filesToMove.length === 0) return;
     const moveIdSet = new Set(filesToMove.map((file) => file.id));
 
@@ -1115,14 +1287,14 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
     // folder never rewrites unrelated siblings into the destination folder.
     const nextAffectedFiles = Array.from(affectedFolderIds).flatMap((groupId) => {
       const normalizedGroupId = groupId || undefined;
-      const remaining = sortFilesByOrder(files.value.filter((file) => (file.folderId || "") === groupId && !moveIdSet.has(file.id)));
+      const remaining = sortFilesByOrder(files.value.filter((file) => effectiveSavedSqlScope(file.scope) === scopeKey && (file.folderId || "") === groupId && !moveIdSet.has(file.id)));
       const group = groupId === (targetFolderId || "") ? [...remaining, ...movedFiles] : remaining;
       return reindexFiles(group, normalizedGroupId).map((file) => ({
         ...file,
         updatedAt: timestamp,
       }));
     });
-    const untouched = files.value.filter((file) => !affectedFolderIds.has(file.folderId || "") && !moveIdSet.has(file.id));
+    const untouched = files.value.filter((file) => effectiveSavedSqlScope(file.scope) !== scopeKey || (!affectedFolderIds.has(file.folderId || "") && !moveIdSet.has(file.id)));
 
     await persistFiles([...untouched, ...nextAffectedFiles]);
   }
@@ -1131,9 +1303,12 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
     const dragged = files.value.find((file) => file.id === draggedId);
     const target = files.value.find((file) => file.id === targetId);
     if (!dragged || !target || dragged.id === target.id) return;
+    if (isReadOnlyFile(dragged) || isReadOnlyFile(target)) return;
+    const scopeKey = effectiveSavedSqlScope(dragged.scope);
+    if (effectiveSavedSqlScope(target.scope) !== scopeKey) return;
 
     const targetFolderId = target.folderId || undefined;
-    const groupFiles = sortFilesByOrder(files.value.filter((file) => (file.folderId || "") === (targetFolderId || "")));
+    const groupFiles = sortFilesByOrder(files.value.filter((file) => effectiveSavedSqlScope(file.scope) === scopeKey && (file.folderId || "") === (targetFolderId || "")));
     const remainingGroup = groupFiles.filter((file) => file.id !== draggedId);
     const draggedNext: SavedSqlFile = {
       ...dragged,
@@ -1150,9 +1325,10 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
     }));
 
     const previousGroupId = dragged.folderId || undefined;
-    const sourceGroup = previousGroupId === targetFolderId ? [] : reindexFiles(sortFilesByOrder(files.value.filter((file) => file.id !== draggedId && (file.folderId || "") === (previousGroupId || ""))), previousGroupId).map((file) => ({ ...file, updatedAt: draggedNext.updatedAt }));
+    const prevFiles = sortFilesByOrder(files.value.filter((file) => effectiveSavedSqlScope(file.scope) === scopeKey && file.id !== draggedId && (file.folderId || "") === (previousGroupId || "")));
+    const sourceGroup = previousGroupId === targetFolderId ? [] : reindexFiles(prevFiles, previousGroupId).map((file) => ({ ...file, updatedAt: draggedNext.updatedAt }));
 
-    const untouched = files.value.filter((file) => file.id !== draggedId && (file.folderId || "") !== (targetFolderId || "") && (file.folderId || "") !== (previousGroupId || ""));
+    const untouched = files.value.filter((file) => file.id !== draggedId && (effectiveSavedSqlScope(file.scope) !== scopeKey || ((file.folderId || "") !== (targetFolderId || "") && (file.folderId || "") !== (previousGroupId || ""))));
 
     await persistFiles([...untouched, ...sourceGroup, ...updatedGroup]);
   }
@@ -1175,24 +1351,31 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
     return allFiles.value.filter((f) => f.folderId === folderId);
   }
 
-  function filesWithoutFolder() {
-    return allFiles.value.filter((f) => !f.folderId);
+  function filesWithoutFolder(scope?: SavedSqlScope) {
+    return allFiles.value.filter((f) => !f.folderId && (!scope || effectiveSavedSqlScope(f.scope) === scope));
   }
 
-  async function sortFolderFiles(folderId: string | undefined, mode: SavedSqlFileSortMode) {
+  async function sortFolderFiles(folderId: string | undefined, mode: SavedSqlFileSortMode, scope?: SavedSqlScope) {
     const targetFolderId = folderId || undefined;
-    const groupFiles = files.value.filter((file) => (file.folderId || undefined) === targetFolderId);
+    const folder = targetFolderId ? folders.value.find((item) => item.id === targetFolderId) : undefined;
+    const scopeKey = effectiveSavedSqlScope(scope ?? folder?.scope);
+    if (isReadOnlyScope(scopeKey)) return;
+    const groupFiles = files.value.filter((file) => effectiveSavedSqlScope(file.scope) === scopeKey && (file.folderId || undefined) === targetFolderId);
     if (groupFiles.length <= 1) return;
 
+    const timestamp = nowIso();
     const sortedGroup = sortFilesByCriteria(groupFiles, mode);
-    const reindexed = reindexFiles(sortedGroup, targetFolderId);
-    const untouched = files.value.filter((file) => (file.folderId || undefined) !== targetFolderId);
+    const reindexed = reindexFiles(sortedGroup, targetFolderId).map((file) => ({ ...file, updatedAt: timestamp }));
+    const untouched = files.value.filter((file) => effectiveSavedSqlScope(file.scope) !== scopeKey || (file.folderId || undefined) !== targetFolderId);
     await persistFiles([...untouched, ...reindexed]);
   }
 
-  async function sortFolderChildren(parentFolderId: string | undefined, mode: SavedSqlFolderSortMode) {
+  async function sortFolderChildren(parentFolderId: string | undefined, mode: SavedSqlFolderSortMode, scope?: SavedSqlScope) {
     const targetParentId = parentFolderId || undefined;
-    const groupFolders = folders.value.filter((folder) => (folder.parentFolderId || undefined) === targetParentId);
+    const parent = targetParentId ? folders.value.find((item) => item.id === targetParentId) : undefined;
+    const scopeKey = effectiveSavedSqlScope(scope ?? parent?.scope);
+    if (isReadOnlyScope(scopeKey)) return;
+    const groupFolders = folders.value.filter((folder) => effectiveSavedSqlScope(folder.scope) === scopeKey && (folder.parentFolderId || undefined) === targetParentId);
     if (groupFolders.length <= 1) return;
 
     const sortedGroup = [...groupFolders].sort((a, b) => {
@@ -1202,24 +1385,30 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
       return b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: "base" });
     });
 
+    const timestamp = nowIso();
     const reindexed = reindexFolders(sortedGroup).map((folder) => ({
       ...folder,
       parentFolderId: targetParentId,
+      updatedAt: timestamp,
     }));
-    const untouched = folders.value.filter((folder) => (folder.parentFolderId || undefined) !== targetParentId);
+    const untouched = folders.value.filter((folder) => effectiveSavedSqlScope(folder.scope) !== scopeKey || (folder.parentFolderId || undefined) !== targetParentId);
     await persistFolders([...untouched, ...reindexed]);
   }
 
-  async function sortAllFolderFiles(mode: SavedSqlFileSortMode) {
-    const folderIds = new Set<string | undefined>([undefined, ...folders.value.map((f) => f.id)]);
-    const nextFiles: SavedSqlFile[] = [];
+  async function sortAllFolderFiles(mode: SavedSqlFileSortMode, scope?: SavedSqlScope) {
+    const scopeKey = effectiveSavedSqlScope(scope);
+    if (isReadOnlyScope(scopeKey)) return;
+    const scopedFolders = folders.value.filter((folder) => effectiveSavedSqlScope(folder.scope) === scopeKey);
+    const folderIds = new Set<string | undefined>([undefined, ...scopedFolders.map((f) => f.id)]);
+    const timestamp = nowIso();
+    const nextFiles: SavedSqlFile[] = [...files.value.filter((file) => effectiveSavedSqlScope(file.scope) !== scopeKey)];
     for (const fId of folderIds) {
-      const groupFiles = files.value.filter((file) => (file.folderId || undefined) === fId);
+      const groupFiles = files.value.filter((file) => effectiveSavedSqlScope(file.scope) === scopeKey && (file.folderId || undefined) === fId);
       if (groupFiles.length <= 1) {
         nextFiles.push(...groupFiles);
       } else {
         const sorted = sortFilesByCriteria(groupFiles, mode);
-        nextFiles.push(...reindexFiles(sorted, fId));
+        nextFiles.push(...reindexFiles(sorted, fId).map((file) => ({ ...file, updatedAt: timestamp })));
       }
     }
     await persistFiles(nextFiles);
@@ -1232,6 +1421,8 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
     loadState,
     version,
     treeVersion,
+    isReadOnlyFile,
+    isReadOnlyFolder,
     initFromStorage,
     refreshFromStorage,
     reloadFromStorage,
@@ -1253,6 +1444,8 @@ export const useSavedSqlStore = defineStore("savedSql", () => {
     updateFilesExecutionTarget,
     renameFile,
     copyFilesToDatabase,
+    copyFilesToScope,
+    copyFolderToScope,
     recordFileUsage,
     deleteFile,
     reorderFolders,

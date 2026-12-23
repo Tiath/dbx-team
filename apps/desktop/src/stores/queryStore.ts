@@ -6084,15 +6084,19 @@ export const useQueryStore = defineStore("query", () => {
     tab.customTitle = true;
     if (tab.externalSqlPath) tab.externalSqlCustomTitle = true;
     if (tab.savedSqlId) {
-      try {
-        const saved = await useSavedSqlStore().renameFile(tab.savedSqlId, trimmed);
-        if (saved) {
-          tab.title = saved.name;
+      const savedSqlStore = useSavedSqlStore();
+      const linked = savedSqlStore.getFile(tab.savedSqlId);
+      if (!linked || !savedSqlStore.isReadOnlyFile(linked)) {
+        try {
+          const saved = await savedSqlStore.renameFile(tab.savedSqlId, trimmed);
+          if (saved) {
+            tab.title = saved.name;
+          }
+        } catch (error) {
+          tab.title = previousTitle;
+          useToast().toast(i18n.global.t("savedSql.renameFailed", { message: savedSqlErrorMessage(error, i18n.global.t) }), 5000);
+          return false;
         }
-      } catch (error) {
-        tab.title = previousTitle;
-        useToast().toast(i18n.global.t("savedSql.renameFailed", { message: savedSqlErrorMessage(error, i18n.global.t) }), 5000);
-        return false;
       }
     }
     return true;
@@ -6356,6 +6360,7 @@ export const useQueryStore = defineStore("query", () => {
     const savedSqlStore = useSavedSqlStore();
     const savedSqlId = tab.savedSqlId;
     const file = savedSqlStore.getFile(savedSqlId);
+    if (file && savedSqlStore.isReadOnlyFile(file)) return;
     if (file?.isDefaultQuery && (file.connectionId !== tab.connectionId || file.database !== tab.database || (file.catalog || "") !== (tab.catalog || ""))) {
       const target = savedSqlExecutionTargetFromTab(tab)!;
       applySavedSqlExecutionTarget(tab, savedSqlExecutionTargetFromFile(file));

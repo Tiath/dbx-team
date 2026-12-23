@@ -1167,8 +1167,15 @@ function startRenameGroup() {
   focusSidebarRenameInput(() => (isRenamingGroup.value ? renameInputRef.value : undefined));
 }
 
+function isTeamSharedSavedSqlNode(node: TreeNode): boolean {
+  if (!settingsStore.isTeamMode || node.type !== "saved-sql-file" || !node.savedSqlId) return false;
+  return useSavedSqlStore().getFile(node.savedSqlId)?.scope === "team";
+}
+
 function startRenameSavedSql() {
   if (activeNode.value.type !== "saved-sql-file" || !activeNode.value.savedSqlId) return;
+  const savedSqlStore = useSavedSqlStore();
+  if (savedSqlStore.isReadOnlyFile(savedSqlStore.getFile(activeNode.value.savedSqlId))) return;
   renameInput.value = stripSqlExtension(activeNode.value.label);
   isRenamingSavedSql.value = true;
   emit("rename-started");
@@ -1241,6 +1248,10 @@ async function finishRenameSavedSql() {
   }
   try {
     const savedSqlStore = useSavedSqlStore();
+    if (savedSqlStore.isReadOnlyFile(savedSqlStore.getFile(fileId))) {
+      restoreRowFocus();
+      return;
+    }
     await savedSqlStore.renameFile(fileId, ensureSqlExtension(trimmed));
   } catch (e: any) {
     toast(t("savedSql.renameFailed", { message: savedSqlErrorMessage(e, t) }), 5000);
@@ -1875,6 +1886,7 @@ function onKeydown(event: KeyboardEvent) {
               {{ groupConnectionCountLabel }}
             </span>
             <span v-if="connectionEndpointText && !isRenamingConnection" class="sidebar-connection-endpoint flex-1 min-w-0 truncate" :class="{ 'shrink-0 whitespace-nowrap': usesFullWidthLabel }" :title="connectionEndpointText">{{ connectionEndpointText }}</span>
+            <span v-if="isTeamSharedSavedSqlNode(node)" class="shrink-0 rounded px-1 text-[10px] leading-4 text-sky-700 bg-sky-500/10 dark:text-sky-300" :title="t('sqlLibrary.teamTab')">{{ t("sqlLibrary.teamBadge") }}</span>
             <span
               v-if="node.type === 'column' && node.meta"
               class="shrink-0 rounded px-1 text-[10px] leading-4"
