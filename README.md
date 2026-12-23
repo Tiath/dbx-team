@@ -290,7 +290,7 @@ DBX Team Edition exposes a built-in Streamable HTTP MCP endpoint (`/mcp`) govern
 - **Version Scheme**: `v<upstream-baseline>-team.<revision>` (e.g., `v0.6.84-team.3`), making both the upstream database driver baseline and the Team Edition iteration immediately clear.
 - **Branch Strategy**:
   - `main`: Default primary branch for DBX Team Edition releases and continuous development.
-  - `upstream-main`: Mirrors upstream `https://github.com/t8y2/dbx.git` (`main`). Because Team IAM and the audit gateway live in isolated `team/` modules (`crates/dbx-core/src/team/`, `crates/dbx-web/src/team/`, `apps/desktop/src/components/team/`), upstream driver and editor improvements can be merged cleanly via `git merge upstream-main`.
+  - `upstream-main`: Mirrors upstream `https://github.com/t8y2/dbx.git` (`main`). Because Team IAM and the audit gateway live in isolated `team/` modules (`crates/dbx-core/src/team/`, `crates/dbx-web/src/team/`, `apps/desktop/src/components/team/`), upstream driver and editor improvements are synchronized via `./scripts/sync-upstream.sh` (history-free 3-way vendor merge tracked by `.upstream-baseline`; pass `--check` for a non-destructive conflict preview), keeping `main`'s commit graph clean and self-contained.
 
 ---
 

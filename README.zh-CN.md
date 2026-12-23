@@ -290,7 +290,7 @@ DBX Team Edition 内置原生 Streamable HTTP MCP 服务端点（`/mcp`），让
 - **版本规范**：采用 `v<上游基线版本>-team.<修订号>`（例如 `v0.6.84-team.3`），既清晰标识对齐的上游数据库驱动基线版本，又独立追踪 Team 多租户特性的演进版本。
 - **分支模型**：
   - `main`：多租户与统一审计发行版主分支（仓库默认分支）。
-  - `upstream-main`：只读跟踪上游 `https://github.com/t8y2/dbx.git` 的 `main` 分支；多租户核心实现解耦在 `crates/dbx-core/src/team/`、`crates/dbx-web/src/team/` 与 `apps/desktop/src/components/team/` 独立模块中，可定期平滑合并上游新增数据库驱动与工作台特性。
+  - `upstream-main`：只读跟踪上游 `https://github.com/t8y2/dbx.git` 的 `main` 分支；多租户核心实现解耦在 `crates/dbx-core/src/team/`、`crates/dbx-web/src/team/` 与 `apps/desktop/src/components/team/` 独立模块中，通过 `./scripts/sync-upstream.sh`（基于 `.upstream-baseline` 执行无历史三方合并，`--check` 可无损预检冲突）定期平滑同步上游新增数据库驱动与工作台特性，同时保持 `main` 发行版提交历史的独立整洁。
 
 ---
 
