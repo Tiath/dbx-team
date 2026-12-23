@@ -618,7 +618,7 @@ jobs:
 
           # 2. Save encrypted database connection on Pod-1 -> verify row-level PG sync + decryption on Pod-2!
           curl -fsS -b "$ha_jar" -H 'Content-Type: application/json' \
-            -d '{"configs":[{"id":"pg-cluster-target","name":"Cluster Shared PG","db_type":"postgres","host":"dbx-ha-pg","port":5432,"username":"dbx_team","password":"PgClusterSmoke123!","database":"dbx_team","save_password":true}],"removed_ids":[]}' \
+            -d '{"configs":[{"id":"pg-cluster-target","name":"Cluster Shared PG","db_type":"postgres","host":"dbx-ha-pg","port":5432,"username":"dbx_team","password":"PgClusterSmoke123!","database":"dbx_team","save_password":true}],"removedIds":[]}' \
             http://127.0.0.1:4225/api/connection/save >/dev/null
 
           synced="false"

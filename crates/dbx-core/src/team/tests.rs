@@ -104,6 +104,8 @@ async fn iam_group_grants_db_scope_and_fail_closed_audit_gateway_work_end_to_end
             audit_metadata: false,
             session_ttl_secs: 3600,
             session_idle_secs: 1800,
+            cluster: None,
+            object_store: None,
         })
         .await
         .expect("open team runtime"),
@@ -324,6 +326,8 @@ async fn per_database_differentiated_grants_and_in_place_adjustment_enforce_exac
             audit_metadata: false,
             session_ttl_secs: 3600,
             session_idle_secs: 1800,
+            cluster: None,
+            object_store: None,
         })
         .await
         .expect("open team runtime"),
@@ -630,6 +634,8 @@ async fn audit_facets_and_nacos_mq_core_gates_scope_by_user_and_block_ungranted_
             audit_metadata: true,
             session_ttl_secs: 3600,
             session_idle_secs: 1800,
+            cluster: None,
+            object_store: None,
         })
         .await
         .expect("open team runtime"),
@@ -904,6 +910,8 @@ async fn mcp_user_and_group_modes_token_revocation_and_readonly_ceiling_work_end
             audit_metadata: false,
             session_ttl_secs: 3600,
             session_idle_secs: 1800,
+            cluster: None,
+            object_store: None,
         })
         .await
         .expect("open team runtime"),
