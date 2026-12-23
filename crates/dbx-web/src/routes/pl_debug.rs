@@ -34,7 +34,21 @@ pub fn router() -> Router<Arc<WebState>> {
 }
 
 async fn access(state: &WebState, headers: &HeaderMap) -> Result<PlDebugAccess, AppError> {
+    if let Some(team) = state.app.team_runtime() {
+        return team_validated_access(team, headers);
+    }
     validated_access(&*state.sessions.read().await, headers)
+}
+
+fn team_validated_access(team: &dbx_core::team::TeamRuntime, headers: &HeaderMap) -> Result<PlDebugAccess, AppError> {
+    let token = auth::session_token_from_headers(headers)
+        .ok_or_else(|| AppError::forbidden("PL debug browser session is not available"))?;
+    let (_, session) = team
+        .iam
+        .resolve_session(&token, team.session_idle_secs)
+        .map_err(AppError::internal)?
+        .ok_or_else(|| AppError::forbidden("PL debug browser session is not available"))?;
+    PlDebugAccess::web(session.session_id).map_err(AppError::from)
 }
 
 fn validated_access(
@@ -56,6 +70,13 @@ pub(crate) async fn claim_mutation<'a>(
     headers: &HeaderMap,
     scope: PlDebugMutationScope,
 ) -> Result<PlDebugMutationPermit<'a>, AppError> {
+    if let Some(team) = state.app.team_runtime() {
+        let access = auth::session_token_from_headers(headers)
+            .and_then(|token| team.iam.resolve_session(&token, team.session_idle_secs).ok().flatten())
+            .map(|(_, session)| PlDebugAccess::web(session.session_id))
+            .transpose()?;
+        return pl_debug::pl_debug_claim_mutation_core(&state.app, access.as_ref(), scope).map_err(AppError::forbidden);
+    }
     let sessions = state.sessions.read().await;
     let access = auth::session_token_from_headers(headers)
         .filter(|token| sessions.contains(token))
@@ -118,10 +139,14 @@ async fn inspect(
     .map_err(AppError::forbidden)?;
     let result = match pl_debug::pl_debug_prepare_inspection_core(&state.app, &request).await? {
         Some(admission) => {
-            let sessions = state.sessions.read().await;
-            let owner = validated_access(&sessions, &headers)?;
-            let submission = pl_debug::pl_debug_submit_inspection_core(&state.app, &owner, admission)?;
-            drop(sessions);
+            let submission = if let Some(team) = state.app.team_runtime() {
+                let owner = team_validated_access(team, &headers)?;
+                pl_debug::pl_debug_submit_inspection_core(&state.app, &owner, admission)?
+            } else {
+                let sessions = state.sessions.read().await;
+                let owner = validated_access(&sessions, &headers)?;
+                pl_debug::pl_debug_submit_inspection_core(&state.app, &owner, admission)?
+            };
             submission.wait().await
         }
         None => pl_debug::pl_debug_inspect_core(&state.app, &owner, request).await,
@@ -152,10 +177,16 @@ async fn start(
     .map_err(AppError::forbidden)?;
     // Registration and revocation share this short boundary. No RPC is awaited
     // while holding the auth lock, and logout cannot miss a just-accepted start.
-    let sessions = state.sessions.read().await;
-    let owner = validated_access(&sessions, &headers)?;
-    let res = pl_debug::pl_debug_start_submission_core(&state.app, &owner, request)
-        .map_err(|error| AppError::from(error.into_backend_error()));
+    let res = if let Some(team) = state.app.team_runtime() {
+        let owner = team_validated_access(team, &headers)?;
+        pl_debug::pl_debug_start_submission_core(&state.app, &owner, request)
+            .map_err(|error| AppError::from(error.into_backend_error()))
+    } else {
+        let sessions = state.sessions.read().await;
+        let owner = validated_access(&sessions, &headers)?;
+        pl_debug::pl_debug_start_submission_core(&state.app, &owner, request)
+            .map_err(|error| AppError::from(error.into_backend_error()))
+    };
     dbx_core::team::team_finish_result(&state.app, ticket, &res, false, |_| (None, None));
     Ok(Json(res?))
 }
@@ -201,6 +232,13 @@ async fn submit_prepared_compilation(
     headers: &HeaderMap,
     admission: pl_debug::PlDebugCompileAdmission,
 ) -> Result<Json<Value>, AppError> {
+    if let Some(team) = state.app.team_runtime() {
+        let owner = team_validated_access(team, headers)?;
+        return Ok(Json(
+            pl_debug::pl_debug_submit_compile_core(&state.app, &owner, admission)
+                .map_err(|error| AppError::from(error.into_backend_error()))?,
+        ));
+    }
     let sessions = state.sessions.read().await;
     let owner = validated_access(&sessions, headers)?;
     Ok(Json(
@@ -214,8 +252,7 @@ async fn compile_status(
     headers: HeaderMap,
     Json(reference): Json<PlDebugCompileRef>,
 ) -> Result<Json<Value>, AppError> {
-    let sessions = state.sessions.read().await;
-    let owner = validated_access(&sessions, &headers)?;
+    let owner = access(&state, &headers).await?;
     Ok(Json(pl_debug::pl_debug_compile_status_core(&state.app, &owner, reference)?))
 }
 

@@ -80,6 +80,15 @@ pub async fn save_web_login_captcha(
 }
 
 pub async fn load_pinned_tree_node_ids(State(state): State<Arc<WebState>>) -> Result<Json<Vec<String>>, AppError> {
+    if let Some(team) = state.app.team_runtime() {
+        let principal = team.require_principal().map_err(AppError::unauthorized)?;
+        if principal.role == dbx_core::team::TeamRole::Auditor {
+            return Ok(Json(Vec::new()));
+        }
+        let ids =
+            state.app.storage.load_team_user_pinned_tree_node_ids(&principal.user_id).await.map_err(AppError::from)?;
+        return Ok(Json(ids));
+    }
     let ids = state.app.storage.load_pinned_tree_node_ids().await.map_err(AppError::from)?;
     Ok(Json(ids))
 }
@@ -88,6 +97,19 @@ pub async fn save_pinned_tree_node_ids(
     State(state): State<Arc<WebState>>,
     Json(body): Json<SavePinnedTreeNodeIdsRequest>,
 ) -> Result<Json<()>, AppError> {
+    if let Some(team) = state.app.team_runtime() {
+        let principal = team.require_principal().map_err(AppError::unauthorized)?;
+        if principal.role == dbx_core::team::TeamRole::Auditor {
+            return Ok(Json(()));
+        }
+        state
+            .app
+            .storage
+            .save_team_user_pinned_tree_node_ids(&principal.user_id, &body.ids)
+            .await
+            .map_err(AppError::from)?;
+        return Ok(Json(()));
+    }
     state.app.storage.save_pinned_tree_node_ids(&body.ids).await.map_err(AppError::from)?;
     Ok(Json(()))
 }

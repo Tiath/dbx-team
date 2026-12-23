@@ -1881,10 +1881,12 @@ function requestRenameSelectedNode(): boolean {
     return true;
   }
   if (activeNode.value.type === "connection-group") {
+    if (!settingsStore.canManageServerAdmin) return false;
     startRenameGroup();
     return true;
   }
   if (activeNode.value.type === "table-vgroup" && activeNode.value.vgroupId) {
+    if (!settingsStore.canManageServerAdmin) return false;
     emit("request-group-rename", activeNode.value.id);
     return true;
   }
@@ -1970,6 +1972,7 @@ function requestDeleteSelectedNode(): boolean {
     return true;
   }
   if (activeNode.value.type === "table-vgroup") {
+    if (!settingsStore.canManageServerAdmin) return false;
     requestTableVGroupDelete(activeNode.value);
     return true;
   }
@@ -9670,7 +9673,7 @@ function buildObjectGroupSidebarMenu(context: SidebarMenuFactoryContext): boolea
     const hasMongoCreateIndexAction = node.type === "group-indexes" && canCreateMongoIndex.value;
     const hasMongoDropAllIndexesAction = node.type === "group-indexes" && canDropAllMongoIndexes.value;
     const canCreateGroupView = node.type === "group-views" && !!node.connectionId && !!node.database && !["neo4j", "nebula"].includes(currentDatabaseType() || "");
-    const canCreateTableGroup = isTableVGroupContainerNode(node);
+    const canCreateTableGroup = settingsStore.canManageServerAdmin && isTableVGroupContainerNode(node);
     const canCreateTrigger = canCreateOracleTriggerAt(node);
     const canCreateSchemaIndex = node.type === "group-database-indexes" && supportsSchemaIndexManagement(currentDatabaseType()) && !connectionIsEffectivelyReadOnly(connectionStore.getConfig(node.connectionId || ""));
     const hasGroupAction = (node.type === "group-tables" && canCreateTable.value) || canCreateTableGroup || canCreateGroupView || canCreateTrigger || !!objectTemplate || hasMongoCreateIndexAction || hasMongoDropAllIndexesAction || canCreateSchemaIndex;
@@ -9754,6 +9757,7 @@ function buildObjectGroupSidebarMenu(context: SidebarMenuFactoryContext): boolea
 }
 
 function buildTableVGroupMoveMenuItems(node: TreeNode): ContextMenuItem[] {
+  if (!settingsStore.canManageServerAdmin) return [];
   const databaseScope = resolveDatabaseVGroupScope(connectionStore.treeNodes, node);
   const scopeNode = databaseScope ? { ...node, ...databaseScope } : node;
   const layout = connectionStore.tableVGroupLayoutFor(scopeNode);
@@ -9794,7 +9798,7 @@ function buildTableVGroupMoveMenuItems(node: TreeNode): ContextMenuItem[] {
 }
 
 function appendTableVGroupContainerItems(node: TreeNode, items: ContextMenuItem[]) {
-  if (!isTableVGroupContainerNode(node)) return;
+  if (!settingsStore.canManageServerAdmin || !isTableVGroupContainerNode(node)) return;
   const layout = connectionStore.tableVGroupLayoutFor(node);
   if (!hasTableVGroupEntries(layout)) return;
   const enabled = tableVGroupsEnabled(layout);
@@ -9809,6 +9813,10 @@ function appendTableVGroupContainerItems(node: TreeNode, items: ContextMenuItem[
 function buildTableVGroupSidebarMenu(context: SidebarMenuFactoryContext): boolean {
   const { node, items } = context;
   if (node.type !== "table-vgroup" || !node.vgroupId) return false;
+  if (!settingsStore.canManageServerAdmin) {
+    items.push({ label: t("contextMenu.copyName"), action: copyName, icon: Copy, shortcut: shortcutCopyName.value });
+    return true;
+  }
   const groupId = node.vgroupId;
   items.push({
     label: t("tableVGroup.newSubgroup"),
@@ -9861,7 +9869,7 @@ function treeItemMenuItems(): ContextMenuItem[] {
 
   const databaseGroupItems: ContextMenuItem[] = [];
   const databaseGroupScope = resolveDatabaseVGroupScope(connectionStore.treeNodes, node, connectionStore.tableVGroupLayouts);
-  if (databaseGroupScope && node.type !== "table-vgroup") {
+  if (settingsStore.canManageServerAdmin && databaseGroupScope && node.type !== "table-vgroup") {
     if (isDatabaseVGroupMember(node)) {
       databaseGroupItems.push({ sidebarActionId: "databaseVGroup.moveToGroup", label: t("tableVGroup.moveToGroup"), icon: FolderInput, children: buildTableVGroupMoveMenuItems(node) });
     } else {

@@ -1357,10 +1357,13 @@ const SCHEMA_STATEMENTS: &[&str] = &[
         target_database_type TEXT NOT NULL,
         target_database TEXT NOT NULL,
         target_schema TEXT NOT NULL,
-        target_catalog TEXT
+        target_catalog TEXT,
+        actor_user_id TEXT NOT NULL DEFAULT '',
+        actor_username TEXT NOT NULL DEFAULT ''
     )",
     "CREATE INDEX IF NOT EXISTS idx_task_runs_created ON task_runs(created_at DESC, run_id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_task_runs_type_status_created ON task_runs(task_type, status, created_at DESC, run_id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_task_runs_actor_created ON task_runs(actor_user_id, created_at DESC, run_id DESC)",
     "CREATE TABLE IF NOT EXISTS transfer_run_details (
         run_id TEXT PRIMARY KEY NOT NULL,
         content TEXT NOT NULL,
@@ -1406,6 +1409,7 @@ const SCHEMA_STATEMENTS: &[&str] = &[
     )",
     "CREATE TABLE IF NOT EXISTS ai_conversations (
         id TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL DEFAULT '',
         title TEXT NOT NULL DEFAULT '',
         connection_name TEXT NOT NULL DEFAULT '',
         connection_id TEXT NOT NULL DEFAULT '',
@@ -1422,6 +1426,7 @@ const SCHEMA_STATEMENTS: &[&str] = &[
         created_at TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL DEFAULT ''
     )",
+    "CREATE INDEX IF NOT EXISTS idx_ai_conversations_owner_updated ON ai_conversations(owner_user_id, pinned DESC, updated_at DESC)",
     "CREATE TABLE IF NOT EXISTS ai_runs (
         run_id TEXT PRIMARY KEY,
         conversation_id TEXT NOT NULL,
@@ -2861,6 +2866,7 @@ impl Storage {
                 migrate_legacy_app_settings_secrets_sync(conn, codec)?;
             }
             ensure_state_store_columns_sync(conn)?;
+            ensure_task_runs_columns_sync(conn)?;
             ensure_ai_conversations_columns_sync(conn)?;
             ensure_ai_runs_columns_sync(conn)?;
             // After the column exists: bind legacy conversations to their
@@ -3628,9 +3634,22 @@ fn ensure_ai_configs_columns_sync(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_task_runs_columns_sync(conn: &Connection) -> Result<(), String> {
+    const COLUMNS: &[(&str, &str)] =
+        &[("actor_user_id", "TEXT NOT NULL DEFAULT ''"), ("actor_username", "TEXT NOT NULL DEFAULT ''")];
+    ensure_table_columns(conn, "task_runs", COLUMNS)?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_runs_actor_created ON task_runs(actor_user_id, created_at DESC, run_id DESC)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Adds conversation metadata columns to databases created before these fields.
 fn ensure_ai_conversations_columns_sync(conn: &Connection) -> Result<(), String> {
     const COLUMNS: &[(&str, &str)] = &[
+        ("owner_user_id", "TEXT NOT NULL DEFAULT ''"),
         ("queued_input", "TEXT"),
         ("plugin_context_json", "TEXT"),
         // Session-scoped connection binding (#9902). Existing rows keep the
@@ -3655,7 +3674,13 @@ fn ensure_ai_conversations_columns_sync(conn: &Connection) -> Result<(), String>
         ("pinned_at", "TEXT"),
     ];
 
-    ensure_table_columns(conn, "ai_conversations", COLUMNS)
+    ensure_table_columns(conn, "ai_conversations", COLUMNS)?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ai_conversations_owner_updated ON ai_conversations(owner_user_id, pinned DESC, updated_at DESC)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Backfills `connection_id` for conversations persisted before session-scoped
@@ -4436,10 +4461,11 @@ impl Storage {
                         run_id, task_type, lifecycle_owner, status, created_at, started_at, finished_at,
                         owner_instance_id, error_code, safe_error_summary, history_complete,
                         source_connection_id, source_database_type, source_database, source_schema, source_catalog,
-                        target_connection_id, target_database_type, target_database, target_schema, target_catalog
+                        target_connection_id, target_database_type, target_database, target_schema, target_catalog,
+                        actor_user_id, actor_username
                     ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                        ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                        ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23
                     )",
                     params![
                         run.run_id,
@@ -4463,6 +4489,8 @@ impl Storage {
                         run.target.database,
                         run.target.schema,
                         run.target.catalog,
+                        run.actor_user_id,
+                        run.actor_username,
                     ],
                 )
                 .map_err(|error| error.to_string())?;
@@ -4631,7 +4659,8 @@ impl Storage {
                     "SELECT run_id, task_type, lifecycle_owner, status, created_at, started_at, finished_at,
                         owner_instance_id, error_code, safe_error_summary, history_complete,
                         source_connection_id, source_database_type, source_database, source_schema, source_catalog,
-                        target_connection_id, target_database_type, target_database, target_schema, target_catalog
+                        target_connection_id, target_database_type, target_database, target_schema, target_catalog,
+                        actor_user_id, actor_username
                      FROM task_runs WHERE run_id = ?1",
                     [&run_id],
                     map_task_run_row,
@@ -4671,6 +4700,10 @@ impl Storage {
                 predicates.push("status = ?".to_string());
                 values.push(Value::Text(status.as_storage_str().to_string()));
             }
+            if let Some(actor_user_id) = query.actor_user_id {
+                predicates.push("actor_user_id = ?".to_string());
+                values.push(Value::Text(actor_user_id));
+            }
             if let Some(cursor) = query.cursor {
                 predicates.push("(created_at < ? OR (created_at = ? AND run_id < ?))".to_string());
                 values.push(Value::Text(cursor.created_at.clone()));
@@ -4683,7 +4716,8 @@ impl Storage {
                 "SELECT run_id, task_type, lifecycle_owner, status, created_at, started_at, finished_at,
                     owner_instance_id, error_code, safe_error_summary, history_complete,
                     source_connection_id, source_database_type, source_database, source_schema, source_catalog,
-                    target_connection_id, target_database_type, target_database, target_schema, target_catalog
+                    target_connection_id, target_database_type, target_database, target_schema, target_catalog,
+                    actor_user_id, actor_username
                  FROM task_runs{where_clause} ORDER BY created_at DESC, run_id DESC LIMIT ?"
             );
             values.push(Value::Integer((limit + 1) as i64));
@@ -4814,6 +4848,8 @@ fn map_task_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRun> {
         error_code: row.get(8)?,
         safe_error_summary: row.get(9)?,
         history_complete: row.get(10)?,
+        actor_user_id: row.get(21)?,
+        actor_username: row.get(22)?,
         source: TaskEndpointSnapshot {
             connection_id: row.get(11)?,
             database_type: row.get(12)?,
@@ -6538,15 +6574,99 @@ impl Storage {
     }
 
     pub async fn save_ai_chat_selection(&self, selection: &AiChatSelectionState) -> Result<(), String> {
-        let value = serde_json::to_value(selection).map_err(|e| e.to_string())?;
-        self.save_app_state_value(APP_STATE_AI_CHAT_SELECTION_KEY, &value).await
+        self.save_ai_chat_selection_for_owner("", selection).await
     }
 
     pub async fn load_ai_chat_selection(&self) -> Result<Option<AiChatSelectionState>, String> {
-        self.load_app_state_value(APP_STATE_AI_CHAT_SELECTION_KEY)
+        self.load_ai_chat_selection_for_owner("").await
+    }
+
+    pub async fn save_ai_chat_selection_for_owner(
+        &self,
+        owner_user_id: &str,
+        selection: &AiChatSelectionState,
+    ) -> Result<(), String> {
+        let key = if owner_user_id.trim().is_empty() {
+            APP_STATE_AI_CHAT_SELECTION_KEY.to_string()
+        } else {
+            format!("team_u:{}:{APP_STATE_AI_CHAT_SELECTION_KEY}", owner_user_id.trim())
+        };
+        let value = serde_json::to_value(selection).map_err(|e| e.to_string())?;
+        self.save_app_state_value(&key, &value).await
+    }
+
+    pub async fn load_ai_chat_selection_for_owner(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Option<AiChatSelectionState>, String> {
+        let key = if owner_user_id.trim().is_empty() {
+            APP_STATE_AI_CHAT_SELECTION_KEY.to_string()
+        } else {
+            format!("team_u:{}:{APP_STATE_AI_CHAT_SELECTION_KEY}", owner_user_id.trim())
+        };
+        self.load_app_state_value(&key)
             .await?
             .map(|value| serde_json::from_value(value).map_err(|e| e.to_string()))
             .transpose()
+    }
+
+    pub async fn save_team_user_sidebar_layout(&self, user_id: &str, layout: &serde_json::Value) -> Result<(), String> {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return Ok(());
+        }
+        self.save_app_state_value(&format!("team_u:{uid}:sidebar_layout_v1"), layout).await
+    }
+
+    pub async fn load_team_user_sidebar_layout(&self, user_id: &str) -> Result<Option<serde_json::Value>, String> {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return Ok(None);
+        }
+        self.load_app_state_value(&format!("team_u:{uid}:sidebar_layout_v1")).await
+    }
+
+    pub async fn save_team_user_pinned_tree_node_ids(&self, user_id: &str, ids: &[String]) -> Result<(), String> {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return Ok(());
+        }
+        let values = serde_json::Value::Array(ids.iter().cloned().map(serde_json::Value::String).collect());
+        self.save_app_state_value(&format!("team_u:{uid}:pinned_tree_node_ids_v1"), &values).await
+    }
+
+    pub async fn load_team_user_pinned_tree_node_ids(&self, user_id: &str) -> Result<Vec<String>, String> {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(value) = self.load_app_state_value(&format!("team_u:{uid}:pinned_tree_node_ids_v1")).await? else {
+            return Ok(Vec::new());
+        };
+        let Some(array) = value.as_array() else {
+            return Ok(Vec::new());
+        };
+        Ok(array.iter().filter_map(|item| item.as_str().map(str::to_string)).collect())
+    }
+
+    pub async fn delete_team_user_personal_data(&self, user_id: &str) -> Result<(), String> {
+        let uid = user_id.trim().to_string();
+        if uid.is_empty() {
+            return Ok(());
+        }
+        let prefix_pattern = format!("team_u:{uid}:%");
+        self.with_conn(move |conn| {
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM app_state WHERE key LIKE ?1", [&prefix_pattern]).map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM ai_runs WHERE conversation_id IN (SELECT id FROM ai_conversations WHERE owner_user_id = ?1)",
+                [&uid],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM ai_conversations WHERE owner_user_id = ?1", [&uid]).map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())
+        })
+        .await
     }
 
     pub async fn load_or_create_local_device_secret(&self) -> Result<String, String> {
@@ -7006,12 +7126,22 @@ fn prune_terminal_ai_runs(tx: &Transaction<'_>) -> Result<(), String> {
 /// place in the LRU order instead of making it the first casualty — which is what
 /// makes the single guaranteed slot land on the conversation just unpinned.
 fn prune_ai_conversations(tx: &Transaction<'_>) -> Result<(), String> {
+    prune_ai_conversations_for_owner(tx, "")
+}
+
+fn prune_ai_conversations_for_owner(tx: &Transaction<'_>, owner_user_id: &str) -> Result<(), String> {
     tx.execute(
-        "WITH run_protected AS (
-             SELECT DISTINCT conversation_id AS id FROM ai_runs
-             WHERE status IN ('preparing', 'queued', 'running', 'awaiting_write_confirmation', 'pending_recoverable')
+        "WITH owner_convs AS (
+             SELECT id, pinned, updated_at, pinned_at
+             FROM ai_conversations
+             WHERE owner_user_id = ?1
+         ), run_protected AS (
+             SELECT DISTINCT r.conversation_id AS id
+             FROM ai_runs r
+             INNER JOIN owner_convs c ON c.id = r.conversation_id
+             WHERE r.status IN ('preparing', 'queued', 'running', 'awaiting_write_confirmation', 'pending_recoverable')
          ), pinned AS (
-             SELECT id FROM ai_conversations WHERE pinned = 1
+             SELECT id FROM owner_convs WHERE pinned = 1
          ), budget AS (
              SELECT MAX(1, 50 - COUNT(*)) AS value
              FROM run_protected
@@ -7022,14 +7152,14 @@ fn prune_ai_conversations(tx: &Transaction<'_>) -> Result<(), String> {
              SELECT id FROM pinned
              UNION
              SELECT id FROM (
-                 SELECT id FROM ai_conversations
+                 SELECT id FROM owner_convs
                  WHERE id NOT IN (SELECT id FROM run_protected) AND id NOT IN (SELECT id FROM pinned)
                  ORDER BY MAX(updated_at, COALESCE(pinned_at, updated_at)) DESC
                  LIMIT (SELECT value FROM budget)
              )
          )
-         DELETE FROM ai_conversations WHERE id NOT IN (SELECT id FROM keepers)",
-        [],
+         DELETE FROM ai_conversations WHERE owner_user_id = ?1 AND id NOT IN (SELECT id FROM keepers)",
+        [owner_user_id],
     )
     .map_err(|e| e.to_string())?;
     // Do not depend on a connection-wide foreign_keys pragma for cleanup.
@@ -7044,6 +7174,15 @@ fn prune_ai_conversations(tx: &Transaction<'_>) -> Result<(), String> {
 
 impl Storage {
     pub async fn save_ai_conversation(&self, conv: &AiConversation) -> Result<(), String> {
+        self.save_ai_conversation_for_owner("", conv).await
+    }
+
+    pub async fn save_ai_conversation_for_owner(
+        &self,
+        owner_user_id: &str,
+        conv: &AiConversation,
+    ) -> Result<(), String> {
+        let owner = owner_user_id.trim().to_string();
         let conv = conv.clone();
         let messages_json = serde_json::to_string(&conv.messages).map_err(|e| e.to_string())?;
         let plugin_connection_ids = serde_json::to_string(&conv.plugin_connection_ids).map_err(|e| e.to_string())?;
@@ -7055,43 +7194,49 @@ impl Storage {
             // the column would let an older snapshot silently revoke or add plugin
             // access. Existing rows change attachments only through
             // `update_ai_conversation_plugin_connection_ids`.
-            tx.execute(
-                "INSERT INTO ai_conversations \
-                 (id, title, connection_name, connection_id, database, schema_name, messages_json, queued_input, created_at, updated_at, plugin_context_json, assistant_mode, assistant_action, plugin_connection_ids, pinned, pinned_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT(id) DO UPDATE SET \
-                   title = excluded.title, \
-                   connection_name = excluded.connection_name, \
-                   connection_id = excluded.connection_id, \
-                   database = excluded.database, \
-                   schema_name = excluded.schema_name, \
-                   messages_json = excluded.messages_json, \
-                   queued_input = excluded.queued_input, \
-                   created_at = excluded.created_at, \
-                   updated_at = excluded.updated_at, plugin_context_json = excluded.plugin_context_json, \
-                   assistant_mode = excluded.assistant_mode, assistant_action = excluded.assistant_action",
-                params![
-                    conv.id,
-                    conv.title,
-                    conv.connection_name,
-                    conv.connection_id,
-                    conv.database,
-                    conv.schema,
-                    messages_json,
-                    conv.queued_input,
-                    conv.created_at,
-                    conv.updated_at,
-                    conv.plugin_context.map(|value| value.to_string()),
-                    conv.assistant_mode,
-                    conv.assistant_action,
-                    plugin_connection_ids,
-                    conv.pinned,
-                    conv.pinned_at
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+            let changed = tx
+                .execute(
+                    "INSERT INTO ai_conversations \
+                     (id, owner_user_id, title, connection_name, connection_id, database, schema_name, messages_json, queued_input, created_at, updated_at, plugin_context_json, assistant_mode, assistant_action, plugin_connection_ids, pinned, pinned_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     ON CONFLICT(id) DO UPDATE SET \
+                       title = excluded.title, \
+                       connection_name = excluded.connection_name, \
+                       connection_id = excluded.connection_id, \
+                       database = excluded.database, \
+                       schema_name = excluded.schema_name, \
+                       messages_json = excluded.messages_json, \
+                       queued_input = excluded.queued_input, \
+                       created_at = excluded.created_at, \
+                       updated_at = excluded.updated_at, plugin_context_json = excluded.plugin_context_json, \
+                       assistant_mode = excluded.assistant_mode, assistant_action = excluded.assistant_action \
+                     WHERE ai_conversations.owner_user_id = excluded.owner_user_id",
+                    params![
+                        conv.id,
+                        owner,
+                        conv.title,
+                        conv.connection_name,
+                        conv.connection_id,
+                        conv.database,
+                        conv.schema,
+                        messages_json,
+                        conv.queued_input,
+                        conv.created_at,
+                        conv.updated_at,
+                        conv.plugin_context.map(|value| value.to_string()),
+                        conv.assistant_mode,
+                        conv.assistant_action,
+                        plugin_connection_ids,
+                        conv.pinned,
+                        conv.pinned_at
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Err("Permission denied: conversation belongs to another user".to_string());
+            }
 
-            prune_ai_conversations(&tx)?;
+            prune_ai_conversations_for_owner(&tx, &owner)?;
             tx.commit().map_err(|e| e.to_string())
         })
         .await
@@ -7109,12 +7254,22 @@ impl Storage {
         id: &str,
         plugin_connection_ids: &[String],
     ) -> Result<(), String> {
+        self.update_ai_conversation_plugin_connection_ids_for_owner("", id, plugin_connection_ids).await
+    }
+
+    pub async fn update_ai_conversation_plugin_connection_ids_for_owner(
+        &self,
+        owner_user_id: &str,
+        id: &str,
+        plugin_connection_ids: &[String],
+    ) -> Result<(), String> {
+        let owner = owner_user_id.trim().to_string();
         let id = id.to_string();
         let plugin_connection_ids = serde_json::to_string(plugin_connection_ids).map_err(|e| e.to_string())?;
         self.with_conn(move |conn| {
             conn.execute(
-                "UPDATE ai_conversations SET plugin_connection_ids = ? WHERE id = ?",
-                params![plugin_connection_ids, id],
+                "UPDATE ai_conversations SET plugin_connection_ids = ?1 WHERE id = ?2 AND owner_user_id = ?3",
+                params![plugin_connection_ids, id, owner],
             )
             .map_err(|e| e.to_string())?;
             Ok(())
@@ -7123,15 +7278,20 @@ impl Storage {
     }
 
     pub async fn load_ai_conversations(&self) -> Result<Vec<AiConversation>, String> {
-        self.with_conn(|conn| {
+        self.load_ai_conversations_for_owner("").await
+    }
+
+    pub async fn load_ai_conversations_for_owner(&self, owner_user_id: &str) -> Result<Vec<AiConversation>, String> {
+        let owner = owner_user_id.trim().to_string();
+        self.with_conn(move |conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, title, connection_name, database, messages_json, queued_input, created_at, updated_at, plugin_context_json, connection_id, schema_name, assistant_mode, assistant_action, plugin_connection_ids, pinned, pinned_at \
-                     FROM ai_conversations ORDER BY pinned DESC, updated_at DESC",
+                     FROM ai_conversations WHERE owner_user_id = ?1 ORDER BY pinned DESC, updated_at DESC",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map([], |row| {
+                .query_map([&owner], |row| {
                     let messages_json: String = row.get(4)?;
                     let messages: Vec<AiChatMessage> =
                         serde_json::from_str(&messages_json).map_err(map_from_sql_err)?;
@@ -7184,21 +7344,36 @@ impl Storage {
         pinned: bool,
         pinned_at: Option<String>,
     ) -> Result<bool, String> {
+        self.save_ai_conversation_pin_for_owner("", id, pinned, pinned_at).await
+    }
+
+    pub async fn save_ai_conversation_pin_for_owner(
+        &self,
+        owner_user_id: &str,
+        id: &str,
+        pinned: bool,
+        pinned_at: Option<String>,
+    ) -> Result<bool, String> {
+        let owner = owner_user_id.trim().to_string();
         let id = id.to_string();
         self.with_conn(move |conn| {
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             let updated = tx
                 .execute(
-                    "UPDATE ai_conversations SET pinned = ?1, pinned_at = ?2 WHERE id = ?3",
-                    params![pinned, pinned_at, &id],
+                    "UPDATE ai_conversations SET pinned = ?1, pinned_at = ?2 WHERE id = ?3 AND owner_user_id = ?4",
+                    params![pinned, pinned_at, &id, &owner],
                 )
                 .map_err(|e| e.to_string())?;
-            prune_ai_conversations(&tx)?;
+            prune_ai_conversations_for_owner(&tx, &owner)?;
             // The prune can remove the row this transaction just updated: at
             // capacity an UNPINNED row survives only if its recency earns the one
             // guaranteed slot, so the UPDATE's row count alone is not the result.
             let persisted: i64 = tx
-                .query_row("SELECT EXISTS(SELECT 1 FROM ai_conversations WHERE id = ?1)", [&id], |row| row.get(0))
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM ai_conversations WHERE id = ?1 AND owner_user_id = ?2)",
+                    params![&id, &owner],
+                    |row| row.get(0),
+                )
                 .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
             Ok(updated > 0 && persisted != 0)
@@ -7207,12 +7382,25 @@ impl Storage {
     }
 
     pub async fn delete_ai_conversation(&self, id: &str) -> Result<(), String> {
+        self.delete_ai_conversation_for_owner("", id).await
+    }
+
+    pub async fn delete_ai_conversation_for_owner(&self, owner_user_id: &str, id: &str) -> Result<(), String> {
+        let owner = owner_user_id.trim().to_string();
         let id = id.to_string();
         self.with_conn(move |conn| {
             let tx = conn.transaction().map_err(|e| e.to_string())?;
-            tx.execute("DELETE FROM ai_runs WHERE conversation_id = ?1", [&id]).map_err(|e| e.to_string())?;
-            tx.execute("DELETE FROM ai_conversations WHERE id = ?1", [&id]).map_err(|e| e.to_string())?;
-            prune_ai_conversations(&tx)?;
+            tx.execute(
+                "DELETE FROM ai_runs WHERE conversation_id IN (SELECT id FROM ai_conversations WHERE id = ?1 AND owner_user_id = ?2)",
+                params![&id, &owner],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM ai_conversations WHERE id = ?1 AND owner_user_id = ?2",
+                params![&id, &owner],
+            )
+            .map_err(|e| e.to_string())?;
+            prune_ai_conversations_for_owner(&tx, &owner)?;
             tx.commit().map_err(|e| e.to_string())
         })
         .await
@@ -18585,6 +18773,8 @@ mod tests {
             error_code: None,
             safe_error_summary: None,
             history_complete: false,
+            actor_user_id: String::new(),
+            actor_username: String::new(),
             source: TaskEndpointSnapshot {
                 connection_id: "source-id".to_string(),
                 database_type: "sqlite".to_string(),

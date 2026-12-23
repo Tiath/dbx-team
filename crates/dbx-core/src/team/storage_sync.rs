@@ -46,6 +46,7 @@ pub const REPLICATED_STORAGE_TABLES: &[&str] = &[
     "ai_config",
     "ai_provider_configs",
     "ai_configs",
+    "ai_conversations",
     "prompt_templates",
     "mq_token_records",
     "saved_sql_folders",

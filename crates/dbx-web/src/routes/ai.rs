@@ -157,6 +157,13 @@ fn is_non_admin_team_principal() -> bool {
     dbx_core::team::current_principal().is_some_and(|principal| !principal.role.is_admin())
 }
 
+fn current_team_owner_user_id(state: &WebState) -> String {
+    if !state.is_team_mode() {
+        return String::new();
+    }
+    dbx_core::team::current_principal().map(|p| p.user_id.clone()).unwrap_or_default()
+}
+
 fn redact_ai_config_for_member(config: &mut AiConfig) {
     if !config.api_key.trim().is_empty() {
         config.api_key = REDACTED_AI_SECRET.to_string();
@@ -261,14 +268,21 @@ pub async fn save_ai_chat_selection(
     State(state): State<Arc<WebState>>,
     Json(body): Json<SaveAiChatSelectionRequest>,
 ) -> Result<Json<()>, AppError> {
-    state.app.storage.save_ai_chat_selection(&body.selection).await.map_err(AppError::from)?;
+    let owner = current_team_owner_user_id(&state);
+    state.app.storage.save_ai_chat_selection_for_owner(&owner, &body.selection).await.map_err(AppError::from)?;
     Ok(Json(()))
 }
 
 pub async fn load_ai_chat_selection(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<Option<AiChatSelectionState>>, AppError> {
-    let selection = state.app.storage.load_ai_chat_selection().await.map_err(AppError::from)?;
+    if state.is_team_mode()
+        && dbx_core::team::current_principal().is_some_and(|p| p.role == dbx_core::team::TeamRole::Auditor)
+    {
+        return Ok(Json(None));
+    }
+    let owner = current_team_owner_user_id(&state);
+    let selection = state.app.storage.load_ai_chat_selection_for_owner(&owner).await.map_err(AppError::from)?;
     Ok(Json(selection))
 }
 
@@ -348,7 +362,14 @@ pub async fn save_ai_conversation(
     State(state): State<Arc<WebState>>,
     Json(body): Json<SaveAiConversationRequest>,
 ) -> Result<Json<()>, AppError> {
-    state.app.storage.save_ai_conversation(&body.conversation).await.map_err(AppError::from)?;
+    let owner = current_team_owner_user_id(&state);
+    state.app.storage.save_ai_conversation_for_owner(&owner, &body.conversation).await.map_err(|err| {
+        if err.contains("Permission denied") {
+            AppError::forbidden(err)
+        } else {
+            AppError::from(err)
+        }
+    })?;
     Ok(Json(()))
 }
 
@@ -358,10 +379,15 @@ pub async fn update_ai_conversation_plugin_connections(
     State(state): State<Arc<WebState>>,
     Json(body): Json<UpdateConversationPluginConnectionsRequest>,
 ) -> Result<Json<()>, AppError> {
+    let owner = current_team_owner_user_id(&state);
     state
         .app
         .storage
-        .update_ai_conversation_plugin_connection_ids(&body.conversation_id, &body.plugin_connection_ids)
+        .update_ai_conversation_plugin_connection_ids_for_owner(
+            &owner,
+            &body.conversation_id,
+            &body.plugin_connection_ids,
+        )
         .await
         .map_err(AppError::from)?;
     Ok(Json(()))
@@ -373,17 +399,19 @@ pub async fn save_ai_conversation_pin(
     State(state): State<Arc<WebState>>,
     Json(body): Json<SaveAiConversationPinRequest>,
 ) -> Result<Json<bool>, AppError> {
+    let owner = current_team_owner_user_id(&state);
     let updated = state
         .app
         .storage
-        .save_ai_conversation_pin(&body.id, body.pinned, body.pinned_at)
+        .save_ai_conversation_pin_for_owner(&owner, &body.id, body.pinned, body.pinned_at)
         .await
         .map_err(AppError::from)?;
     Ok(Json(updated))
 }
 
 pub async fn load_ai_conversations(State(state): State<Arc<WebState>>) -> Result<Json<Vec<AiConversation>>, AppError> {
-    let conversations = state.app.storage.load_ai_conversations().await.map_err(AppError::from)?;
+    let owner = current_team_owner_user_id(&state);
+    let conversations = state.app.storage.load_ai_conversations_for_owner(&owner).await.map_err(AppError::from)?;
     Ok(Json(conversations))
 }
 
@@ -391,7 +419,8 @@ pub async fn delete_ai_conversation(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
 ) -> Result<Json<()>, AppError> {
-    state.app.storage.delete_ai_conversation(&id).await.map_err(AppError::from)?;
+    let owner = current_team_owner_user_id(&state);
+    state.app.storage.delete_ai_conversation_for_owner(&owner, &id).await.map_err(AppError::from)?;
     Ok(Json(()))
 }
 
@@ -438,6 +467,7 @@ pub async fn ai_list_models(
 ) -> Result<Json<Vec<AiModelInfo>>, AppError> {
     let mut config = body.config;
     reject_web_unsupported_ai_provider(&config)?;
+    hydrate_member_ai_config(&state, &mut config).await?;
     dbx_core::ai::merge_global_max_retries(
         &mut config,
         state.app.storage.load_max_retries().await.unwrap_or(dbx_core::ai::DEFAULT_MAX_RETRIES),
@@ -452,6 +482,7 @@ pub async fn ai_resolve_model_effort(
 ) -> Result<Json<AiEffortCapability>, AppError> {
     let mut config = body.config;
     reject_web_unsupported_ai_provider(&config)?;
+    hydrate_member_ai_config(&state, &mut config).await?;
     dbx_core::ai::merge_global_max_retries(
         &mut config,
         state.app.storage.load_max_retries().await.unwrap_or(dbx_core::ai::DEFAULT_MAX_RETRIES),
@@ -464,7 +495,13 @@ pub async fn ai_resolve_model_effort(
 // AI cancel stream
 // ---------------------------------------------------------------------------
 
-pub async fn ai_cancel_stream(Json(body): Json<AiCancelStreamRequest>) -> Result<Json<bool>, AppError> {
+pub async fn ai_cancel_stream(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<AiCancelStreamRequest>,
+) -> Result<Json<bool>, AppError> {
+    if let Some(team) = state.app.team_runtime() {
+        team.verify_handle_owner("ai_stream", &body.session_id).map_err(AppError::forbidden)?;
+    }
     let result = dbx_core::ai::cancel_stream(&body.session_id).await;
     Ok(Json(result))
 }
@@ -490,7 +527,13 @@ pub struct AiPluginToolPluginRequest {
 }
 
 /// Answers a pending plugin tool approval of the agent run `session_id`.
-pub async fn ai_resolve_tool_approval(Json(body): Json<AiResolveToolApprovalRequest>) -> Result<Json<bool>, AppError> {
+pub async fn ai_resolve_tool_approval(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<AiResolveToolApprovalRequest>,
+) -> Result<Json<bool>, AppError> {
+    if let Some(team) = state.app.team_runtime() {
+        team.verify_handle_owner("ai_stream", &body.session_id).map_err(AppError::forbidden)?;
+    }
     Ok(Json(dbx_core::tool_approval::resolve_tool_approval(&body.session_id, &body.approval_id, body.approved)))
 }
 
@@ -542,9 +585,13 @@ pub async fn ai_stream(
     );
 
     let cancelled = dbx_core::ai::register_stream(&session_id).await;
+    if let Some(team) = state.app.team_runtime() {
+        team.claim_handle("ai_stream", &session_id);
+    }
     let (tx, rx) = tokio::sync::broadcast::channel::<String>(256);
 
     let sid = session_id.clone();
+    let app_for_cleanup = state.app.clone();
     tokio::spawn(dbx_core::team::inherit_current_principal(async move {
         let result = dbx_core::ai::stream(&sid, &request, &cancelled, |chunk: AiStreamChunk| {
             let json = serde_json::to_string(&chunk).unwrap_or_default();
@@ -566,6 +613,9 @@ pub async fn ai_stream(
         }
 
         dbx_core::ai::unregister_stream(&sid).await;
+        if let Some(team) = app_for_cleanup.team_runtime() {
+            team.release_handle("ai_stream", &sid);
+        }
     }));
 
     let stream = async_stream::stream! {
@@ -592,6 +642,9 @@ pub async fn ai_agent_stream(
     hydrate_member_ai_config(&state, &mut request.config).await?;
 
     let cancelled = dbx_core::ai::register_stream(&session_id).await;
+    if let Some(team) = state.app.team_runtime() {
+        team.claim_handle("ai_stream", &session_id);
+    }
     let (tx, rx) = tokio::sync::broadcast::channel::<String>(256);
 
     let parsed_db_type: DatabaseType = serde_json::from_str(&format!("\"{}\"", body.db_type))
@@ -690,6 +743,9 @@ pub async fn ai_agent_stream(
             }
 
             dbx_core::ai::unregister_stream(&sid).await;
+            if let Some(team) = agent_ctx.state.team_runtime() {
+                team.release_handle("ai_stream", &sid);
+            }
         },
     ));
     tokio::task::spawn_blocking(move || {

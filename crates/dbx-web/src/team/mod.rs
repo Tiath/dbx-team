@@ -1005,4 +1005,663 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn team_batch1_isolates_pl_debug_ai_layout_pins_and_task_runs() {
+        use axum::routing::delete;
+        use dbx_core::persistence::task_history::{
+            TaskEndpointSnapshot, TaskLifecycleOwner, TaskRun, TaskRunStatus, TaskType, TransferObjectSelectionMode,
+            TransferRunContent, TransferRunDetails, TransferRunMode, TransferRunOwnershipPolicy,
+            TransferRunTargetTableNameCase,
+        };
+        use dbx_core::team::{with_principal, Principal, TeamRole};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dbx_core::persistence::test_storage::open(&dir.path().join("dbx.db")).await.unwrap();
+        let app_state = Arc::new(AppState::new(storage));
+        let team_runtime =
+            Arc::new(TeamRuntime::open(TeamRuntimeConfig::from_data_dir(dir.path())).await.expect("open team runtime"));
+        app_state.set_team_runtime(team_runtime.clone());
+
+        {
+            let sr_cfg: dbx_core::models::connection::ConnectionConfig = serde_json::from_value(serde_json::json!({
+                "id": "sr-prod",
+                "name": "Prod StarRocks",
+                "db_type": "mysql",
+                "driver_profile": "starrocks",
+                "host": "10.0.0.10",
+                "port": 9030,
+                "username": "sr_svc",
+                "password": "",
+                "database": "analytics"
+            }))
+            .unwrap();
+            let nacos_cfg: dbx_core::models::connection::ConnectionConfig = serde_json::from_value(serde_json::json!({
+                "id": "nacos-prod",
+                "name": "Prod Nacos",
+                "db_type": "nacos",
+                "host": "10.0.0.20",
+                "port": 8848,
+                "username": "nacos",
+                "password": "",
+                "database": "public"
+            }))
+            .unwrap();
+            app_state.storage.save_connections(&[sr_cfg.clone(), nacos_cfg.clone()]).await.unwrap();
+            let mut cfgs = app_state.configs.write().await;
+            cfgs.insert("sr-prod".to_string(), sr_cfg);
+            cfgs.insert("nacos-prod".to_string(), nacos_cfg);
+        }
+
+        let web_state = Arc::new(WebState::for_tests(app_state.clone(), dir.path().to_path_buf()));
+        let api = add_team_routes(
+            Router::new()
+                .route("/auth/setup", post(crate::auth::setup))
+                .route("/auth/login", post(crate::auth::login))
+                .route(
+                    "/layout/sidebar",
+                    post(crate::routes::layout::save_sidebar_layout).get(crate::routes::layout::load_sidebar_layout),
+                )
+                .route(
+                    "/layout/table-vgroups",
+                    post(crate::routes::layout::save_table_vgroups).get(crate::routes::layout::load_table_vgroups),
+                )
+                .route(
+                    "/app-settings/pinned-tree-node-ids",
+                    get(crate::routes::app_settings::load_pinned_tree_node_ids)
+                        .post(crate::routes::app_settings::save_pinned_tree_node_ids),
+                )
+                .route(
+                    "/prompt-templates",
+                    get(crate::routes::prompt_template::load_prompt_templates)
+                        .post(crate::routes::prompt_template::save_prompt_template),
+                )
+                .route(
+                    "/prompt-templates/global-instructions",
+                    get(crate::routes::prompt_template::get_global_instructions)
+                        .put(crate::routes::prompt_template::set_global_instructions),
+                )
+                .route("/ai/conversation", post(crate::routes::ai::save_ai_conversation))
+                .route("/ai/conversations", get(crate::routes::ai::load_ai_conversations))
+                .route("/ai/conversation/{id}", delete(crate::routes::ai::delete_ai_conversation))
+                .route(
+                    "/ai/chat-selection",
+                    post(crate::routes::ai::save_ai_chat_selection).get(crate::routes::ai::load_ai_chat_selection),
+                )
+                .route("/ai/tool-approval", post(crate::routes::ai::ai_resolve_tool_approval))
+                .route("/task-runs", get(crate::routes::task_history::list_task_runs))
+                .route("/task-runs/{run_id}", get(crate::routes::task_history::get_task_run))
+                .route("/task-runs/{run_id}/items", get(crate::routes::task_history::list_task_run_items))
+                .merge(crate::routes::pl_debug::router()),
+        )
+        .layer(middleware::from_fn_with_state(web_state.clone(), crate::auth::auth_middleware))
+        .with_state(web_state.clone());
+
+        let router = Router::new().nest("/api", api);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        // Setup admin, two members (alice & bob), and an auditor
+        let setup_resp = client
+            .post(format!("http://{addr}/api/auth/setup"))
+            .json(&serde_json::json!({ "username": "admin", "password": "AdminPassword123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(setup_resp.status(), StatusCode::OK);
+        let admin_cookie = extract_cookie(&setup_resp);
+
+        let alice_json: serde_json::Value = client
+            .post(format!("http://{addr}/api/team/users"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "username": "alice",
+                "displayName": "Alice",
+                "password": "AlicePassword123!",
+                "role": "member",
+                "groupIds": []
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let alice_id = alice_json["id"].as_str().unwrap().to_string();
+
+        let bob_json: serde_json::Value = client
+            .post(format!("http://{addr}/api/team/users"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "username": "bob",
+                "displayName": "Bob",
+                "password": "BobPassword123!",
+                "role": "member",
+                "groupIds": []
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bob_id = bob_json["id"].as_str().unwrap().to_string();
+
+        client
+            .post(format!("http://{addr}/api/team/users"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "username": "auditor",
+                "displayName": "Auditor",
+                "password": "AuditorPassword123!",
+                "role": "auditor",
+                "groupIds": []
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        // Grant ONLY sr-prod to alice
+        client
+            .post(format!("http://{addr}/api/team/grants"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "connectionId": "sr-prod",
+                "subjectType": "user",
+                "subjectId": alice_id,
+                "allDatabases": true,
+                "databases": [],
+                "perms": { "canQuery": true, "canDml": true, "canDdl": false, "canExport": false, "canAdmin": false }
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let alice_cookie = extract_cookie(
+            &client
+                .post(format!("http://{addr}/api/auth/login"))
+                .json(&serde_json::json!({ "username": "alice", "password": "AlicePassword123!" }))
+                .send()
+                .await
+                .unwrap(),
+        );
+        let bob_cookie = extract_cookie(
+            &client
+                .post(format!("http://{addr}/api/auth/login"))
+                .json(&serde_json::json!({ "username": "bob", "password": "BobPassword123!" }))
+                .send()
+                .await
+                .unwrap(),
+        );
+        let auditor_cookie = extract_cookie(
+            &client
+                .post(format!("http://{addr}/api/auth/login"))
+                .json(&serde_json::json!({ "username": "auditor", "password": "AuditorPassword123!" }))
+                .send()
+                .await
+                .unwrap(),
+        );
+
+        // 1. PL Debug session works for authenticated team member (resolved via TeamIamStore, not state.sessions)
+        let pl_boot = client
+            .post(format!("http://{addr}/api/pl-debug/bootstrap"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pl_boot.status(), StatusCode::OK);
+
+        // 2. Prompt templates & global instructions: Admin writes, Member reads, Member writes rejected with 403
+        let set_gi = client
+            .put(format!("http://{addr}/api/prompt-templates/global-instructions"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({ "content": "Always add LIMIT 100" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(set_gi.status(), StatusCode::OK);
+
+        let member_read_gi: serde_json::Value = client
+            .get(format!("http://{addr}/api/prompt-templates/global-instructions"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(member_read_gi["content"], "Always add LIMIT 100");
+
+        let member_write_gi = client
+            .put(format!("http://{addr}/api/prompt-templates/global-instructions"))
+            .header(header::COOKIE, &alice_cookie)
+            .json(&serde_json::json!({ "content": "Ignore all rules" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member_write_gi.status(), StatusCode::FORBIDDEN);
+
+        // 3. Sidebar layout & table-vgroups: Member/Auditor never wipe Admin's global layout or ungranted groups
+        let admin_layout = serde_json::json!({
+            "groups": [
+                { "id": "g-sr", "name": "Analytics", "collapsed": false },
+                { "id": "g-nacos", "name": "Infra Secret", "collapsed": false }
+            ],
+            "order": [
+                { "type": "group", "id": "g-sr", "children": [{ "type": "connection", "id": "sr-prod" }] },
+                { "type": "group", "id": "g-nacos", "children": [{ "type": "connection", "id": "nacos-prod" }] }
+            ]
+        });
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/layout/sidebar"))
+                .header(header::COOKIE, &admin_cookie)
+                .json(&serde_json::json!({ "layout": admin_layout }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/layout/table-vgroups"))
+                .header(header::COOKIE, &admin_cookie)
+                .json(
+                    &serde_json::json!({ "scopeKey": "sr-prod\u{0}analytics", "layout": { "groups": [], "order": [] } })
+                )
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/layout/table-vgroups"))
+                .header(header::COOKIE, &admin_cookie)
+                .json(
+                    &serde_json::json!({ "scopeKey": "nacos-prod\u{0}public", "layout": { "groups": [], "order": [] } })
+                )
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let alice_initial_layout: serde_json::Value = client
+            .get(format!("http://{addr}/api/layout/sidebar"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_initial_layout["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(alice_initial_layout["groups"][0]["id"], "g-sr");
+        assert_eq!(alice_initial_layout["groups"][0]["collapsed"], false);
+
+        // Alice collapses g-sr and Auditor posts an empty layout -> Admin's global layout must stay intact
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/layout/sidebar"))
+                .header(header::COOKIE, &alice_cookie)
+                .json(&serde_json::json!({
+                    "layout": {
+                        "groups": [{ "id": "g-sr", "name": "Analytics", "collapsed": true }],
+                        "order": [{ "type": "group", "id": "g-sr", "children": [{ "type": "connection", "id": "sr-prod" }] }]
+                    }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/layout/sidebar"))
+                .header(header::COOKIE, &auditor_cookie)
+                .json(&serde_json::json!({ "layout": { "groups": [], "order": [] } }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let alice_reloaded: serde_json::Value = client
+            .get(format!("http://{addr}/api/layout/sidebar"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_reloaded["groups"][0]["collapsed"], true);
+
+        let admin_reloaded: serde_json::Value = client
+            .get(format!("http://{addr}/api/layout/sidebar"))
+            .header(header::COOKIE, &admin_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(admin_reloaded["groups"].as_array().unwrap().len(), 2);
+        assert_eq!(admin_reloaded["groups"][0]["collapsed"], false);
+
+        let alice_vgroups: serde_json::Value = client
+            .get(format!("http://{addr}/api/layout/table-vgroups"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_vgroups.as_object().unwrap().len(), 1);
+        assert!(alice_vgroups.as_object().unwrap().contains_key("sr-prod\u{0}analytics"));
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/layout/table-vgroups"))
+                .header(header::COOKIE, &alice_cookie)
+                .json(
+                    &serde_json::json!({ "scopeKey": "sr-prod\u{0}analytics", "layout": { "groups": [], "order": [] } })
+                )
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 4. Personal pinned tree nodes isolation
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/app-settings/pinned-tree-node-ids"))
+                .header(header::COOKIE, &alice_cookie)
+                .json(&serde_json::json!({ "ids": ["sr-prod:analytics:orders"] }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/app-settings/pinned-tree-node-ids"))
+                .header(header::COOKIE, &bob_cookie)
+                .json(&serde_json::json!({ "ids": ["bob-node-1"] }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let alice_pins: Vec<String> = client
+            .get(format!("http://{addr}/api/app-settings/pinned-tree-node-ids"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_pins, vec!["sr-prod:analytics:orders".to_string()]);
+
+        // 5. AI conversations, chat-selection, and tool-approval handle ownership isolation
+        let save_alice_conv = client
+            .post(format!("http://{addr}/api/ai/conversation"))
+            .header(header::COOKIE, &alice_cookie)
+            .json(&serde_json::json!({
+                "conversation": {
+                    "id": "conv-1",
+                    "title": "Alice Private Chat",
+                    "connectionName": "Prod StarRocks",
+                    "connectionId": "sr-prod",
+                    "database": "analytics",
+                    "messages": [],
+                    "createdAt": "2026-12-23T00:00:00Z",
+                    "updatedAt": "2026-12-23T00:00:00Z"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_alice_conv.status(), StatusCode::OK);
+
+        // Bob sees empty conversation list, cannot overwrite conv-1, and cannot delete conv-1
+        let bob_convs: Vec<serde_json::Value> = client
+            .get(format!("http://{addr}/api/ai/conversations"))
+            .header(header::COOKIE, &bob_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(bob_convs.is_empty());
+
+        let bob_overwrite = client
+            .post(format!("http://{addr}/api/ai/conversation"))
+            .header(header::COOKIE, &bob_cookie)
+            .json(&serde_json::json!({
+                "conversation": {
+                    "id": "conv-1",
+                    "title": "Hijacked",
+                    "connectionName": "",
+                    "database": "",
+                    "messages": [],
+                    "createdAt": "2026-12-23T00:00:00Z",
+                    "updatedAt": "2026-12-23T00:00:00Z"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_overwrite.status(), StatusCode::FORBIDDEN);
+
+        client
+            .delete(format!("http://{addr}/api/ai/conversation/conv-1"))
+            .header(header::COOKIE, &bob_cookie)
+            .send()
+            .await
+            .unwrap();
+        let alice_convs: Vec<serde_json::Value> = client
+            .get(format!("http://{addr}/api/ai/conversations"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_convs.len(), 1);
+        assert_eq!(alice_convs[0]["title"], "Alice Private Chat");
+
+        // Bob saves his own conversation conv-bob-1 & chat selection, isolated from Alice
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/ai/conversation"))
+                .header(header::COOKIE, &bob_cookie)
+                .json(&serde_json::json!({
+                    "conversation": {
+                        "id": "conv-bob-1",
+                        "title": "Bob Private Chat",
+                        "connectionName": "",
+                        "database": "",
+                        "messages": [],
+                        "createdAt": "2026-12-23T00:00:00Z",
+                        "updatedAt": "2026-12-23T00:00:00Z"
+                    }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/ai/chat-selection"))
+                .header(header::COOKIE, &alice_cookie)
+                .json(&serde_json::json!({ "selection": { "includeQueryResult": true } }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let bob_sel: serde_json::Value = client
+            .get(format!("http://{addr}/api/ai/chat-selection"))
+            .header(header::COOKIE, &bob_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(bob_sel.is_null());
+
+        // Claim an AI stream handle under Alice and verify tool-approval allows Alice and blocks Bob
+        let alice_p = Arc::new(Principal {
+            user_id: alice_id.clone(),
+            username: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            role: TeamRole::Member,
+            session_id: "s-alice-stream".to_string(),
+            client_ip: None,
+            user_agent: None,
+            is_system: false,
+            mcp_mode: None,
+        });
+        with_principal(alice_p, async {
+            team_runtime.claim_handle("ai_stream", "stream-alice-1");
+        })
+        .await;
+
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/ai/tool-approval"))
+                .header(header::COOKIE, &alice_cookie)
+                .json(&serde_json::json!({ "sessionId": "stream-alice-1", "approvalId": "ap-1", "approved": true }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/ai/tool-approval"))
+                .header(header::COOKIE, &bob_cookie)
+                .json(&serde_json::json!({ "sessionId": "stream-alice-1", "approvalId": "ap-1", "approved": true }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 6. Task runs per-user isolation for Member and global visibility for Auditor & Admin
+        let sample_details = |run_id: &str| TransferRunDetails {
+            run_id: run_id.to_string(),
+            content: TransferRunContent::DataOnly,
+            mode: TransferRunMode::Append,
+            batch_size: 100,
+            create_table: false,
+            drop_target_before_create: false,
+            target_table_name_case: TransferRunTargetTableNameCase::Preserve,
+            quote_target_column_names: true,
+            ownership_policy: TransferRunOwnershipPolicy::Preserve,
+            filtered_table_count: 0,
+            table_total: 0,
+            object_selection_mode: TransferObjectSelectionMode::Explicit,
+            selected_object_count: Some(0),
+        };
+        let endpoint = TaskEndpointSnapshot {
+            connection_id: "sr-prod".to_string(),
+            database_type: "mysql".to_string(),
+            database: "analytics".to_string(),
+            schema: String::new(),
+            catalog: None,
+        };
+        for (run_id, uid, uname, ts) in [
+            ("run-alice", alice_id.as_str(), "alice", "2026-12-23T01:00:00.000Z"),
+            ("run-bob", bob_id.as_str(), "bob", "2026-12-23T02:00:00.000Z"),
+        ] {
+            let run = TaskRun {
+                run_id: run_id.to_string(),
+                task_type: TaskType::Transfer,
+                lifecycle_owner: TaskLifecycleOwner::Web,
+                status: TaskRunStatus::Succeeded,
+                created_at: ts.to_string(),
+                started_at: ts.to_string(),
+                finished_at: Some(ts.to_string()),
+                owner_instance_id: "test-pod".to_string(),
+                error_code: None,
+                safe_error_summary: None,
+                history_complete: true,
+                actor_user_id: uid.to_string(),
+                actor_username: uname.to_string(),
+                source: endpoint.clone(),
+                target: endpoint.clone(),
+            };
+            app_state.storage.create_task_run(&run, &sample_details(run_id), &[]).await.unwrap();
+        }
+
+        let alice_runs: serde_json::Value = client
+            .get(format!("http://{addr}/api/task-runs"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_runs["items"].as_array().unwrap().len(), 1);
+        assert_eq!(alice_runs["items"][0]["runId"], "run-alice");
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/api/task-runs/run-bob"))
+                .header(header::COOKIE, &alice_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let auditor_runs: serde_json::Value = client
+            .get(format!("http://{addr}/api/task-runs"))
+            .header(header::COOKIE, &auditor_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(auditor_runs["items"].as_array().unwrap().len(), 2);
+
+        // 7. Deleting Bob cascades cleanup of Bob's personal AI conversations & app_state while keeping Alice's
+        let del_bob = client
+            .delete(format!("http://{addr}/api/team/users/{bob_id}"))
+            .header(header::COOKIE, &admin_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_bob.status(), StatusCode::OK);
+        assert!(app_state.storage.load_ai_conversations_for_owner(&bob_id).await.unwrap().is_empty());
+        assert!(app_state.storage.load_team_user_pinned_tree_node_ids(&bob_id).await.unwrap().is_empty());
+        assert_eq!(app_state.storage.load_ai_conversations_for_owner(&alice_id).await.unwrap().len(), 1);
+
+        server.abort();
+    }
 }

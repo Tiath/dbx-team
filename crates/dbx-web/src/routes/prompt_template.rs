@@ -54,6 +54,17 @@ pub async fn save_prompt_template(
             AppError::from(e)
         }
     })?;
+    if let (Some(team), Some(actor)) = (state.app.team_runtime(), dbx_core::team::current_principal()) {
+        let _ = team.audit.record_management_event(
+            &actor,
+            dbx_core::team::AuditCategory::Management,
+            "IAM:SAVE_PROMPT_TEMPLATE",
+            &format!("Saved prompt template '{}' (id={})", result.name, result.id),
+            dbx_core::team::AuditDecision::Allowed,
+            dbx_core::team::AuditStatus::Ok,
+            None,
+        );
+    }
     Ok(Json(result))
 }
 
@@ -68,6 +79,17 @@ pub async fn delete_prompt_template(
             AppError::from(e)
         }
     })?;
+    if let (Some(team), Some(actor)) = (state.app.team_runtime(), dbx_core::team::current_principal()) {
+        let _ = team.audit.record_management_event(
+            &actor,
+            dbx_core::team::AuditCategory::Management,
+            "IAM:DELETE_PROMPT_TEMPLATE",
+            &format!("Deleted prompt template id='{id}'"),
+            dbx_core::team::AuditDecision::Allowed,
+            dbx_core::team::AuditStatus::Ok,
+            None,
+        );
+    }
     Ok(Json(()))
 }
 
@@ -93,5 +115,16 @@ pub async fn set_global_instructions(
             AppError::from(e)
         }
     })?;
+    if let (Some(team), Some(actor)) = (state.app.team_runtime(), dbx_core::team::current_principal()) {
+        let _ = team.audit.record_management_event(
+            &actor,
+            dbx_core::team::AuditCategory::Management,
+            "IAM:UPDATE_AI_INSTRUCTIONS",
+            &format!("Updated global AI custom instructions (len={})", body.content.chars().count()),
+            dbx_core::team::AuditDecision::Allowed,
+            dbx_core::team::AuditStatus::Ok,
+            None,
+        );
+    }
     Ok(Json(()))
 }

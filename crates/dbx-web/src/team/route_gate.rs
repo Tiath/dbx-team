@@ -74,7 +74,11 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
     }
 
     // 4. Read-only shell bootstrap & personal UI/cache endpoints needed for App.vue to render for all roles (including Auditor)
-    if path.starts_with("tab-runtime-cache") || path.starts_with("layout/") || path.starts_with("state/") {
+    if path.starts_with("tab-runtime-cache")
+        || path == "layout/sidebar"
+        || path == "app-settings/pinned-tree-node-ids"
+        || path.starts_with("state/")
+    {
         return Some(RouteCapability::AuthenticatedAny);
     }
     if *method == Method::GET
@@ -85,11 +89,11 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
                 | "changelog/index"
                 | "system/fonts"
                 | "migration/status"
+                | "layout/table-vgroups"
                 | "app-settings/web-capabilities"
                 | "app-settings/appearance"
                 | "app-settings/desktop"
                 | "app-settings/security"
-                | "app-settings/pinned-tree-node-ids"
                 | "app-settings/max-agent-turns"
                 | "app-settings/history-retention-limit"
                 | "app-settings/max-retries"
@@ -167,11 +171,14 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
         || path.starts_with("native-jobs/")
         || path.starts_with("app-settings/")
         || path.starts_with("mcp-policy")
+        || path.starts_with("prompt-templates")
+        || path.starts_with("prompt-template")
+        || path.starts_with("layout/table-vgroups")
     {
         return Some(RouteCapability::AdminOnly);
     }
 
-    // AI provider configuration is AdminOnly; AI chat usage (if configured by admin) is DatabaseMember
+    // AI provider configuration is AdminOnly; AI chat usage & tool approval (if configured by admin) is DatabaseMember
     if path.starts_with("ai/") {
         if matches!(
             path,
@@ -181,6 +188,9 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
                 | "ai/stream"
                 | "ai/agent-stream"
                 | "ai/cancel-stream"
+                | "ai/tool-approval"
+                | "ai/models"
+                | "ai/model-effort"
                 | "ai/chat-selection"
         ) || path.starts_with("ai/conversation/")
             || path.starts_with("ai/runs")
@@ -242,9 +252,6 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
         || path.starts_with("tab-runtime-cache")
         || path.starts_with("task-runs")
         || path.starts_with("task-history")
-        || path.starts_with("prompt-templates")
-        || path.starts_with("prompt-template")
-        || path.starts_with("layout/")
         || path.starts_with("state/")
         || path.starts_with("events/")
         || path.starts_with("plugin/")
@@ -298,6 +305,11 @@ mod tests {
             (Method::GET, "team/mcp/tokens"),
             (Method::DELETE, "team/mcp/tokens/tok-1"),
             (Method::GET, "team/connections/conn-1/databases"),
+            (Method::PUT, "prompt-templates/global-instructions"),
+            (Method::POST, "prompt-templates"),
+            (Method::DELETE, "prompt-templates/tpl-1"),
+            (Method::POST, "layout/table-vgroups"),
+            (Method::DELETE, "layout/table-vgroups/connection/conn-1"),
         ];
         for (method, path) in admin_routes {
             let cap = classify_api_route(&method, path).expect(path);
@@ -319,13 +331,35 @@ mod tests {
         assert!(verify_cap.allows_role(TeamRole::Admin));
         assert!(!verify_cap.allows_role(TeamRole::Member));
 
-        for path in ["team/connections-summary", "team/audit/facets", "team/mcp/my-tokens", "team/mcp/my-tokens/tok-1"]
-        {
+        for path in [
+            "team/connections-summary",
+            "team/audit/facets",
+            "team/mcp/my-tokens",
+            "team/mcp/my-tokens/tok-1",
+            "layout/sidebar",
+            "layout/table-vgroups",
+            "app-settings/pinned-tree-node-ids",
+            "prompt-templates",
+            "prompt-templates/global-instructions",
+        ] {
             let cap = classify_api_route(&Method::GET, path).expect(path);
             assert_eq!(cap, RouteCapability::AuthenticatedAny, "GET {path}");
             assert!(cap.allows_role(TeamRole::Admin));
             assert!(cap.allows_role(TeamRole::Auditor));
             assert!(cap.allows_role(TeamRole::Member));
+        }
+
+        for path in ["layout/sidebar", "app-settings/pinned-tree-node-ids"] {
+            let cap = classify_api_route(&Method::POST, path).expect(path);
+            assert_eq!(cap, RouteCapability::AuthenticatedAny, "POST {path}");
+        }
+
+        for path in ["ai/tool-approval", "ai/models", "ai/model-effort"] {
+            let cap = classify_api_route(&Method::POST, path).expect(path);
+            assert_eq!(cap, RouteCapability::DatabaseMember, "POST {path}");
+            assert!(cap.allows_role(TeamRole::Admin));
+            assert!(cap.allows_role(TeamRole::Member));
+            assert!(!cap.allows_role(TeamRole::Auditor));
         }
     }
 }

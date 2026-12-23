@@ -329,6 +329,8 @@ pub async fn delete_user(
         dbx_core::query::pl_debug::pl_debug_revoke_web_owner_core(&state.app, sid);
         state.app.session_credentials.clear_owner(sid);
     }
+    let _ = state.app.storage.delete_tab_runtime_cache_owner(&format!("team_u:{user_id}")).await;
+    let _ = state.app.storage.delete_team_user_personal_data(&user_id).await;
     team.audit
         .record_management_event(
             &actor,

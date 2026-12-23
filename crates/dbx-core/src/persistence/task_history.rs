@@ -456,6 +456,10 @@ pub struct TaskRun {
     pub safe_error_summary: Option<String>,
     /// False until a terminal write succeeds; a crash therefore cannot look complete.
     pub history_complete: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub actor_user_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub actor_username: String,
     pub source: TaskEndpointSnapshot,
     pub target: TaskEndpointSnapshot,
 }
@@ -518,6 +522,8 @@ pub struct TaskRunListQuery {
     pub cursor: Option<TaskRunCursor>,
     pub task_type: Option<TaskType>,
     pub status: Option<TaskRunStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_user_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -621,6 +627,10 @@ impl TransferTaskJournal {
                 })
                 .collect::<Vec<_>>(),
         );
+        let (actor_user_id, actor_username) = crate::team::current_principal()
+            .filter(|p| !p.is_system)
+            .map(|p| (p.user_id.clone(), p.username.clone()))
+            .unwrap_or_default();
         let run = TaskRun {
             run_id: request.transfer_id.clone(),
             task_type: TaskType::Transfer,
@@ -633,6 +643,8 @@ impl TransferTaskJournal {
             error_code: None,
             safe_error_summary: None,
             history_complete: false,
+            actor_user_id,
+            actor_username,
             source,
             target,
         };
