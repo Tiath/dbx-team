@@ -1,0 +1,111 @@
+{{- if eq .Values.mode "standalone" }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "dbx-team.fullname" . }}
+  labels:
+    {{- include "dbx-team.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "dbx-team.fullname" . }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "dbx-team.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "dbx-team.selectorLabels" . | nindent 8 }}
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      containers:
+        - name: dbx-team
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 4224
+              protocol: TCP
+          env:
+            - name: DBX_TEAM_MODE
+              value: "1"
+            - name: DBX_PORT
+              value: "4224"
+            - name: DBX_DATA_DIR
+              value: "/app/data"
+            - name: DBX_AUDIT_DIR
+              value: "/app/audit"
+            - name: DBX_BACKUP_ROOT
+              value: "/app/backups"
+            - name: DBX_AUDIT_LEVEL
+              value: {{ .Values.audit.level | quote }}
+            - name: DBX_ADMIN_USER
+              value: {{ .Values.auth.adminUser | quote }}
+            - name: DBX_WEB_COOKIE_SECURE
+              value: {{ ternary "1" "0" .Values.auth.cookieSecure | quote }}
+            {{- if or .Values.auth.secretKey .Values.auth.existingSecret }}
+            - name: DBX_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "dbx-team.secretName" . }}
+                  key: secret-key
+                  optional: true
+            {{- end }}
+            {{- if or .Values.auth.adminPassword .Values.auth.existingSecret }}
+            - name: DBX_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "dbx-team.secretName" . }}
+                  key: admin-password
+                  optional: true
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+            - name: audit
+              mountPath: /app/audit
+            - name: backups
+              mountPath: /app/backups
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.persistence.storageClassName }}
+        storageClassName: {{ .Values.persistence.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.dataSize }}
+    - metadata:
+        name: audit
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.persistence.storageClassName }}
+        storageClassName: {{ .Values.persistence.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.auditSize }}
+    - metadata:
+        name: backups
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.persistence.storageClassName }}
+        storageClassName: {{ .Values.persistence.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.backupsSize }}
+{{- end }}

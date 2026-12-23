@@ -149,6 +149,9 @@ pub async fn start_database_export(
         } else {
             Ok(())
         };
+        let defer_s3_complete = state_clone.has_cluster_object_store();
+        let deferred_complete: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+        let deferred_complete_cb = deferred_complete.clone();
         let result = match snapshot_init_result {
             Ok(()) => {
                 database_export::export_database_sql_core(&app, &req, |progress| {
@@ -156,7 +159,13 @@ pub async fn start_database_export(
                         cancelled_progress.store(true, Ordering::SeqCst);
                     }
                     if let Ok(json) = serde_json::to_string(&progress) {
-                        let _ = tx.send(json);
+                        if defer_s3_complete && matches!(progress.status, ExportStatus::Done) {
+                            if let Ok(mut slot) = deferred_complete_cb.lock() {
+                                *slot = Some(json);
+                            }
+                        } else {
+                            let _ = tx.send(json);
+                        }
                     }
                 })
                 .await
@@ -201,11 +210,11 @@ pub async fn start_database_export(
                 }
                 // Cancelled: drop temp file + mapping, no Error progress.
                 let _ = tokio::fs::remove_file(&req.file_path).await;
-                state_clone.export_files.write().await.remove(&req.export_id);
+                state_clone.remove_export_file(&req.export_id).await;
             }
             (Err(e), false) => {
                 let _ = tokio::fs::remove_file(&req.file_path).await;
-                state_clone.export_files.write().await.remove(&req.export_id);
+                state_clone.remove_export_file(&req.export_id).await;
                 let progress = ExportProgress {
                     export_id: req.export_id.clone(),
                     current_object: String::new(),
@@ -224,7 +233,11 @@ pub async fn start_database_export(
                 }
             }
             (Ok(()), false) => {
-                // Done: keep temp file + mapping for the download endpoint.
+                // Upload completed export file to S3/MinIO (when configured) before emitting Completed SSE.
+                state_clone.publish_existing_export_file(&req.export_id).await;
+                if let Some(json) = deferred_complete.lock().ok().and_then(|mut s| s.take()) {
+                    let _ = tx.send(json);
+                }
             }
         }
 
@@ -268,6 +281,7 @@ pub async fn cancel_database_export(
         }
     }
     database_export::set_export_cancelled(&req.export_id).await;
+    crate::team::cluster_web::broadcast_export_cancel(&state, &req.export_id, None).await;
     Json(serde_json::json!({ "cancelled": true }))
 }
 
@@ -277,24 +291,18 @@ pub async fn database_export_download(
 ) -> Result<Response, AppError> {
     if let Some(team) = state.app.team_runtime() {
         team.verify_handle_owner("export", &export_id).map_err(AppError::forbidden)?;
+    }
+    let (download_filename, format, data) =
+        state.take_export_file_bytes(&export_id, "Export file not found").await.map_err(AppError::from)?;
+    if let Some(team) = state.app.team_runtime() {
         team.release_handle("export", &export_id);
     }
-    let export_file = state
-        .export_files
-        .write()
-        .await
-        .remove(&export_id)
-        .ok_or_else(|| AppError::from("Export file not found".to_string()))?;
 
-    let data = tokio::fs::read(&export_file.file_path).await.map_err(|e| AppError::from(e.to_string()))?;
-    // Clean up temp file
-    let _ = tokio::fs::remove_file(&export_file.file_path).await;
-
-    let content_type = if export_file.format == "zip" {
+    let content_type = if format == "zip" {
         "application/zip"
-    } else if export_file.format == "sql.gz" {
+    } else if format == "sql.gz" {
         "application/gzip"
-    } else if export_file.format == "nb3" {
+    } else if format == "nb3" {
         "application/x-tar"
     } else {
         "application/sql; charset=utf-8"
@@ -302,7 +310,7 @@ pub async fn database_export_download(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_DISPOSITION, attachment_content_disposition(&export_file.download_filename))
+        .header(header::CONTENT_DISPOSITION, attachment_content_disposition(&download_filename))
         .body(Body::from(data))
         .map_err(|e| AppError::from(e.to_string()))
 }

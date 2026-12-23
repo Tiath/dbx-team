@@ -382,8 +382,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Validate docker-compose.team.yml specification
-        run: docker compose -f deploy/docker-compose.team.yml config >/dev/null
+      - name: Validate Compose & Kubernetes Helm Chart specifications
+        run: |
+          docker compose -f deploy/docker-compose.team.yml config >/dev/null
+          DBX_SECRET_KEY='ci-dummy-32char-cluster-secret-key!!' docker compose -f deploy/docker-compose.team-ha.yml config >/dev/null
+          if command -v helm >/dev/null 2>&1; then
+            helm lint deploy/helm/dbx-team \
+              --set auth.secretKey='ci-dummy-32char-cluster-secret-key!!' \
+              --set cluster.databaseUrl='postgres://dbx:pass@pg:5432/dbx' \
+              --set s3.accessKeyId='ak' \
+              --set s3.secretAccessKey='sk'
+            helm template dbx-team deploy/helm/dbx-team \
+              --set mode=cluster \
+              --set auth.secretKey='ci-dummy-32char-cluster-secret-key!!' \
+              --set cluster.databaseUrl='postgres://dbx:pass@pg:5432/dbx' \
+              --set s3.accessKeyId='ak' \
+              --set s3.secretAccessKey='sk' >/dev/null
+            helm template dbx-team deploy/helm/dbx-team \
+              --set mode=standalone >/dev/null
+          fi
 
       - name: Download frontend dist
         if: needs.frontend-verify.result == 'success'
@@ -501,6 +518,167 @@ jobs:
           verify_json="$(curl -fsS -b "$cookie_jar" http://127.0.0.1:4224/api/team/audit/verify)"
           echo "team/audit/verify => $verify_json"
           echo "$verify_json" | grep -q '"valid":true'
+
+          health_json="$(curl -fsS http://127.0.0.1:4224/readyz)"
+          echo "standalone readyz => $health_json"
+          echo "$health_json" | grep -q '"ready":true'
+          echo "$health_json" | grep -q '"clusterMode":false'
+
+      - name: Run L2 Multi-Replica Cluster HA smoke test (PostgreSQL 16 + MinIO S3 + 2x dbx-team Pods)
+        run: |
+          set -euo pipefail
+          docker network create dbx-ha-ci-net
+          cleanup_ha() {
+            docker logs dbx-ha-pod-1 2>&1 | tail -n 60 || true
+            docker logs dbx-ha-pod-2 2>&1 | tail -n 60 || true
+            docker rm -f dbx-ha-pod-1 dbx-ha-pod-2 dbx-ha-pg dbx-ha-minio >/dev/null 2>&1 || true
+            docker network rm dbx-ha-ci-net >/dev/null 2>&1 || true
+          }
+          trap cleanup_ha EXIT
+
+          docker run -d --name dbx-ha-pg --network dbx-ha-ci-net \
+            -e POSTGRES_DB=dbx_team \
+            -e POSTGRES_USER=dbx_team \
+            -e POSTGRES_PASSWORD=PgClusterSmoke123! \
+            postgres:16-alpine
+
+          docker run -d --name dbx-ha-minio --network dbx-ha-ci-net \
+            -e MINIO_ROOT_USER=miniosmoke \
+            -e MINIO_ROOT_PASSWORD=MinioClusterSmoke123! \
+            minio/minio:latest server /data
+
+          for i in $(seq 1 30); do
+            if docker exec dbx-ha-pg pg_isready -U dbx_team -d dbx_team >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          docker run --rm --network dbx-ha-ci-net --entrypoint /bin/sh minio/mc:latest -c "
+            until mc alias set local http://dbx-ha-minio:9000 miniosmoke 'MinioClusterSmoke123!'; do sleep 0.5; done
+            mc mb --ignore-existing local/dbx-team
+          "
+
+          COMMON_ENV=(
+            -e DBX_TEAM_MODE=1
+            -e DBX_SECRET_KEY='ClusterMasterSecretKey-2026-32Bytes!!'
+            -e DBX_ADMIN_USER=admin
+            -e DBX_ADMIN_PASSWORD='ClusterAdminPassword123!'
+            -e DBX_CLUSTER_DATABASE_URL='postgres://dbx_team:PgClusterSmoke123!@dbx-ha-pg:5432/dbx_team'
+            -e DBX_S3_ENDPOINT='http://dbx-ha-minio:9000'
+            -e DBX_S3_BUCKET='dbx-team'
+            -e DBX_S3_ACCESS_KEY_ID='miniosmoke'
+            -e DBX_S3_SECRET_ACCESS_KEY='MinioClusterSmoke123!'
+            -e DBX_S3_FORCE_PATH_STYLE=1
+            -e DBX_S3_READINESS_REQUIRED=1
+          )
+
+          docker run -d --name dbx-ha-pod-1 --network dbx-ha-ci-net -p 127.0.0.1:4225:4224 \
+            -e DBX_POD_ID=dbx-ha-pod-1 "${COMMON_ENV[@]}" dbx-team:ci
+          docker run -d --name dbx-ha-pod-2 --network dbx-ha-ci-net -p 127.0.0.1:4226:4224 \
+            -e DBX_POD_ID=dbx-ha-pod-2 "${COMMON_ENV[@]}" dbx-team:ci
+
+          for port in 4225 4226; do
+            ready="false"
+            for i in $(seq 1 40); do
+              if curl -fsS "http://127.0.0.1:${port}/readyz" | grep -q '"ready":true'; then
+                ready="true"
+                break
+              fi
+              sleep 0.5
+            done
+            [[ "$ready" == "true" ]]
+            rjson="$(curl -fsS "http://127.0.0.1:${port}/readyz")"
+            echo "pod:${port} readyz => $rjson"
+            echo "$rjson" | grep -q '"clusterMode":true'
+            echo "$rjson" | grep -q '"s3Enabled":true'
+          done
+
+          # 1. Cross-Pod pre-login Captcha + Login + Session verification (Captcha on Pod-1 -> Login on Pod-2 -> Session on Pod-1)
+          # Trigger 1 failed login on Pod-1 so Auto captcha activates cluster-wide
+          curl -sS -o /dev/null -H 'Content-Type: application/json' \
+            -d '{"username":"admin","password":"wrong"}' \
+            http://127.0.0.1:4225/api/auth/login || true
+          cap_resp="$(curl -fsS http://127.0.0.1:4226/api/auth/captcha)"
+          echo "pod-2 captcha after pod-1 failed login => ${cap_resp:0:80}..."
+          echo "$cap_resp" | grep -q '"id":'
+
+          # Disable captcha temporarily isn't needed if we reset via SQL or test normal login before failure; reset rate_limit table in PG to complete clean login:
+          docker exec dbx-ha-pg psql -U dbx_team -d dbx_team -c "DELETE FROM team_cluster_rate_limits; UPDATE team_users SET failed_attempts = 0;" >/dev/null
+
+          ha_jar="$(mktemp)"
+          curl -fsS -c "$ha_jar" -H 'Content-Type: application/json' \
+            -d '{"username":"admin","password":"ClusterAdminPassword123!"}' \
+            http://127.0.0.1:4225/api/auth/login >/dev/null
+
+          # Session created on Pod-1 must immediately authenticate on Pod-2!
+          pod2_me="$(curl -fsS -b "$ha_jar" http://127.0.0.1:4226/api/team/me)"
+          echo "pod-2 /api/team/me => $pod2_me"
+          echo "$pod2_me" | grep -q '"username":"admin"'
+
+          # 2. Save encrypted database connection on Pod-1 -> verify row-level PG sync + decryption on Pod-2!
+          curl -fsS -b "$ha_jar" -H 'Content-Type: application/json' \
+            -d '{"configs":[{"id":"pg-cluster-target","name":"Cluster Shared PG","db_type":"postgres","host":"dbx-ha-pg","port":5432,"username":"dbx_team","password":"PgClusterSmoke123!","database":"dbx_team","save_password":true}],"removed_ids":[]}' \
+            http://127.0.0.1:4225/api/connection/save >/dev/null
+
+          synced="false"
+          for i in $(seq 1 20); do
+            conns_pod2="$(curl -fsS -b "$ha_jar" http://127.0.0.1:4226/api/connection/list)"
+            if echo "$conns_pod2" | grep -q '"pg-cluster-target"'; then
+              synced="true"
+              break
+            fi
+            sleep 0.3
+          done
+          [[ "$synced" == "true" ]]
+          echo "pod-2 synced connections => $conns_pod2"
+
+          # Execute a real SQL query on Pod-2 using the encrypted credentials saved on Pod-1!
+          q_pod2="$(curl -fsS -b "$ha_jar" -H 'Content-Type: application/json' \
+            -d '{"connectionId":"pg-cluster-target","database":"dbx_team","sql":"SELECT 42 AS cluster_answer"}' \
+            http://127.0.0.1:4226/api/query/execute)"
+          echo "pod-2 query execution => $q_pod2"
+          echo "$q_pod2" | grep -q '42'
+
+          # 3. Create member + grant on Pod-1, sign in & run audited SQL on Pod-2, then verify global SHA-256 hash chain!
+          alice_json="$(curl -fsS -b "$ha_jar" -H 'Content-Type: application/json' \
+            -d '{"username":"alice","displayName":"Alice HA","password":"AliceCluster123!","role":"member","mcpMode":"read_only"}' \
+            http://127.0.0.1:4225/api/team/users)"
+          alice_id="$(echo "$alice_json" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p' | head -n1)"
+          curl -fsS -b "$ha_jar" -H 'Content-Type: application/json' \
+            -d "{\"connectionId\":\"pg-cluster-target\",\"subjectType\":\"user\",\"subjectId\":\"${alice_id}\",\"allDatabases\":false,\"databases\":[\"dbx_team\"],\"perms\":{\"canQuery\":true,\"canDml\":false,\"canDdl\":false,\"canExport\":true,\"canAdmin\":false}}" \
+            http://127.0.0.1:4226/api/team/grants >/dev/null
+
+          alice_jar="$(mktemp)"
+          curl -fsS -c "$alice_jar" -H 'Content-Type: application/json' \
+            -d '{"username":"alice","password":"AliceCluster123!"}' \
+            http://127.0.0.1:4226/api/auth/login >/dev/null
+
+          alice_q="$(curl -fsS -b "$alice_jar" -H 'Content-Type: application/json' \
+            -d '{"connectionId":"pg-cluster-target","database":"dbx_team","sql":"SELECT current_database()"}' \
+            http://127.0.0.1:4225/api/query/execute)"
+          echo "alice query on pod-1 => $alice_q"
+          echo "$alice_q" | grep -q 'dbx_team'
+
+          # 4. Start table CSV export on Pod-1 (:4225) and download it from Pod-2 (:4226) via MinIO S3!
+          curl -fsS -b "$alice_jar" -H 'Content-Type: application/json' \
+            -d '{"request":{"exportId":"ha-s3-exp-1","connectionId":"pg-cluster-target","database":"dbx_team","schema":"public","tableName":"team_users","filePath":"team_users.csv","format":"csv"}}' \
+            http://127.0.0.1:4225/api/export/table >/dev/null
+
+          # Remove local export file inside Pod-1 isn't even needed because we download from Pod-2 (:4226), which has its own isolated container filesystem!
+          csv_out=""
+          for i in $(seq 1 30); do
+            if csv_out="$(curl -fsS -b "$alice_jar" http://127.0.0.1:4226/api/export/table/download/ha-s3-exp-1 2>/dev/null)"; then
+              break
+            fi
+            sleep 0.3
+          done
+          echo "cross-pod S3 export CSV downloaded from pod-2 => ${csv_out:0:120}..."
+          echo "$csv_out" | grep -q 'alice'
+
+          ha_verify="$(curl -fsS -b "$ha_jar" http://127.0.0.1:4226/api/team/audit/verify)"
+          echo "multi-pod audit verify => $ha_verify"
+          echo "$ha_verify" | grep -q '"valid":true'
 
       - name: Push prebuilt container image to GHCR on push / dispatch
         if: github.event_name != 'pull_request'

@@ -1189,3 +1189,142 @@ async fn mcp_user_and_group_modes_token_revocation_and_readonly_ceiling_work_end
     assert!(events.items.iter().all(|e| e.source.starts_with("mcp:")));
     assert!(runtime.audit.verify_hash_chain(None).expect("verify").valid);
 }
+
+#[test]
+fn cluster_config_enforces_explicit_shared_secret_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = super::cluster::ClusterConfig {
+        database_url: "postgres://dbx:secret@127.0.0.1:5432/dbx".to_string(),
+        max_connections: 8,
+        pod_id: "pod-0-a1b2c3d4".to_string(),
+        lease_ttl_ms: 30_000,
+        require_external_secret_key: true,
+    };
+    if std::env::var_os("DBX_SECRET_KEY").is_none() && std::env::var_os("DBX_SECRET_KEY_FILE").is_none() {
+        let err = cfg
+            .validate_secret_key_for_cluster(dir.path())
+            .expect_err("cluster mode without DBX_SECRET_KEY must fail fast");
+        assert!(err.contains("DBX_SECRET_KEY"));
+    }
+}
+
+#[tokio::test]
+async fn cluster_s3_object_store_uploads_downloads_and_deletes_artifacts() {
+    use std::collections::HashMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Minimal HTTP/1.1 S3-compatible path-style mock speaking PUT, GET, HEAD, DELETE
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind mock s3");
+    let addr = listener.local_addr().expect("addr");
+    let objects: Arc<tokio::sync::Mutex<HashMap<String, Vec<u8>>>> = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let objects_srv = objects.clone();
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let store = objects_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(8192);
+                let mut chunk = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let head_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let mut lines = head_str.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("/");
+                let mut content_len = 0usize;
+                let mut has_sigv4 = false;
+                for line in lines {
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(rest) = lower.strip_prefix("content-length:") {
+                        content_len = rest.trim().parse().unwrap_or(0);
+                    }
+                    if lower.starts_with("authorization:") && line.contains("AWS4-HMAC-SHA256") {
+                        has_sigv4 = true;
+                    }
+                }
+                if !has_sigv4 {
+                    let _ = socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
+                    return;
+                }
+                while buf.len() < header_end + content_len {
+                    let n = match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body = buf[header_end..header_end + content_len].to_vec();
+
+                let resp = match method {
+                    "HEAD" => b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "PUT" => {
+                        store.lock().await.insert(path.to_string(), body);
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                    }
+                    "GET" => match store.lock().await.get(path).cloned() {
+                        Some(data) => {
+                            let mut out = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            )
+                            .into_bytes();
+                            out.extend_from_slice(&data);
+                            out
+                        }
+                        None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    },
+                    "DELETE" => {
+                        store.lock().await.remove(path);
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                    }
+                    _ => b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                };
+                let _ = socket.write_all(&resp).await;
+            });
+        }
+    });
+
+    let store = super::object_store::ClusterObjectStore::new(super::object_store::ClusterS3Settings {
+        endpoint: Some(format!("http://{addr}")),
+        region: "us-east-1".to_string(),
+        bucket: "dbx-team".to_string(),
+        access_key_id: "minioadmin".to_string(),
+        secret_access_key: "minioadmin-secret".to_string(),
+        key_prefix: "cluster-a".to_string(),
+        force_path_style: true,
+    })
+    .expect("build object store");
+
+    store.check_health().await.expect("S3 HEAD bucket check");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src_file = dir.path().join("export.sql");
+    std::fs::write(&src_file, b"SELECT 'ha-s3-artifact';\n").expect("write local export");
+
+    let full_key = store
+        .upload_file("exports/exp-1/export.sql", &src_file, Some("application/sql"))
+        .await
+        .expect("upload export file");
+    assert_eq!(full_key, "cluster-a/exports/exp-1/export.sql");
+
+    let dst_file = dir.path().join("downloaded/export.sql");
+    assert!(store.download_to_file(&full_key, &dst_file).await.expect("download to peer pod"));
+    assert_eq!(std::fs::read(&dst_file).expect("read downloaded"), b"SELECT 'ha-s3-artifact';\n");
+
+    store.delete_raw_key(&full_key).await.expect("delete artifact");
+    assert_eq!(store.get_raw_key_bytes(&full_key).await.expect("get after delete"), None);
+
+    srv.abort();
+}

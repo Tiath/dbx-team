@@ -1,0 +1,13 @@
+{{- if and (eq .Values.mode "cluster") .Values.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "dbx-team.fullname" . }}
+  labels:
+    {{- include "dbx-team.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "dbx-team.selectorLabels" . | nindent 6 }}
+{{- end }}

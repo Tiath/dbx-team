@@ -198,6 +198,31 @@ cd dbx-team-v0.6.84-team.2-linux-x86_64
 DBX_ADMIN_PASSWORD='ChangeMe-StrongPassword!' ./dbx-team
 ```
 
+### Option 3: Enterprise Kubernetes Multi-Replica HA Cluster (Helm, `PostgreSQL` + `S3 / MinIO`)
+
+DBX Team Edition features a **dual-mode storage architecture**: when `DBX_CLUSTER_DATABASE_URL` is unset, it runs in zero-dependency single-binary / single-container SQLite mode; when `DBX_CLUSTER_DATABASE_URL` and `DBX_S3_*` are configured, it upgrades into **L2 Active-Active Kubernetes Cluster Mode**:
+
+- **Shared PostgreSQL IAM & Gapless Multi-Pod SHA-256 Audit Chain**: Users, RBAC grants, sessions, personal MCP tokens, pre-login captchas, and the `audit_chain_head FOR UPDATE` serialized tamper-evident hash chain run directly against PostgreSQL, with Pod-scoped `audit_inflight` lease recovery.
+- **Row-Level Config Replication & Live Pool Eviction**: Shared connection configs, AES-256-GCM credentials (encrypted with a shared `DBX_SECRET_KEY`), and global MCP settings replicate incrementally across Pods via PostgreSQL `LISTEN / NOTIFY` + ordered event cursors.
+- **S3 / MinIO Exports & Leader-Elected Backups**: Web export downloads and scheduled database backups persist to S3 / MinIO, with PgBouncer-safe transactional lease leader election for scheduled backup execution.
+- **Cloud-Native Probes & Zero-Downtime Rolling Updates**: Exposes `/healthz` and `/readyz` (with Fail-Closed DB verification and `SIGTERM` readiness pre-drain) alongside a production Helm Chart ([`deploy/helm/dbx-team`](deploy/helm/dbx-team)) preconfigured with Ingress sticky cookie affinity and `/mcp` `Authorization` consistent hashing.
+
+```bash
+helm upgrade --install dbx-team ./deploy/helm/dbx-team \
+  --namespace dbx-system --create-namespace \
+  --set replicaCount=2 \
+  --set auth.secretKey="ReplaceWith-32Char-ClusterMasterSecretKey!" \
+  --set auth.adminPassword="ChangeMe-StrongPassword!" \
+  --set cluster.databaseUrl="postgres://dbx_team:StrongPass@pg-rw.db.svc:5432/dbx_team" \
+  --set s3.endpoint="http://minio.minio.svc:9000" \
+  --set s3.bucket="dbx-team" \
+  --set s3.accessKeyId="minioadmin" \
+  --set s3.secretAccessKey="minioadmin-secret" \
+  --set ingress.host="dbx.example.com"
+```
+
+> For local HA topology testing, [`deploy/docker-compose.team-ha.yml`](deploy/docker-compose.team-ha.yml) launches `PostgreSQL 16 + MinIO + 2x dbx-team` replicas in one command.
+
 ---
 
 ## Team MCP Gateway Setup (Claude Code / Cursor / VS Code)
@@ -247,6 +272,16 @@ DBX Team Edition exposes a built-in Streamable HTTP MCP endpoint (`/mcp`) govern
 | `DBX_WEB_MCP_ALLOWED_HOSTS` | *(empty)* | Comma-separated `Host` allowlist required when `DBX_WEB_MCP_ENABLED=1` (e.g., `dbx.example.com,127.0.0.1:4224`) |
 | `DBX_WEB_MCP_ALLOWED_ORIGINS` | *(empty)* | Optional comma-separated `Origin` allowlist for browser-based MCP clients |
 | `DBX_TEAM_UPDATE_REPO` | `Tiath/dbx-team` | GitHub repository queried by administrators for Team Edition release checks |
+| `DBX_CLUSTER_DATABASE_URL` | *(unset — SQLite mode)* | PostgreSQL URI enabling L2 multi-replica cluster mode (`postgres://user:pass@host:5432/db`) |
+| `DBX_SECRET_KEY` | *(auto-file in SQLite mode)* | **Required in cluster mode**: shared master passphrase/key across all Pods for AES-256-GCM credentials |
+| `DBX_POD_ID` | `$HOSTNAME` | Pod identity prefix for distributed leases, event bus, and `audit_inflight` crash recovery |
+| `DBX_S3_ENDPOINT` | *(AWS S3 default)* | Custom S3-compatible endpoint URL (e.g., `http://minio.minio.svc:9000`) |
+| `DBX_S3_BUCKET` | *(unset)* | S3 / MinIO bucket storing cross-Pod Web export downloads and scheduled backup archives |
+| `DBX_S3_ACCESS_KEY_ID` | *(unset)* | S3 / MinIO Access Key ID (also supports `DBX_S3_ACCESS_KEY_ID_FILE`) |
+| `DBX_S3_SECRET_ACCESS_KEY` | *(unset)* | S3 / MinIO Secret Access Key (also supports `DBX_S3_SECRET_ACCESS_KEY_FILE`) |
+| `DBX_S3_FORCE_PATH_STYLE` | `1` (when endpoint set) | Force path-style S3 addressing (`endpoint/bucket/key`, recommended for MinIO) |
+| `DBX_SHUTDOWN_TIMEOUT_SECS` | `30` (in Team mode) | Maximum graceful drain window in seconds on `SIGTERM` |
+| `DBX_READINESS_DRAIN_DELAY_MS` | `2000` (in Cluster mode) | Pre-shutdown window where `/readyz` returns `503` so K8s Ingress drains traffic cleanly |
 
 ---
 

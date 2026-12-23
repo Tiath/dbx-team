@@ -1658,6 +1658,13 @@ impl Storage {
         self
     }
 
+    pub(crate) fn with_raw_sqlite_connection<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, String>,
+    {
+        self.db.with_connection(f)
+    }
+
     pub async fn prepare_portable_secret_key(&self) -> Result<bool, String> {
         self.prepare_portable_secret_key_with(SecretCodec::from_platform_store).await
     }

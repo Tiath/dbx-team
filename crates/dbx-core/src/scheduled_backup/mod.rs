@@ -3,6 +3,7 @@ mod engine;
 mod models;
 mod service;
 mod store;
+mod store_pg;
 #[cfg(test)]
 mod tests;
 

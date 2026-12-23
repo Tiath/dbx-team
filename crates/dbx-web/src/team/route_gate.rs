@@ -40,7 +40,7 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
     }
 
     // 1. Bootstrap & public health endpoints
-    if matches!(path, "auth/login" | "auth/setup" | "auth/check" | "auth/captcha" | "ping") {
+    if matches!(path, "auth/login" | "auth/setup" | "auth/check" | "auth/captcha" | "ping" | "healthz" | "readyz") {
         return Some(RouteCapability::Public);
     }
 

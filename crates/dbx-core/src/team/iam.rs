@@ -16,10 +16,10 @@ use crate::db::sqlite::{connect_path_create_if_missing, SqliteHandle};
 
 use super::principal::{OperationPerm, PermSet, TeamMcpMode, TeamRole};
 
-const DEFAULT_TENANT_ID: &str = "default";
-const MAX_LOGIN_ATTEMPTS: i64 = 5;
-const LOGIN_LOCKOUT_SECS: i64 = 60;
-const MAX_MCP_TOKENS_PER_USER: i64 = 10;
+pub(crate) const DEFAULT_TENANT_ID: &str = "default";
+pub(crate) const MAX_LOGIN_ATTEMPTS: i64 = 5;
+pub(crate) const LOGIN_LOCKOUT_SECS: i64 = 60;
+pub(crate) const MAX_MCP_TOKENS_PER_USER: i64 = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -349,7 +349,7 @@ pub fn verify_password_hash(password: &str, hash_str: &str) -> Result<bool, Stri
     Ok(Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok())
 }
 
-fn validate_username(raw: &str) -> Result<String, String> {
+pub(crate) fn validate_username(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.len() < 2 || trimmed.len() > 64 {
         return Err("Username must be between 2 and 64 characters".to_string());
@@ -360,7 +360,7 @@ fn validate_username(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn encode_db_scope(all_databases: bool, databases: &[String]) -> String {
+pub(crate) fn encode_db_scope(all_databases: bool, databases: &[String]) -> String {
     if all_databases || databases.iter().any(|d| d.trim() == "*") {
         return "\"*\"".to_string();
     }
@@ -374,7 +374,7 @@ fn encode_db_scope(all_databases: bool, databases: &[String]) -> String {
     serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".to_string())
 }
 
-fn decode_db_scope(raw: &str) -> (bool, Vec<String>) {
+pub(crate) fn decode_db_scope(raw: &str) -> (bool, Vec<String>) {
     let trimmed = raw.trim();
     if trimmed == "*" || trimmed == "\"*\"" {
         return (true, Vec::new());
@@ -401,11 +401,22 @@ fn decode_db_scope(raw: &str) -> (bool, Vec<String>) {
 }
 
 #[derive(Clone)]
+enum TeamIamBackend {
+    Sqlite(SqliteHandle),
+    Postgres(super::iam_pg::PgTeamIamStore),
+}
+
+#[derive(Clone)]
 pub struct TeamIamStore {
-    db: SqliteHandle,
+    backend: TeamIamBackend,
 }
 
 impl TeamIamStore {
+    pub async fn open_postgres(pg: super::cluster::ClusterPgBridge) -> Result<Self, String> {
+        let store = super::iam_pg::PgTeamIamStore::open(pg).await?;
+        Ok(Self { backend: TeamIamBackend::Postgres(store) })
+    }
+
     pub async fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create IAM directory: {e}"))?;
@@ -515,11 +526,15 @@ impl TeamIamStore {
             migrate_legacy_grants_unique_constraint(conn)?;
             migrate_mcp_schema(conn)
         })?;
-        Ok(Self { db })
+        Ok(Self { backend: TeamIamBackend::Sqlite(db) })
     }
 
     pub fn has_any_users(&self) -> Result<bool, String> {
-        self.db.with_connection(|conn| {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.has_any_users(),
+        };
+        db.with_connection(|conn| {
             let count: i64 =
                 conn.query_row("SELECT COUNT(1) FROM team_users", [], |row| row.get(0)).map_err(|e| e.to_string())?;
             Ok(count > 0)
@@ -527,10 +542,14 @@ impl TeamIamStore {
     }
 
     pub fn bootstrap_admin(&self, username: &str, password: &str) -> Result<TeamUser, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.bootstrap_admin(username, password),
+        };
         let username = validate_username(username)?;
         let password_hash = hash_password(password)?;
         let now = now_unix_secs();
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| e.to_string())?;
@@ -570,7 +589,11 @@ impl TeamIamStore {
         if self.has_any_users()? {
             return Ok(None);
         }
-        self.bootstrap_admin(username, password).map(Some)
+        match self.bootstrap_admin(username, password) {
+            Ok(user) => Ok(Some(user)),
+            Err(err) if err.contains("users already exist") => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     pub fn authenticate(
@@ -581,9 +604,15 @@ impl TeamIamStore {
         user_agent: Option<&str>,
         session_ttl_secs: i64,
     ) -> Result<(TeamUser, String, String), AuthFailure> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => {
+                return pg.authenticate(username, password, client_ip, user_agent, session_ttl_secs);
+            }
+        };
         let trimmed_user = username.trim();
         let now = now_unix_secs();
-        self.db
+        db
             .with_connection(|conn| {
                 let total_users: i64 = conn
                     .query_row("SELECT COUNT(1) FROM team_users", [], |row| row.get(0))
@@ -721,12 +750,18 @@ impl TeamIamStore {
         user_agent: Option<&str>,
         session_ttl_secs: i64,
     ) -> Result<(String, String), String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => {
+                return pg.create_session_for_user(user_id, client_ip, user_agent, session_ttl_secs);
+            }
+        };
         let now = now_unix_secs();
         let raw_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let token_hash = hash_session_token(&raw_token);
         let session_id = Uuid::new_v4().to_string();
         let expires_at = now + session_ttl_secs.max(300);
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             conn.execute(
                 "INSERT INTO team_sessions (token_hash, session_id, user_id, client_ip, user_agent, created_at, last_seen_at, expires_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
@@ -742,12 +777,16 @@ impl TeamIamStore {
         raw_token: &str,
         idle_timeout_secs: i64,
     ) -> Result<Option<(TeamUser, TeamSessionInfo)>, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.resolve_session(raw_token, idle_timeout_secs),
+        };
         if raw_token.trim().is_empty() {
             return Ok(None);
         }
         let token_hash = hash_session_token(raw_token);
         let now = now_unix_secs();
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let row = conn
                 .query_row(
                     "SELECT s.session_id, s.user_id, s.client_ip, s.user_agent, s.created_at, s.last_seen_at, s.expires_at,
@@ -854,8 +893,12 @@ impl TeamIamStore {
     }
 
     pub fn revoke_session_by_token(&self, raw_token: &str) -> Result<Option<String>, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.revoke_session_by_token(raw_token),
+        };
         let token_hash = hash_session_token(raw_token);
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let sid: Option<String> = conn
                 .query_row("SELECT session_id FROM team_sessions WHERE token_hash = ?1", params![token_hash], |r| {
                     r.get(0)
@@ -869,7 +912,11 @@ impl TeamIamStore {
     }
 
     pub fn revoke_session_by_id(&self, session_id: &str) -> Result<bool, String> {
-        self.db.with_connection(|conn| {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.revoke_session_by_id(session_id),
+        };
+        db.with_connection(|conn| {
             let changed = conn
                 .execute("DELETE FROM team_sessions WHERE session_id = ?1", params![session_id])
                 .map_err(|e| e.to_string())?;
@@ -878,8 +925,12 @@ impl TeamIamStore {
     }
 
     pub fn list_active_sessions(&self) -> Result<Vec<TeamSessionInfo>, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.list_active_sessions(),
+        };
         let now = now_unix_secs();
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let _ = conn.execute("DELETE FROM team_sessions WHERE expires_at <= ?1", params![now]);
             let mut stmt = conn
                 .prepare(
@@ -922,9 +973,15 @@ impl TeamIamStore {
         new_password: &str,
         keep_session_id: Option<&str>,
     ) -> Result<Vec<String>, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => {
+                return pg.change_own_password(user_id, old_password, new_password, keep_session_id);
+            }
+        };
         let new_hash = hash_password(new_password)?;
         let now = now_unix_secs();
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let current_hash: Option<String> = conn
                 .query_row("SELECT password_hash FROM team_users WHERE id = ?1", params![user_id], |r| r.get(0))
                 .optional()
@@ -950,9 +1007,15 @@ impl TeamIamStore {
         new_password: &str,
         must_change_password: bool,
     ) -> Result<Vec<String>, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => {
+                return pg.admin_reset_password(user_id, new_password, must_change_password);
+            }
+        };
         let new_hash = hash_password(new_password)?;
         let now = now_unix_secs();
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let updated = conn
                 .execute(
                     "UPDATE team_users
@@ -969,7 +1032,11 @@ impl TeamIamStore {
     }
 
     pub fn list_users(&self) -> Result<Vec<TeamUser>, String> {
-        self.db.with_connection(|conn| {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.list_users(),
+        };
+        db.with_connection(|conn| {
             let mut memberships: HashMap<String, (Vec<String>, TeamMcpMode)> = HashMap::new();
             {
                 let mut m_stmt = conn
@@ -1039,7 +1106,11 @@ impl TeamIamStore {
     }
 
     pub fn get_user_by_id(&self, user_id: &str) -> Result<Option<TeamUser>, String> {
-        self.db.with_connection(|conn| load_user_by_id_on_conn(conn, user_id))
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.get_user_by_id(user_id),
+        };
+        db.with_connection(|conn| load_user_by_id_on_conn(conn, user_id))
     }
 
     pub fn effective_mcp_mode(&self, user_id: &str) -> Result<TeamMcpMode, String> {
@@ -1047,6 +1118,10 @@ impl TeamIamStore {
     }
 
     pub fn create_user(&self, input: CreateTeamUserInput) -> Result<TeamUser, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.create_user(input),
+        };
         let username = validate_username(&input.username)?;
         let display_name =
             input.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&username).to_string();
@@ -1058,7 +1133,7 @@ impl TeamIamStore {
         };
         let now = now_unix_secs();
         let id = Uuid::new_v4().to_string();
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| e.to_string())?;
@@ -1115,8 +1190,12 @@ impl TeamIamStore {
     }
 
     pub fn update_user(&self, user_id: &str, input: UpdateTeamUserInput) -> Result<(TeamUser, Vec<String>), String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.update_user(user_id, input),
+        };
         let now = now_unix_secs();
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             let current = tx
                 .query_row(
@@ -1230,7 +1309,11 @@ impl TeamIamStore {
     }
 
     pub fn delete_user(&self, user_id: &str) -> Result<Vec<String>, String> {
-        self.db.with_connection(|conn| {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.delete_user(user_id),
+        };
+        db.with_connection(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             let row = tx
                 .query_row("SELECT role, enabled FROM team_users WHERE id = ?1", params![user_id], |r| {
@@ -1264,7 +1347,11 @@ impl TeamIamStore {
     }
 
     pub fn list_groups(&self) -> Result<Vec<TeamGroup>, String> {
-        self.db.with_connection(|conn| {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.list_groups(),
+        };
+        db.with_connection(|conn| {
             let mut members_map: HashMap<String, Vec<String>> = HashMap::new();
             {
                 let mut m_stmt = conn
@@ -1306,13 +1393,17 @@ impl TeamIamStore {
     }
 
     pub fn create_group(&self, input: SaveTeamGroupInput) -> Result<TeamGroup, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.create_group(input),
+        };
         let name = input.name.trim().to_string();
         if name.is_empty() || name.len() > 64 {
             return Err("Group name must be between 1 and 64 characters".to_string());
         }
         let now = now_unix_secs();
         let id = Uuid::new_v4().to_string();
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             tx.execute(
                 "INSERT INTO team_groups (id, tenant_id, name, description, mcp_mode, created_at, updated_at)
@@ -1346,12 +1437,16 @@ impl TeamIamStore {
     }
 
     pub fn update_group(&self, group_id: &str, input: SaveTeamGroupInput) -> Result<TeamGroup, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.update_group(group_id, input),
+        };
         let name = input.name.trim().to_string();
         if name.is_empty() || name.len() > 64 {
             return Err("Group name must be between 1 and 64 characters".to_string());
         }
         let now = now_unix_secs();
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             let created_at: i64 = tx
                 .query_row("SELECT created_at FROM team_groups WHERE id = ?1", params![group_id], |r| r.get(0))
@@ -1391,7 +1486,11 @@ impl TeamIamStore {
     }
 
     pub fn delete_group(&self, group_id: &str) -> Result<(), String> {
-        self.db.with_connection(|conn| {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.delete_group(group_id),
+        };
+        db.with_connection(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             tx.execute(
                 "DELETE FROM team_connection_grants WHERE subject_type = 'group' AND subject_id = ?1",
@@ -1408,7 +1507,11 @@ impl TeamIamStore {
     }
 
     pub fn list_grants(&self, connection_id: Option<&str>) -> Result<Vec<ConnectionGrant>, String> {
-        self.db.with_connection(|conn| {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.list_grants(connection_id),
+        };
+        db.with_connection(|conn| {
             let sql = if connection_id.is_some() {
                 "SELECT id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
                         can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at
@@ -1464,6 +1567,10 @@ impl TeamIamStore {
         input: SaveConnectionGrantInput,
         actor_username: &str,
     ) -> Result<ConnectionGrant, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.upsert_grant(input, actor_username),
+        };
         let cid = input.connection_id.trim();
         let sid = input.subject_id.trim();
         if cid.is_empty() || sid.is_empty() {
@@ -1479,7 +1586,7 @@ impl TeamIamStore {
         }
         let explicit_id = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let now = now_unix_secs();
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
 
             let existing_by_id: Option<(String, i64)> = if let Some(ref edit_id) = explicit_id {
@@ -1585,7 +1692,11 @@ impl TeamIamStore {
     }
 
     pub fn delete_grant(&self, grant_id: &str) -> Result<bool, String> {
-        self.db.with_connection(|conn| {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.delete_grant(grant_id),
+        };
+        db.with_connection(|conn| {
             let deleted = conn
                 .execute("DELETE FROM team_connection_grants WHERE id = ?1", params![grant_id])
                 .map_err(|e| e.to_string())?;
@@ -1601,13 +1712,17 @@ impl TeamIamStore {
         role: TeamRole,
         connection_id: &str,
     ) -> Result<EffectiveConnectionAccess, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.effective_access(user_id, role, connection_id),
+        };
         if role == TeamRole::Admin {
             return Ok(EffectiveConnectionAccess::full_admin(connection_id));
         }
         if !role.can_access_databases() {
             return Ok(EffectiveConnectionAccess::denied(connection_id));
         }
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin
@@ -1649,10 +1764,14 @@ impl TeamIamStore {
         user_id: &str,
         role: TeamRole,
     ) -> Result<HashMap<String, EffectiveConnectionAccess>, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.effective_access_map(user_id, role),
+        };
         if !role.can_access_databases() || role == TeamRole::Admin {
             return Ok(HashMap::new());
         }
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT connection_id, db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin
@@ -1702,6 +1821,10 @@ impl TeamIamStore {
         name: Option<&str>,
         ttl_secs: Option<i64>,
     ) -> Result<IssuedTeamMcpToken, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.issue_mcp_token(user_id, name, ttl_secs),
+        };
         let token_name = name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Default").to_string();
         if token_name.len() > 64 {
             return Err("Token name must be at most 64 characters".to_string());
@@ -1713,7 +1836,7 @@ impl TeamIamStore {
         let token_hash = hash_session_token(&raw_token);
         let id = Uuid::new_v4().to_string();
 
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             let _ = tx.execute("DELETE FROM team_mcp_tokens WHERE expires_at IS NOT NULL AND expires_at <= ?1", params![now]);
 
@@ -1761,8 +1884,12 @@ impl TeamIamStore {
     }
 
     pub fn list_mcp_tokens(&self, user_id: Option<&str>) -> Result<Vec<TeamMcpTokenInfo>, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.list_mcp_tokens(user_id),
+        };
         let now = now_unix_secs();
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let _ = conn.execute(
                 "DELETE FROM team_mcp_tokens WHERE expires_at IS NOT NULL AND expires_at <= ?1",
                 params![now],
@@ -1810,7 +1937,11 @@ impl TeamIamStore {
     }
 
     pub fn revoke_mcp_token(&self, token_id: &str, restrict_to_user_id: Option<&str>) -> Result<bool, String> {
-        self.db.with_connection(|conn| {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.revoke_mcp_token(token_id, restrict_to_user_id),
+        };
+        db.with_connection(|conn| {
             let deleted = if let Some(uid) = restrict_to_user_id {
                 conn.execute("DELETE FROM team_mcp_tokens WHERE id = ?1 AND user_id = ?2", params![token_id, uid])
                     .map_err(|e| e.to_string())?
@@ -1823,13 +1954,17 @@ impl TeamIamStore {
     }
 
     pub fn resolve_mcp_token(&self, raw_token: &str) -> Result<Option<(TeamUser, TeamMcpTokenInfo)>, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.resolve_mcp_token(raw_token),
+        };
         let trimmed = raw_token.trim();
         if trimmed.is_empty() {
             return Ok(None);
         }
         let token_hash = hash_session_token(trimmed);
         let now = now_unix_secs();
-        self.db.with_connection(|conn| {
+        db.with_connection(|conn| {
             let row = conn
                 .query_row(
                     "SELECT t.id, t.user_id, t.name, t.token_prefix, t.created_at, t.last_used_at, t.expires_at
@@ -1894,7 +2029,7 @@ impl TeamIamStore {
 }
 
 #[derive(Default)]
-struct ScopedAccessAccumulator {
+pub(crate) struct ScopedAccessAccumulator {
     any_row: bool,
     all_databases: bool,
     all_databases_perms: PermSet,
@@ -1903,7 +2038,7 @@ struct ScopedAccessAccumulator {
 }
 
 impl ScopedAccessAccumulator {
-    fn ingest(&mut self, scope_raw: &str, p: PermSet) {
+    pub(crate) fn ingest(&mut self, scope_raw: &str, p: PermSet) {
         if !p.any() {
             return;
         }
@@ -1925,7 +2060,7 @@ impl ScopedAccessAccumulator {
         }
     }
 
-    fn build(self, connection_id: &str) -> EffectiveConnectionAccess {
+    pub(crate) fn build(self, connection_id: &str) -> EffectiveConnectionAccess {
         if !self.any_row || (!self.all_databases && self.per_db.is_empty()) {
             return EffectiveConnectionAccess::denied(connection_id);
         }
@@ -2008,7 +2143,7 @@ fn migrate_legacy_grants_unique_constraint(conn: &rusqlite::Connection) -> Resul
     tx.commit().map_err(|e| format!("Failed to commit team_connection_grants migration: {e}"))
 }
 
-fn resolve_effective_mcp_mode(
+pub(crate) fn resolve_effective_mcp_mode(
     role: TeamRole,
     enabled: bool,
     direct_mode: TeamMcpMode,

@@ -1,0 +1,97 @@
+# Copyright 2026 Tiath — DBX Team Edition
+# SPDX-License-Identifier: Apache-2.0
+#
+# L2 Multi-Replica Active-Active Cluster Reference Stack (PostgreSQL 16 + MinIO S3 + 2x dbx-team Pods)
+# Usage:
+#   DBX_SECRET_KEY='ChangeMe-32Char-ClusterMasterSecretKey!' \
+#   DBX_ADMIN_PASSWORD='ChangeMeStrongPassword!' \
+#   docker compose -f deploy/docker-compose.team-ha.yml up -d
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: dbx_team
+      POSTGRES_USER: dbx_team
+      POSTGRES_PASSWORD: "${DBX_PG_PASSWORD:-dbx-cluster-pg-secret}"
+    volumes:
+      - dbx-ha-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dbx_team -d dbx_team"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: "${DBX_S3_ACCESS_KEY_ID:-dbxminio}"
+      MINIO_ROOT_PASSWORD: "${DBX_S3_SECRET_ACCESS_KEY:-dbxminio-secret-key}"
+    volumes:
+      - dbx-ha-s3:/data
+    restart: unless-stopped
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      until mc alias set local http://minio:9000 '${DBX_S3_ACCESS_KEY_ID:-dbxminio}' '${DBX_S3_SECRET_ACCESS_KEY:-dbxminio-secret-key}'; do sleep 1; done;
+      mc mb --ignore-existing local/dbx-team;
+      exit 0;
+      "
+
+  dbx-team-1: &dbx-node
+    image: "${DBX_TEAM_IMAGE:-ghcr.io/tiath/dbx-team:latest}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      DBX_TEAM_MODE: "1"
+      DBX_POD_ID: "dbx-team-1"
+      DBX_SECRET_KEY: "${DBX_SECRET_KEY:?DBX_SECRET_KEY is required in cluster mode}"
+      DBX_ADMIN_USER: "${DBX_ADMIN_USER:-admin}"
+      DBX_ADMIN_PASSWORD: "${DBX_ADMIN_PASSWORD:-}"
+      DBX_CLUSTER_DATABASE_URL: "postgres://dbx_team:${DBX_PG_PASSWORD:-dbx-cluster-pg-secret}@postgres:5432/dbx_team"
+      DBX_S3_ENDPOINT: "http://minio:9000"
+      DBX_S3_BUCKET: "dbx-team"
+      DBX_S3_ACCESS_KEY_ID: "${DBX_S3_ACCESS_KEY_ID:-dbxminio}"
+      DBX_S3_SECRET_ACCESS_KEY: "${DBX_S3_SECRET_ACCESS_KEY:-dbxminio-secret-key}"
+      DBX_S3_FORCE_PATH_STYLE: "1"
+      DBX_AUDIT_LEVEL: "${DBX_AUDIT_LEVEL:-execution}"
+    ports:
+      - "4224:4224"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4224/readyz >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    stop_grace_period: 90s
+    restart: unless-stopped
+
+  dbx-team-2:
+    <<: *dbx-node
+    environment:
+      DBX_TEAM_MODE: "1"
+      DBX_POD_ID: "dbx-team-2"
+      DBX_SECRET_KEY: "${DBX_SECRET_KEY:?DBX_SECRET_KEY is required in cluster mode}"
+      DBX_ADMIN_USER: "${DBX_ADMIN_USER:-admin}"
+      DBX_ADMIN_PASSWORD: "${DBX_ADMIN_PASSWORD:-}"
+      DBX_CLUSTER_DATABASE_URL: "postgres://dbx_team:${DBX_PG_PASSWORD:-dbx-cluster-pg-secret}@postgres:5432/dbx_team"
+      DBX_S3_ENDPOINT: "http://minio:9000"
+      DBX_S3_BUCKET: "dbx-team"
+      DBX_S3_ACCESS_KEY_ID: "${DBX_S3_ACCESS_KEY_ID:-dbxminio}"
+      DBX_S3_SECRET_ACCESS_KEY: "${DBX_S3_SECRET_ACCESS_KEY:-dbxminio-secret-key}"
+      DBX_S3_FORCE_PATH_STYLE: "1"
+      DBX_AUDIT_LEVEL: "${DBX_AUDIT_LEVEL:-execution}"
+    ports:
+      - "4225:4224"
+
+volumes:
+  dbx-ha-pg:
+  dbx-ha-s3:

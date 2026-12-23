@@ -5,10 +5,13 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use super::models::*;
+use super::store_pg::PgBackupStore;
+use crate::team::ClusterPgBridge;
 
 #[derive(Clone)]
 pub struct BackupStore {
     pub(crate) directory: PathBuf,
+    pub(crate) pg: Option<PgBackupStore>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -102,7 +105,11 @@ fn insert_job(
 
 impl BackupStore {
     pub fn new(data_dir: &Path) -> Self {
-        Self { directory: data_dir.join("database-backups") }
+        Self { directory: data_dir.join("database-backups"), pg: None }
+    }
+
+    pub fn with_cluster_pg(data_dir: &Path, pg: ClusterPgBridge) -> Self {
+        Self { directory: data_dir.join("database-backups"), pg: Some(PgBackupStore::new(pg)) }
     }
 
     async fn access<T: Send + 'static>(
@@ -124,6 +131,9 @@ impl BackupStore {
     }
 
     pub async fn snapshot(&self) -> Result<BackupSnapshot, String> {
+        if let Some(ref pg) = self.pg {
+            return pg.snapshot().await;
+        }
         self.access(|conn| {
             let tx = conn.transaction().map_err(sql_error)?;
             Ok(BackupSnapshot {
@@ -142,6 +152,9 @@ impl BackupStore {
     }
 
     pub async fn save_schedule(&self, mut value: BackupSchedule) -> Result<BackupSchedule, String> {
+        if let Some(ref pg) = self.pg {
+            return pg.save_schedule(value).await;
+        }
         value.validate()?;
         self.access(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
@@ -190,6 +203,9 @@ impl BackupStore {
     }
 
     pub async fn delete_schedule(&self, id: String) -> Result<(), String> {
+        if let Some(ref pg) = self.pg {
+            return pg.delete_schedule(id).await;
+        }
         self.access(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
             if active(&tx, &id)? {
@@ -202,6 +218,9 @@ impl BackupStore {
     }
 
     pub async fn migrate(&self, migration: Migration) -> Result<(), String> {
+        if let Some(ref pg) = self.pg {
+            return pg.migrate(migration).await;
+        }
         if migration.schedules.len() > 1000 || migration.runs.len() > 10_000 {
             return Err("Backup migration is too large".into());
         }
@@ -248,6 +267,9 @@ impl BackupStore {
     }
 
     pub async fn enqueue(&self, request: RunRequest) -> Result<BackupRun, String> {
+        if let Some(ref pg) = self.pg {
+            return pg.enqueue(request).await;
+        }
         self.access(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
             let run = if let Some(id) = request.schedule_id {
@@ -272,6 +294,9 @@ impl BackupStore {
     }
 
     pub(crate) async fn enqueue_due(&self) -> Result<(), String> {
+        if let Some(ref pg) = self.pg {
+            return pg.enqueue_due().await;
+        }
         self.access(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
             let now = Utc::now();
@@ -304,6 +329,9 @@ impl BackupStore {
     }
 
     pub(crate) async fn claim(&self) -> Result<Option<Job>, String> {
+        if let Some(ref pg) = self.pg {
+            return pg.claim().await;
+        }
         self.access(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
             let payload: Option<String> = tx
@@ -321,6 +349,9 @@ impl BackupStore {
     }
 
     pub async fn cancel(&self, id: String) -> Result<bool, String> {
+        if let Some(ref pg) = self.pg {
+            return pg.cancel(id).await;
+        }
         self.access(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
             let queued: Option<String> = tx
@@ -347,6 +378,9 @@ impl BackupStore {
     }
 
     pub(crate) async fn cancelled(&self, id: String) -> Result<bool, String> {
+        if let Some(ref pg) = self.pg {
+            return pg.cancelled(id).await;
+        }
         self.access(move |conn| {
             conn.query_row("SELECT cancel FROM runs WHERE id=?", [id], |r| r.get(0)).map_err(sql_error)
         })
@@ -354,6 +388,9 @@ impl BackupStore {
     }
 
     pub(crate) async fn progress(&self, run: BackupRun) -> Result<(), String> {
+        if let Some(ref pg) = self.pg {
+            return pg.progress(run).await;
+        }
         self.access(move |conn| {
             conn.execute("UPDATE runs SET payload=? WHERE id=? AND state='running'", params![encode(&run)?, run.id])
                 .map_err(sql_error)?;
@@ -363,6 +400,9 @@ impl BackupStore {
     }
 
     pub(crate) async fn finish(&self, run: BackupRun) -> Result<(), String> {
+        if let Some(ref pg) = self.pg {
+            return pg.finish(run).await;
+        }
         self.access(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
             tx.execute(
@@ -396,6 +436,9 @@ impl BackupStore {
 
     /// Records runs that are already complete, such as imported backup files.
     pub(crate) async fn insert_completed(&self, runs: Vec<BackupRun>) -> Result<(), String> {
+        if let Some(ref pg) = self.pg {
+            return pg.insert_completed(runs).await;
+        }
         self.access(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
             for run in runs {
@@ -411,6 +454,9 @@ impl BackupStore {
     }
 
     pub async fn rename(&self, id: String, name: String) -> Result<(), String> {
+        if let Some(ref pg) = self.pg {
+            return pg.rename(id, name).await;
+        }
         bounded_text(&name, 256, "Backup name")?;
         self.access(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
@@ -430,6 +476,9 @@ impl BackupStore {
     }
 
     pub(crate) async fn mark_deleting(&self, ids: Vec<String>) -> Result<Vec<BackupRun>, String> {
+        if let Some(ref pg) = self.pg {
+            return pg.mark_deleting(ids).await;
+        }
         self.access(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
             let mut runs = Vec::new();
@@ -451,6 +500,9 @@ impl BackupStore {
     }
 
     pub(crate) async fn remove_run(&self, id: String) -> Result<(), String> {
+        if let Some(ref pg) = self.pg {
+            return pg.remove_run(id).await;
+        }
         self.access(move |conn| {
             conn.execute("DELETE FROM runs WHERE id=? AND state='deleting'", [id]).map_err(sql_error)?;
             Ok(())
@@ -459,6 +511,9 @@ impl BackupStore {
     }
 
     pub(crate) async fn deletion_failed(&self, run: BackupRun) -> Result<(), String> {
+        if let Some(ref pg) = self.pg {
+            return pg.deletion_failed(run).await;
+        }
         self.access(move |conn| {
             conn.execute(
                 "UPDATE runs SET state=?,payload=? WHERE id=? AND state='deleting'",
@@ -471,10 +526,16 @@ impl BackupStore {
     }
 
     pub(crate) async fn heartbeat(&self) -> Result<(), String> {
+        if let Some(ref pg) = self.pg {
+            return pg.heartbeat().await;
+        }
         self.access(|conn| { conn.execute("INSERT INTO metadata(key,value) VALUES('heartbeat',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [Utc::now().to_rfc3339()]).map_err(sql_error)?; Ok(()) }).await
     }
 
     pub(crate) async fn recover(&self) -> Result<(), String> {
+        if let Some(ref pg) = self.pg {
+            return pg.recover().await;
+        }
         self.access(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql_error)?;
             for mut run in run_rows(&tx)? {

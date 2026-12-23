@@ -117,12 +117,21 @@ pub(crate) fn middleware_api_path_suffix<'a>(path: &'a str, public_base_path: &s
 /// handshake), but bounded: `CaptchaStore` caps pending entries and expires
 /// them, so this endpoint cannot be turned into a memory sink.
 pub async fn captcha(State(state): State<Arc<WebState>>) -> Response {
-    let failed_attempts = state.login_rate_limit.lock().await.fail_count;
+    let failed_attempts = if let Some(cluster) = state.team_cluster() {
+        cluster.get_login_fail_count("global_login").await
+    } else {
+        state.login_rate_limit.lock().await.fail_count
+    };
     let mode = *state.captcha_mode.read().await;
     if !mode.requires_challenge(failed_attempts) {
         return StatusCode::NO_CONTENT.into_response();
     }
-    let (id, png) = state.captchas.issue();
+    let (id, code, png) = state.captchas.issue_with_code();
+    if let Some(cluster) = state.team_cluster() {
+        if let Err(err) = cluster.store_captcha(&id, &code, CAPTCHA_TTL).await {
+            log::warn!("[team-cluster] Failed to persist cluster login captcha: {err}");
+        }
+    }
     let image = format!("data:image/png;base64,{}", BASE64.encode(&png));
     (
         StatusCode::OK,
@@ -143,12 +152,21 @@ pub async fn login(
             return Ok((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "setup_required"}))).into_response());
         }
 
-        let failed_attempts = state.login_rate_limit.lock().await.fail_count;
+        let failed_attempts = if let Some(ref cluster) = team.cluster {
+            cluster.get_login_fail_count("global_login").await
+        } else {
+            state.login_rate_limit.lock().await.fail_count
+        };
         if state.captcha_mode.read().await.requires_challenge(failed_attempts) {
-            let captcha_ok = state.captchas.verify(
-                body.captcha_id.as_deref().unwrap_or_default(),
-                body.captcha_code.as_deref().unwrap_or_default(),
-            );
+            let cid = body.captcha_id.as_deref().unwrap_or_default();
+            let ccode = body.captcha_code.as_deref().unwrap_or_default();
+            let captcha_ok = if let Some(ref cluster) = team.cluster {
+                // Consume local entry too if this Pod happened to issue it, while PG is authoritative.
+                let _ = state.captchas.verify(cid, ccode);
+                cluster.verify_and_consume_captcha(cid, ccode).await.unwrap_or(false)
+            } else {
+                state.captchas.verify(cid, ccode)
+            };
             if !captcha_ok {
                 return Ok(
                     (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "captcha_invalid"}))).into_response()
@@ -195,6 +213,11 @@ pub async fn login(
                     )
                         .into_response());
                 }
+                if let Some(ref cluster) = team.cluster {
+                    cluster.reset_login_failures("global_login").await;
+                } else {
+                    state.login_rate_limit.lock().await.fail_count = 0;
+                }
                 let cookie = session_cookie(&state, &raw_token);
                 let summary = AuthUserSummary {
                     id: user.id,
@@ -211,7 +234,9 @@ pub async fn login(
                     .into_response());
             }
             Err(failure) => {
-                {
+                if let Some(ref cluster) = team.cluster {
+                    cluster.record_login_failure("global_login", MAX_ATTEMPTS).await;
+                } else {
                     let mut rl = state.login_rate_limit.lock().await;
                     rl.fail_count = rl.fail_count.saturating_add(1).min(MAX_ATTEMPTS);
                 }
@@ -655,10 +680,9 @@ pub async fn auth_middleware(
     next: Next,
 ) -> Response {
     let api_suffix = middleware_api_path_suffix(req.uri().path(), &state.public_base_path).map(str::to_string);
-    if api_suffix
-        .as_deref()
-        .is_some_and(|suffix| matches!(suffix, "auth/login" | "auth/setup" | "auth/check" | "auth/captcha"))
-    {
+    if api_suffix.as_deref().is_some_and(|suffix| {
+        matches!(suffix, "auth/login" | "auth/setup" | "auth/check" | "auth/captcha" | "healthz" | "readyz" | "ping")
+    }) {
         return next.run(req).await;
     }
 

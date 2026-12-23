@@ -1,5 +1,6 @@
 // Copyright 2026 Tiath — DBX Team Edition
 // SPDX-License-Identifier: Apache-2.0
+pub mod cluster_web;
 pub mod route_gate;
 pub mod routes;
 
@@ -21,7 +22,7 @@ pub fn team_mode_from_env() -> bool {
 }
 
 pub async fn initialize_team_runtime(data_dir: &Path) -> Result<Arc<TeamRuntime>, String> {
-    let cfg = TeamRuntimeConfig::from_data_dir(data_dir);
+    let cfg = TeamRuntimeConfig::from_data_dir_checked(data_dir)?;
     let runtime = Arc::new(TeamRuntime::open(cfg).await?);
 
     let admin_user = std::env::var("DBX_ADMIN_USER")
@@ -946,6 +947,61 @@ mod tests {
             "expected audited denied MCP DDL in {:?}",
             alice_audit.items
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn k8s_healthz_and_readyz_probes_reflect_fail_closed_audit_and_draining_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dbx_core::persistence::test_storage::open(&dir.path().join("dbx.db")).await.unwrap();
+        let app_state = Arc::new(AppState::new(storage));
+        let team_runtime =
+            Arc::new(TeamRuntime::open(TeamRuntimeConfig::from_data_dir(dir.path())).await.expect("open team runtime"));
+        app_state.set_team_runtime(team_runtime.clone());
+        let web_state = Arc::new(WebState::for_tests(app_state, dir.path().to_path_buf()));
+
+        let api = add_team_routes(
+            Router::new().route("/healthz", get(cluster_web::healthz)).route("/readyz", get(cluster_web::readyz)),
+        )
+        .layer(middleware::from_fn_with_state(web_state.clone(), crate::auth::auth_middleware))
+        .with_state(web_state.clone());
+
+        let router = Router::new()
+            .route("/healthz", get(cluster_web::healthz).with_state(web_state.clone()))
+            .route("/readyz", get(cluster_web::readyz).with_state(web_state.clone()))
+            .nest("/api", api);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        // 1. Healthy & unauthenticated probes pass on both root and /api
+        for path in ["/healthz", "/readyz", "/api/healthz", "/api/readyz"] {
+            let resp = client.get(format!("http://{addr}{path}")).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "probe {path} should return 200");
+        }
+
+        // 2. Fail-Closed audit fault makes /readyz return 503 while /healthz stays 200
+        team_runtime.audit.set_fault_injected(true);
+        let liveness = client.get(format!("http://{addr}/healthz")).send().await.unwrap();
+        assert_eq!(liveness.status(), StatusCode::OK);
+        let readiness = client.get(format!("http://{addr}/readyz")).send().await.unwrap();
+        assert_eq!(readiness.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = readiness.json().await.unwrap();
+        assert_eq!(body["status"], "audit_unavailable");
+        team_runtime.audit.set_fault_injected(false);
+
+        let recovered = client.get(format!("http://{addr}/readyz")).send().await.unwrap();
+        assert_eq!(recovered.status(), StatusCode::OK);
+
+        // 3. SIGTERM pre-drain switches /readyz to 503 draining
+        cluster_web::mark_server_draining(&web_state);
+        let draining = client.get(format!("http://{addr}/readyz")).send().await.unwrap();
+        assert_eq!(draining.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let drain_body: serde_json::Value = draining.json().await.unwrap();
+        assert_eq!(drain_body["status"], "draining");
 
         server.abort();
     }

@@ -3,20 +3,24 @@ use std::{fs::OpenOptions, path::Path, sync::Arc, time::Duration};
 use tokio::{sync::watch, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::{models::*, BackupService};
+use super::{models::*, service::s3_backup_relative_key, BackupService};
 use crate::{
     connection::AppState,
     database_export::{self, DatabaseExportOutputCompression, DatabaseExportRequest, ExportStatus},
     models::connection::DatabaseType,
     query, schema,
+    team::BACKUP_LEADER_LEASE_KEY,
 };
 
 const WORKER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 impl BackupService {
     pub(crate) async fn serve(&self, stop: CancellationToken, drain: CancellationToken) {
-        let mut leader = None;
+        let cluster = self.state.team_runtime().and_then(|t| t.cluster.clone());
+        let mut local_leader_file = None;
+        let mut cluster_is_leader = false;
         let mut next_heartbeat = Instant::now();
+        let mut next_lease_renew = Instant::now();
         let mut migration_ready = false;
         while !stop.is_cancelled() && !drain.is_cancelled() {
             if !migration_ready {
@@ -28,34 +32,79 @@ impl BackupService {
                     }
                 };
             }
-            if migration_ready && leader.is_none() {
-                let acquired = std::fs::create_dir_all(&self.store.directory)
-                    .and_then(|_| {
-                        OpenOptions::new()
-                            .create(true)
-                            .truncate(false)
-                            .read(true)
-                            .write(true)
-                            .open(self.store.directory.join("worker.lock"))
-                    })
-                    .ok()
-                    .filter(|file| fs2::FileExt::try_lock_exclusive(file).is_ok());
-                if let Some(file) = acquired {
-                    match self.store.recover().await {
-                        Ok(()) => leader = Some(file),
-                        Err(error) => log::error!("[database-backup] recovery failed: {error}"),
+            if migration_ready {
+                if let Some(ref coord) = cluster {
+                    if !cluster_is_leader || Instant::now() >= next_lease_renew {
+                        let renew_interval =
+                            Duration::from_millis((coord.lease_ttl_ms / 3).clamp(2_000, 15_000) as u64);
+                        match coord.try_acquire_or_renew_lease(BACKUP_LEADER_LEASE_KEY, coord.lease_ttl_ms).await {
+                            Ok(true) => {
+                                next_lease_renew = Instant::now() + renew_interval;
+                                if !cluster_is_leader {
+                                    match self.store.recover().await {
+                                        Ok(()) => {
+                                            log::info!(
+                                                "[database-backup] Pod '{}' acquired cluster backup leadership",
+                                                coord.pod_id
+                                            );
+                                            cluster_is_leader = true;
+                                        }
+                                        Err(error) => {
+                                            log::error!("[database-backup] cluster recovery failed: {error}");
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(false) => {
+                                if cluster_is_leader {
+                                    log::warn!(
+                                        "[database-backup] Pod '{}' lost cluster backup leadership",
+                                        coord.pod_id
+                                    );
+                                }
+                                cluster_is_leader = false;
+                            }
+                            Err(error) => {
+                                log::warn!("[database-backup] cluster lease renewal error: {error}");
+                                cluster_is_leader = false;
+                            }
+                        }
+                    }
+                } else if local_leader_file.is_none() {
+                    let acquired = std::fs::create_dir_all(&self.store.directory)
+                        .and_then(|_| {
+                            OpenOptions::new()
+                                .create(true)
+                                .truncate(false)
+                                .read(true)
+                                .write(true)
+                                .open(self.store.directory.join("worker.lock"))
+                        })
+                        .ok()
+                        .filter(|file| fs2::FileExt::try_lock_exclusive(file).is_ok());
+                    if let Some(file) = acquired {
+                        match self.store.recover().await {
+                            Ok(()) => local_leader_file = Some(file),
+                            Err(error) => log::error!("[database-backup] recovery failed: {error}"),
+                        }
                     }
                 }
             }
-            if migration_ready && leader.is_some() && !drain.is_cancelled() {
+            let is_leader = if cluster.is_some() { cluster_is_leader } else { local_leader_file.is_some() };
+            if migration_ready && is_leader && !drain.is_cancelled() {
                 if let Err(error) = self.tick(&stop, &mut next_heartbeat).await {
                     log::error!("[database-backup] scheduler failed: {error}");
                 }
             }
             tokio::select! { _ = stop.cancelled() => break, _ = drain.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(2)) => {} }
         }
+        if cluster_is_leader {
+            if let Some(ref coord) = cluster {
+                let _ = coord.release_lease(BACKUP_LEADER_LEASE_KEY).await;
+            }
+        }
         // Dropping the locked handle transfers leadership, including after an unclean process exit.
-        drop(leader);
+        drop(local_leader_file);
     }
 
     async fn update_heartbeat_if_due(&self, next_heartbeat: &mut Instant) -> Result<(), String> {
@@ -146,7 +195,21 @@ impl BackupService {
         stop: CancellationToken,
         progress: watch::Sender<BackupRun>,
     ) -> BackupRun {
-        let result = self.export_job(&mut job, &state, &stop, &progress).await;
+        let mut result = self.export_job(&mut job, &state, &stop, &progress).await;
+        if result.is_ok() && !stop.is_cancelled() {
+            if let Some(object_store) = self.state.team_runtime().and_then(|t| t.object_store.as_ref()) {
+                for (idx, file) in job.run.files.iter().enumerate() {
+                    let rel_key = s3_backup_relative_key(&job.run.id, idx, &file.file_path);
+                    if let Err(err) = object_store
+                        .upload_file(&rel_key, Path::new(&file.file_path), Some("application/octet-stream"))
+                        .await
+                    {
+                        result = Err(format!("Failed to upload backup archive to S3/MinIO: {err}"));
+                        break;
+                    }
+                }
+            }
+        }
         job.run.status = if stop.is_cancelled() {
             "cancelled"
         } else if result.is_ok() {
