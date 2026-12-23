@@ -18,9 +18,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Semantic release tag (e.g. v0.6.84-team.3)"
+        description: "Semantic release tag (e.g. v0.6.84-team.4)"
         required: true
-        default: "v0.6.84-team.3"
+        default: "v0.6.84-team.4"
         type: string
       publish_github_release:
         description: "Create/update GitHub Release with tarballs, docker-compose.yml, and SHA256SUMS"
