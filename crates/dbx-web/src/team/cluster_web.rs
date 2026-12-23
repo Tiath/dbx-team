@@ -31,9 +31,10 @@ use crate::state::WebState;
 static PROCESS_DRAINING: AtomicBool = AtomicBool::new(false);
 
 pub fn mark_server_draining(state: &WebState) {
-    PROCESS_DRAINING.store(true, Ordering::Release);
     if let Some(team) = state.app.team_runtime() {
         team.set_draining(true);
+    } else {
+        PROCESS_DRAINING.store(true, Ordering::Release);
     }
 }
 
