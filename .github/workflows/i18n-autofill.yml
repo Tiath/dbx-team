@@ -1,0 +1,195 @@
+name: I18n Autofill
+
+on:
+  workflow_run:
+    workflows: [I18n Autofill Request]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: i18n-autofill-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+  queue: max
+
+jobs:
+  autofill:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout default-branch scripts
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Verify the current pull request
+        id: pull
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { resolveAutofillPull } = await import(process.env.GITHUB_WORKSPACE + "/.github/scripts/i18n-autofill-request.mjs");
+            const pull = await resolveAutofillPull(github, context);
+            if (!pull) return;
+            core.setOutput("number", pull.number);
+            core.setOutput("head_sha", pull.head.sha);
+            core.setOutput("head_ref", pull.head.ref);
+            core.setOutput("head_repo", pull.head.repo.full_name);
+            core.setOutput("base_sha", pull.base.sha);
+
+      - name: Setup Node.js
+        if: steps.pull.outputs.number != ''
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22.23.4
+
+      - name: Autofill missing i18n entries
+        if: steps.pull.outputs.number != ''
+        env:
+          PR_NUMBER: ${{ steps.pull.outputs.number }}
+          PR_HEAD_SHA: ${{ steps.pull.outputs.head_sha }}
+          PR_BASE_SHA: ${{ steps.pull.outputs.base_sha }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          DEEPSEEK_MODEL: ${{ vars.DEEPSEEK_MODEL || 'deepseek-v4-pro' }}
+          I18N_SUMMARY_FILE: ${{ runner.temp }}/i18n-summary.json
+        run: |
+          git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
+          git fetch --no-tags --depth=1 origin "refs/pull/$PR_NUMBER/head"
+          if [[ $(git rev-parse FETCH_HEAD) != "$PR_HEAD_SHA" ]]; then
+            echo "PR head changed before translation"
+            exit 0
+          fi
+
+          # Only translation data is read from the fetched objects. The fork is never checked out.
+          export GIT_DIR="$GITHUB_WORKSPACE/.git"
+          mkdir "$RUNNER_TEMP/i18n-output"
+          cd "$RUNNER_TEMP/i18n-output"
+          node "$GITHUB_WORKSPACE/.github/scripts/i18n-autofill.mjs" --write \
+            --base-ref "$PR_BASE_SHA" --head-ref "$PR_HEAD_SHA"
+
+      - name: Commit and push translation patch
+        id: patch
+        if: steps.pull.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ secrets.I18N_BOT_TOKEN || github.token }}
+          PR_NUMBER: ${{ steps.pull.outputs.number }}
+          PR_HEAD_SHA: ${{ steps.pull.outputs.head_sha }}
+          PR_HEAD_REF: ${{ steps.pull.outputs.head_ref }}
+          PR_HEAD_REPO: ${{ steps.pull.outputs.head_repo }}
+          PR_BASE_SHA: ${{ steps.pull.outputs.base_sha }}
+        run: |
+          shopt -s nullglob
+          files=("$RUNNER_TEMP/i18n-output"/apps/desktop/src/i18n/locales/*.ts)
+          if (( ${#files[@]} == 0 )); then exit 0; fi
+
+          current_pr() {
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+              --jq '[.state, .draft, .head.repo.full_name, .head.ref, .head.sha, .base.sha] | @tsv'
+          }
+          expected_pr=$(printf 'open\tfalse\t%s\t%s\t%s\t%s' "$PR_HEAD_REPO" "$PR_HEAD_REF" "$PR_HEAD_SHA" "$PR_BASE_SHA")
+          current=$(current_pr)
+          if [[ $current != "$expected_pr" ]]; then exit 0; fi
+
+          export GIT_INDEX_FILE="$RUNNER_TEMP/i18n-index"
+          git read-tree "$PR_HEAD_SHA"
+          for file in "${files[@]}"; do
+            blob=$(git hash-object -w --no-filters -- "$file")
+            git update-index --cacheinfo "100644,$blob,${file#"$RUNNER_TEMP/i18n-output/"}"
+          done
+          tree=$(git write-tree)
+          commit=$(git -c user.name=dbx-i18n-bot -c 'user.email=github-actions[bot]@users.noreply.github.com' \
+            commit-tree "$tree" -p "$PR_HEAD_SHA" -m "chore(i18n): autofill new translations")
+          target="refs/heads/$PR_HEAD_REF"
+          remote="https://github.com/$PR_HEAD_REPO.git"
+          # The commit is a direct child of the checked head. The lease makes that exact head a push precondition.
+          if git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push --force-with-lease="$target:$PR_HEAD_SHA" "$remote" "$commit:$target"; then
+            echo "push_failed=false" >> "$GITHUB_OUTPUT"
+          else
+            remote_head=$(git ls-remote "$remote" "$target")
+            if [[ $remote_head == "$commit"$'\t'"$target" ]]; then
+              echo "push_failed=false" >> "$GITHUB_OUTPUT"
+            else
+              current=$(current_pr)
+              if [[ $current != "$expected_pr" || $remote_head != "$PR_HEAD_SHA"$'\t'"$target" ]]; then exit 0; fi
+              git diff --no-ext-diff --no-textconv "$PR_HEAD_SHA" "$commit" -- apps/desktop/src/i18n/locales > "$RUNNER_TEMP/i18n-autofill.patch"
+              echo "push_failed=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Comment autofill result
+        if: steps.patch.outputs.changed == 'true' && steps.patch.outputs.push_failed != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.I18N_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pull.outputs.number }}
+          SUMMARY_FILE: ${{ runner.temp }}/i18n-summary.json
+          BODY_FILE: ${{ runner.temp }}/i18n-autofill-comment.md
+        run: |
+          node <<'NODE'
+          const fs = require("node:fs");
+
+          const summary = JSON.parse(fs.readFileSync(process.env.SUMMARY_FILE, "utf8"));
+          const keyCount = summary.newKeys.length;
+          const localeRows = summary.updatedLocales
+            .map(({ locale, count }) => `| \`${locale}\` | ${count} |`)
+            .join("\n");
+          const body = [
+            "### 🌐 I18n autofill completed",
+            "",
+            `✅ Added translations for **${keyCount}** new \`${summary.sourceLocale}\` i18n ${keyCount === 1 ? "key" : "keys"}.`,
+            "",
+            "| Locale | Added entries |",
+            "| --- | ---: |",
+            localeRows,
+          ].join("\n");
+
+          fs.writeFileSync(process.env.BODY_FILE, `${body}\n`);
+          NODE
+
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$BODY_FILE"
+
+      - name: Comment push failure
+        if: steps.patch.outputs.changed == 'true' && steps.patch.outputs.push_failed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.I18N_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pull.outputs.number }}
+          SUMMARY_FILE: ${{ runner.temp }}/i18n-summary.json
+          PATCH_FILE: ${{ runner.temp }}/i18n-autofill.patch
+          BODY_FILE: ${{ runner.temp }}/i18n-autofill-push-failed.md
+        run: |
+          node <<'NODE'
+          const fs = require("node:fs");
+
+          const summary = JSON.parse(fs.readFileSync(process.env.SUMMARY_FILE, "utf8"));
+          const patch = fs.readFileSync(process.env.PATCH_FILE, "utf8");
+          const keyCount = summary.newKeys.length;
+          const localeRows = summary.updatedLocales
+            .map(({ locale, count }) => `| \`${locale}\` | ${count} |`)
+            .join("\n");
+          const patchPreview = patch.length > 60000
+            ? `${patch.slice(0, 60000)}\n\n[Patch truncated in comment. Please check the workflow artifact/log for the full diff.]`
+            : patch;
+          const body = [
+            "### ⚠️ I18n autofill needs manual apply",
+            "",
+            `I generated translations for **${keyCount}** new \`${summary.sourceLocale}\` i18n ${keyCount === 1 ? "key" : "keys"}, but could not push a patch to this PR branch.`,
+            "",
+            "| Locale | Missing entries |",
+            "| --- | ---: |",
+            localeRows,
+            "",
+            "#### Patch preview",
+            "```diff",
+            patchPreview,
+            "```",
+          ].join("\n");
+
+          fs.writeFileSync(process.env.BODY_FILE, `${body}\n`);
+          NODE
+
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$BODY_FILE"

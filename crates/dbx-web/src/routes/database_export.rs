@@ -1,0 +1,437 @@
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{header, StatusCode};
+use axum::response::sse::{Event, Sse};
+use axum::response::Response;
+use axum::Json;
+use dbx_core::database_export::{
+    self, DatabaseExportOutputCompression, DatabaseExportRequest, ExportProgress, ExportStatus,
+};
+use dbx_core::models::connection::DatabaseType;
+use futures::stream::Stream;
+use serde::Deserialize;
+
+use crate::error::AppError;
+use crate::routes::export_download::attachment_content_disposition;
+use crate::state::{WebExportFile, WebState};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartExportRequest {
+    pub request: DatabaseExportRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelExportRequest {
+    pub export_id: String,
+}
+
+fn should_host_snapshot_for_request(
+    include_data: bool,
+    has_snapshot_session: bool,
+    db_type: Option<DatabaseType>,
+) -> bool {
+    include_data
+        && !has_snapshot_session
+        && matches!(db_type, Some(DatabaseType::Mysql | DatabaseType::Postgres | DatabaseType::OpenGauss))
+}
+
+fn snapshot_error_is_nonrecoverable(error: &str) -> bool {
+    error.contains(database_export::EXPORT_CANCELLED_ERROR)
+        || error.contains(dbx_core::query::mysql_data_charset_policy::EXPORT_UNSUPPORTED)
+}
+
+fn should_log_snapshot_rollback_error(error: &str) -> bool {
+    !error.contains("Transaction session not found")
+}
+
+pub async fn start_database_export(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<StartExportRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let mut req = body.request;
+    dbx_core::query::mysql_data_charset_policy::reject_operation(
+        &state.app,
+        &req.connection_id,
+        dbx_core::query::mysql_data_charset_policy::EXPORT_UNSUPPORTED,
+    )
+    .await
+    .map_err(AppError::from)?;
+    let export_id = req.export_id.clone();
+
+    // Web mode: write to a server-side temp file instead of the client-supplied
+    // path (which is a relative placeholder and would land in the server process
+    // CWD, unreachable by the browser). The file is served back via the download
+    // endpoint after the export completes.
+    let tmp_dir = state.data_dir.join("tmp");
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| AppError::from(e.to_string()))?;
+    let extension =
+        if req.split_max_mb.is_some() || req.output_compression == DatabaseExportOutputCompression::ZipByTable {
+            "zip"
+        } else if req.output_compression == DatabaseExportOutputCompression::Gzip {
+            "sql.gz"
+        } else if req.output_compression == DatabaseExportOutputCompression::Nb3 {
+            "nb3"
+        } else {
+            "sql"
+        };
+    let tmp_file = tmp_dir.join(format!("database_export_{export_id}.{extension}"));
+    let tmp_file_path = tmp_file.to_string_lossy().to_string();
+    req.file_path = tmp_file_path.clone();
+
+    let download_filename = format!("{}.{}", sanitize_export_filename(&req.database), extension);
+    let content_format = extension.to_string();
+
+    // Store export file mapping for download
+    state.export_files.write().await.insert(
+        export_id.clone(),
+        WebExportFile { file_path: tmp_file_path.clone(), download_filename, format: content_format },
+    );
+
+    let (tx, _) = tokio::sync::broadcast::channel::<String>(256);
+    state.sse_channels.write().await.insert(export_id.clone(), tx.clone());
+
+    let app = state.app.clone();
+    let state_clone = state.clone();
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_progress = cancelled.clone();
+
+    // Exports interleave async fetches with synchronous row formatting and
+    // buffered disk writes; run them off the async workers (see spawn_export_task).
+    dbx_core::export_runtime::spawn_export_task(async move {
+        let mut req = req;
+        let mut owned_snapshot_session = None;
+        let db_type = app.configs.read().await.get(&req.connection_id).map(|config| config.db_type);
+        let should_host_snapshot =
+            should_host_snapshot_for_request(req.include_data, req.snapshot_session_id.is_some(), db_type);
+        let snapshot_init_result = if should_host_snapshot {
+            match database_export::begin_database_backup_snapshot_core_for_export(
+                &app,
+                &req.connection_id,
+                &req.database,
+                Some(&req.export_id),
+            )
+            .await
+            {
+                Ok(snapshot) => {
+                    owned_snapshot_session = Some(snapshot.session_id.clone());
+                    req.snapshot_session_id = Some(snapshot.session_id);
+                    Ok(())
+                }
+                Err(error) if snapshot_error_is_nonrecoverable(&error) => Err(error),
+                Err(error) => {
+                    log::warn!(
+                        "[database-export] server-hosted snapshot unavailable, falling back to non-snapshot export: {error}"
+                    );
+                    Ok(())
+                }
+            }
+        } else {
+            Ok(())
+        };
+        let result = match snapshot_init_result {
+            Ok(()) => {
+                database_export::export_database_sql_core(&app, &req, |progress| {
+                    if matches!(progress.status, ExportStatus::Cancelled) {
+                        cancelled_progress.store(true, Ordering::SeqCst);
+                    }
+                    if let Ok(json) = serde_json::to_string(&progress) {
+                        let _ = tx.send(json);
+                    }
+                })
+                .await
+            }
+            Err(error) => Err(error),
+        };
+
+        if let Some(session_id) = owned_snapshot_session.take() {
+            match dbx_core::query::rollback_manual_transaction(&app, &session_id).await {
+                Err(error) if should_log_snapshot_rollback_error(&error) => {
+                    log::warn!("[database-export] failed to rollback hosted snapshot session {session_id}: {error}");
+                }
+                _ => {}
+            }
+        }
+
+        // `export_database_sql_core` signals cancellation either by emitting a
+        // Cancelled progress and returning Ok(()), or by returning
+        // Err("Export cancelled"). Treat both as cancellation.
+        let is_cancelled =
+            cancelled.load(Ordering::SeqCst) || result.as_ref().err().map(|e| e.contains("cancelled")).unwrap_or(false);
+
+        match (&result, is_cancelled) {
+            (_, true) => {
+                if !cancelled.load(Ordering::SeqCst) {
+                    let progress = ExportProgress {
+                        export_id: req.export_id.clone(),
+                        current_object: String::new(),
+                        object_index: 0,
+                        total_objects: 0,
+                        rows_exported: 0,
+                        total_rows: None,
+                        status: ExportStatus::Cancelled,
+                        error: None,
+                        preparing: false,
+                        error_count: 0,
+                        error_summary: None,
+                    };
+                    if let Ok(json) = serde_json::to_string(&progress) {
+                        let _ = tx.send(json);
+                    }
+                }
+                // Cancelled: drop temp file + mapping, no Error progress.
+                let _ = tokio::fs::remove_file(&req.file_path).await;
+                state_clone.export_files.write().await.remove(&req.export_id);
+            }
+            (Err(e), false) => {
+                let _ = tokio::fs::remove_file(&req.file_path).await;
+                state_clone.export_files.write().await.remove(&req.export_id);
+                let progress = ExportProgress {
+                    export_id: req.export_id.clone(),
+                    current_object: String::new(),
+                    object_index: 0,
+                    total_objects: 0,
+                    rows_exported: 0,
+                    total_rows: None,
+                    status: ExportStatus::Error,
+                    error: Some(e.clone()),
+                    preparing: false,
+                    error_count: 0,
+                    error_summary: None,
+                };
+                if let Ok(json) = serde_json::to_string(&progress) {
+                    let _ = tx.send(json);
+                }
+            }
+            (Ok(()), false) => {
+                // Done: keep temp file + mapping for the download endpoint.
+            }
+        }
+
+        database_export::clear_export_cancelled(&req.export_id).await;
+        state_clone.remove_sse_channel(&req.export_id).await;
+    });
+
+    Ok(Json(serde_json::json!({ "exportId": export_id })))
+}
+
+/// Sanitize a database name into a safe download filename component, mirroring
+/// the client-side `safeName` logic in DatabaseExportDialog.vue.
+fn sanitize_export_filename(name: &str) -> String {
+    let replaced = name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let sanitized = replaced.trim();
+    if sanitized.is_empty() {
+        "database".to_string()
+    } else {
+        sanitized.to_string()
+    }
+}
+
+pub async fn database_export_progress(
+    State(state): State<Arc<WebState>>,
+    Path(export_id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, AppError> {
+    let channels = state.sse_channels.read().await;
+    let tx = channels.get(&export_id).ok_or_else(|| AppError::from("Export not found".to_string()))?;
+    let rx = tx.subscribe();
+    drop(channels);
+    Ok(crate::sse::sse_from_channel(rx))
+}
+
+pub async fn cancel_database_export(
+    State(_state): State<Arc<WebState>>,
+    Json(req): Json<CancelExportRequest>,
+) -> Json<serde_json::Value> {
+    database_export::set_export_cancelled(&req.export_id).await;
+    Json(serde_json::json!({ "cancelled": true }))
+}
+
+pub async fn database_export_download(
+    State(state): State<Arc<WebState>>,
+    Path(export_id): Path<String>,
+) -> Result<Response, AppError> {
+    let export_file = state
+        .export_files
+        .write()
+        .await
+        .remove(&export_id)
+        .ok_or_else(|| AppError::from("Export file not found".to_string()))?;
+
+    let data = tokio::fs::read(&export_file.file_path).await.map_err(|e| AppError::from(e.to_string()))?;
+    // Clean up temp file
+    let _ = tokio::fs::remove_file(&export_file.file_path).await;
+
+    let content_type = if export_file.format == "zip" {
+        "application/zip"
+    } else if export_file.format == "sql.gz" {
+        "application/gzip"
+    } else if export_file.format == "nb3" {
+        "application/x-tar"
+    } else {
+        "application/sql; charset=utf-8"
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_DISPOSITION, attachment_content_disposition(&export_file.download_filename))
+        .body(Body::from(data))
+        .map_err(|e| AppError::from(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        should_host_snapshot_for_request, should_log_snapshot_rollback_error, snapshot_error_is_nonrecoverable,
+    };
+    use dbx_core::models::connection::DatabaseType;
+
+    #[test]
+    fn hosted_snapshot_is_limited_to_supported_web_exports() {
+        assert!(should_host_snapshot_for_request(true, false, Some(DatabaseType::Mysql)));
+        assert!(should_host_snapshot_for_request(true, false, Some(DatabaseType::Postgres)));
+        assert!(should_host_snapshot_for_request(true, false, Some(DatabaseType::OpenGauss)));
+        assert!(!should_host_snapshot_for_request(false, false, Some(DatabaseType::Mysql)));
+        assert!(!should_host_snapshot_for_request(true, true, Some(DatabaseType::Mysql)));
+        assert!(!should_host_snapshot_for_request(true, false, Some(DatabaseType::Oracle)));
+    }
+
+    #[test]
+    fn hosted_snapshot_only_falls_back_for_recoverable_errors() {
+        assert!(snapshot_error_is_nonrecoverable("Export cancelled"));
+        assert!(snapshot_error_is_nonrecoverable("MYSQL_DATA_CHARSET_EXPORT_UNSUPPORTED: read-only"));
+        assert!(!snapshot_error_is_nonrecoverable("permission denied while starting transaction"));
+    }
+
+    #[test]
+    fn already_cleaned_snapshot_sessions_do_not_log_rollback_warnings() {
+        assert!(!should_log_snapshot_rollback_error("Transaction session not found"));
+        assert!(should_log_snapshot_rollback_error("rollback timed out"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated writable DBX_LIVE_POSTGRES_HOST/PORT/USER/PASSWORD/DATABASE"]
+    async fn web_capped_postgres_export_preserves_composite_primary_key_order_without_matching_sort_column() {
+        let database = std::env::var("DBX_LIVE_POSTGRES_DATABASE").expect("test database");
+        let schema = format!("dbx_export_{}", uuid::Uuid::new_v4().simple());
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = dbx_core::persistence::test_storage::open(&dir.path().join("dbx.db")).await.unwrap();
+        let app = std::sync::Arc::new(dbx_core::connection::AppState::new_with_plugin_dir(
+            storage,
+            dir.path().join("plugins"),
+        ));
+        let connection_id = "web-capped-pg".to_string();
+        let config = serde_json::from_value(serde_json::json!({
+            "id": connection_id,
+            "name": connection_id,
+            "db_type": "postgres",
+            "host": std::env::var("DBX_LIVE_POSTGRES_HOST").expect("test host"),
+            "port": std::env::var("DBX_LIVE_POSTGRES_PORT").expect("test port").parse::<u16>().unwrap(),
+            "username": std::env::var("DBX_LIVE_POSTGRES_USER").expect("test user"),
+            "password": std::env::var("DBX_LIVE_POSTGRES_PASSWORD").expect("test password"),
+            "database": database,
+            "save_password": true
+        }))
+        .expect("test postgres connection config");
+        app.configs.write().await.insert(connection_id.clone(), config);
+        let pool_key = app.get_or_create_pool(&connection_id, Some(&database)).await.unwrap();
+        let Some(dbx_core::connection::PoolKind::Postgres(pool)) = app.pool_handle(&pool_key).await else {
+            panic!("expected native PostgreSQL pool");
+        };
+        pool.get().await.unwrap().batch_execute(&format!(
+            "CREATE SCHEMA {schema}; \
+             CREATE TABLE {schema}.items (tenant_id INT NOT NULL, id INT NOT NULL, label TEXT NOT NULL, PRIMARY KEY (tenant_id, id)); \
+             INSERT INTO {schema}.items VALUES (2, 1, 'b1'), (1, 2, 'a2'), (1, 1, 'a1'), (2, 2, 'b2');"
+        )).await.expect("seed postgres table");
+        let state = std::sync::Arc::new(crate::state::WebState::for_tests(app, dir.path().to_path_buf()));
+
+        for (sort_column, expect_fallback_comment) in [(None, false), (Some("missing_col".to_string()), true)] {
+            let export_id = format!("web-capped-{}", uuid::Uuid::new_v4());
+            let request = super::DatabaseExportRequest {
+                export_id: export_id.clone(),
+                connection_id: connection_id.clone(),
+                database: database.clone(),
+                schema: schema.clone(),
+                file_path: "placeholder.sql".to_string(),
+                selected_tables: vec!["items".to_string()],
+                selected_objects: None,
+                excluded_tables: Vec::new(),
+                include_structure: false,
+                include_data: true,
+                include_objects: false,
+                include_create_database: false,
+                drop_table_if_exists: false,
+                omit_auto_increment: false,
+                omit_database_qualifier: false,
+                preserve_original_language: false,
+                fail_on_error: true,
+                prevent_overwrite: false,
+                output_compression: Default::default(),
+                insert_dialect: Default::default(),
+                insert_mode: Default::default(),
+                snapshot_session_id: None,
+                batch_size: 10,
+                split_max_mb: None,
+                row_limit_per_table: Some(2),
+                row_limit_sort_column: sort_column,
+                row_limit_sort_descending: false,
+            };
+
+            // Hold snapshot registration until the SSE subscriber is ready.
+            let sessions = state.app.transaction_sessions.read().await;
+            let axum::Json(payload) = super::start_database_export(
+                axum::extract::State(state.clone()),
+                axum::Json(super::StartExportRequest { request }),
+            )
+            .await
+            .expect("start web export");
+            assert_eq!(payload["exportId"], export_id);
+
+            let mut progress = state.sse_channels.read().await[&export_id].subscribe();
+            drop(sessions);
+            let terminal = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                let mut last = None;
+                while let Ok(json) = progress.recv().await {
+                    last = Some(serde_json::from_str::<super::ExportProgress>(&json).unwrap());
+                }
+                last.expect("expected export progress")
+            })
+            .await
+            .expect("timed out waiting for web database export");
+            assert!(matches!(terminal.status, super::ExportStatus::Done), "{terminal:?}");
+            assert_eq!(terminal.rows_exported, 2);
+            assert!(
+                state.app.transaction_sessions.read().await.is_empty(),
+                "hosted snapshot session must be rolled back after web export completes"
+            );
+
+            let response =
+                super::database_export_download(axum::extract::State(state.clone()), axum::extract::Path(export_id))
+                    .await
+                    .expect("download exported sql");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let exported = String::from_utf8(bytes.to_vec()).unwrap();
+
+            let pos_a1 = exported.find("'a1'").expect("exported SQL must include (1, 1, 'a1')");
+            let pos_a2 = exported.find("'a2'").expect("exported SQL must include (1, 2, 'a2')");
+            assert!(pos_a1 < pos_a2, "composite PK order must emit (1, 1) before (1, 2):\n{exported}");
+            assert!(
+                !exported.contains("'b1'") && !exported.contains("'b2'"),
+                "capped export must keep only the first two composite-PK rows:\n{exported}"
+            );
+            if expect_fallback_comment {
+                assert!(
+                    exported.contains("-- Table items: sort column 'missing_col' not found"),
+                    "missing sort column should record fallback comment:\n{exported}"
+                );
+            }
+        }
+        pool.get().await.unwrap().batch_execute(&format!("DROP SCHEMA {schema} CASCADE")).await.unwrap();
+    }
+}
