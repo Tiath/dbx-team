@@ -1,4 +1,5 @@
 <script setup lang="ts">
+// Modified by Tiath for DBX Team Edition
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { translateBackendError } from "@/i18n/backend-errors";
@@ -88,7 +89,7 @@ const connectionIdSet = computed(() => new Set(connectionStore.connections.map((
 const allConnectionIds = computed(() => connectionStore.connections.map((connection) => connection.id));
 const selectedConnectionIds = computed(() => (connectionStore.connectionMultiSelectActive ? connectionStore.selectedTreeNodeIds.filter((id) => connectionIdSet.value.has(id)) : []));
 const selectedConnectionCount = computed(() => selectedConnectionIds.value.length);
-const showConnectionMultiSelectToolbar = computed(() => connectionStore.connectionMultiSelectActive && selectedConnectionCount.value > 0);
+const showConnectionMultiSelectToolbar = computed(() => settingsStore.canManageServerAdmin && connectionStore.connectionMultiSelectActive && selectedConnectionCount.value > 0);
 const allConnectionsSelected = computed(() => allConnectionIds.value.length > 0 && selectedConnectionCount.value === allConnectionIds.value.length);
 const selectAllIcon = computed(() => (allConnectionsSelected.value ? Check : selectedConnectionCount.value > 0 ? Minus : Square));
 const selectAllLabel = computed(() => (allConnectionsSelected.value ? t("connectionGroup.deselectAllConnections") : t("connectionGroup.selectAllConnections")));
@@ -252,6 +253,9 @@ defineExpose({ focusSearch, locateTabInSidebar, disconnectAllActiveConnections, 
             {{ t("connectionGroup.selectedConnections", { count: selectedConnectionCount }) }}
           </span>
         </span>
+        <span v-else-if="!settingsStore.canManageServerAdmin" class="flex min-w-0 self-stretch items-center" data-tauri-drag-region>
+          <span class="truncate" data-tauri-drag-region>{{ t("sidebar.connections") }}</span>
+        </span>
         <LightDropdown
           v-else
           model-value=""
@@ -320,7 +324,7 @@ defineExpose({ focusSearch, locateTabInSidebar, disconnectAllActiveConnections, 
                 <ChevronsDownUp class="h-3 w-3" />
               </Button>
             </LightTooltip>
-            <LightTooltip :text="t('connectionGroup.createGroup')" side="bottom" :delay="0" :close-delay="0" nowrap>
+            <LightTooltip v-if="settingsStore.canManageServerAdmin" :text="t('connectionGroup.createGroup')" side="bottom" :delay="0" :close-delay="0" nowrap>
               <Button variant="ghost" size="icon" class="h-5 w-5" @click="createNewGroup">
                 <FolderPlus class="h-3 w-3" />
               </Button>

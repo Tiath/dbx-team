@@ -27,6 +27,8 @@ pub(crate) fn session_idle_ttl_from_value(value: Option<&str>) -> Duration {
 /// Maximum number of concurrent MCP sessions. Bounds how many pinned backend
 /// connection pools an agent can hold at once.
 const MAX_SESSIONS: usize = 32;
+const MAX_TEAM_SESSIONS_TOTAL: usize = 128;
+const MAX_TEAM_SESSIONS_PER_USER: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct McpSession {
@@ -37,6 +39,7 @@ pub struct McpSession {
     /// Value forwarded to the backend as `client_session_id`, pinning all
     /// queries in this session to the same connection pool.
     pub client_session_id: String,
+    pub owner_user_id: Option<String>,
     pub transaction_owner: Option<Arc<TransactionOwner>>,
     last_used: Instant,
 }
@@ -100,17 +103,13 @@ impl McpSessionStore {
     /// Returns `Err` with a human-readable message when the session cap is
     /// reached; expired sessions are swept before the cap is enforced.
     pub async fn open(&self, connection_id: &str, database: &str) -> McpSessionStoreResult<Result<McpSession, String>> {
+        let owner_user_id = current_session_owner();
         let mut state = self.state.lock().await;
         let expired = sweep_expired(&mut state, self.idle_ttl);
-        if session_count(&state) >= MAX_SESSIONS {
-            return McpSessionStoreResult::new(
-                Err(format!(
-                    "Too many open MCP sessions (max {MAX_SESSIONS}). Close unused sessions with dbx_close_session."
-                )),
-                expired,
-            );
+        if let Err(err) = check_session_capacity(&state, owner_user_id.as_deref()) {
+            return McpSessionStoreResult::new(Err(err), expired);
         }
-        let session = new_session(connection_id, database);
+        let session = new_session(connection_id, database, owner_user_id);
         state.active.insert(session.id.clone(), session.clone());
         McpSessionStoreResult::new(Ok(session), expired)
     }
@@ -120,17 +119,13 @@ impl McpSessionStore {
         connection_id: &str,
         database: &str,
     ) -> McpSessionStoreResult<Result<McpSession, String>> {
+        let owner_user_id = current_session_owner();
         let mut state = self.state.lock().await;
         let expired = sweep_expired(&mut state, self.idle_ttl);
-        if session_count(&state) >= MAX_SESSIONS {
-            return McpSessionStoreResult::new(
-                Err(format!(
-                    "Too many open MCP sessions (max {MAX_SESSIONS}). Close unused sessions with dbx_close_session."
-                )),
-                expired,
-            );
+        if let Err(err) = check_session_capacity(&state, owner_user_id.as_deref()) {
+            return McpSessionStoreResult::new(Err(err), expired);
         }
-        let session = new_session(connection_id, database);
+        let session = new_session(connection_id, database, owner_user_id);
         state.opening.insert(session.id.clone(), session.clone());
         McpSessionStoreResult::new(Ok(session), expired)
     }
@@ -157,11 +152,15 @@ impl McpSessionStore {
 
     /// Resolve a session id and refresh its idle timer.
     pub async fn resolve(&self, session_id: &str) -> McpSessionStoreResult<Option<McpSession>> {
+        let current_owner = current_session_owner();
         let mut state = self.state.lock().await;
         let expired = sweep_expired(&mut state, self.idle_ttl);
-        let session = state.active.get_mut(session_id).map(|session| {
+        let session = state.active.get_mut(session_id).and_then(|session| {
+            if !session_visible_to_owner(session, current_owner.as_deref()) {
+                return None;
+            }
             session.last_used = Instant::now();
-            session.clone()
+            Some(session.clone())
         });
         McpSessionStoreResult::new(session, expired)
     }
@@ -169,9 +168,12 @@ impl McpSessionStore {
     /// Reserve a session for closing. It remains counted against the session
     /// cap until the backend pool is closed successfully.
     pub async fn begin_close(&self, session_id: &str) -> McpSessionStoreResult<Option<McpSession>> {
+        let current_owner = current_session_owner();
         let mut state = self.state.lock().await;
         let expired = sweep_expired(&mut state, self.idle_ttl);
-        let session = state.active.remove(session_id);
+        let can_close =
+            state.active.get(session_id).is_some_and(|s| session_visible_to_owner(s, current_owner.as_deref()));
+        let session = if can_close { state.active.remove(session_id) } else { None };
         if let Some(session) = &session {
             state.closing.entry(session.id.clone()).or_insert_with(|| session.clone());
         }
@@ -197,7 +199,46 @@ impl McpSessionStore {
     }
 }
 
-fn new_session(connection_id: &str, database: &str) -> McpSession {
+fn current_session_owner() -> Option<String> {
+    dbx_core::team::current_principal().filter(|p| !p.is_system).map(|p| p.user_id.clone())
+}
+
+fn session_visible_to_owner(session: &McpSession, current_owner: Option<&str>) -> bool {
+    match (session.owner_user_id.as_deref(), current_owner) {
+        (Some(owner), Some(current)) => owner == current,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn check_session_capacity(state: &McpSessionState, owner_user_id: Option<&str>) -> Result<(), String> {
+    if let Some(uid) = owner_user_id {
+        if session_count(state) >= MAX_TEAM_SESSIONS_TOTAL {
+            return Err(format!(
+                "Too many open MCP sessions (max {MAX_TEAM_SESSIONS_TOTAL}). Close unused sessions with dbx_close_session."
+            ));
+        }
+        let user_count = state
+            .opening
+            .values()
+            .chain(state.active.values())
+            .chain(state.closing.values())
+            .filter(|s| s.owner_user_id.as_deref() == Some(uid))
+            .count();
+        if user_count >= MAX_TEAM_SESSIONS_PER_USER {
+            return Err(format!(
+                "Too many open MCP sessions for this user (max {MAX_TEAM_SESSIONS_PER_USER}). Close unused sessions with dbx_close_session."
+            ));
+        }
+        Ok(())
+    } else if session_count(state) >= MAX_SESSIONS {
+        Err(format!("Too many open MCP sessions (max {MAX_SESSIONS}). Close unused sessions with dbx_close_session."))
+    } else {
+        Ok(())
+    }
+}
+
+fn new_session(connection_id: &str, database: &str, owner_user_id: Option<String>) -> McpSession {
     let id = format!("mcp-session-{}", Uuid::new_v4());
     McpSession {
         id: id.clone(),
@@ -207,6 +248,7 @@ fn new_session(connection_id: &str, database: &str) -> McpSession {
         // sessions in backend diagnostics. `:` is normalized away by the
         // backend pool key sanitizer.
         client_session_id: format!("mcp:{id}"),
+        owner_user_id,
         transaction_owner: None,
         last_used: Instant::now(),
     }

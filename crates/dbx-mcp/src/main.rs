@@ -37,7 +37,10 @@ fn run_noninteractive(
     // This process-wide policy belongs only to the standalone binary and must
     // outlive the runtime, including credential reads during task shutdown.
     let _credential_guard = credentials::disable_background_interaction().map_err(std::io::Error::other)?;
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(dbx_core::scheduled_backup::WORKER_STACK_SIZE)
+        .build()?;
     runtime.block_on(future)
 }
 

@@ -1,0 +1,55 @@
+# syntax=docker/dockerfile:1
+# Copyright 2026 Tiath — DBX Team Edition
+# SPDX-License-Identifier: Apache-2.0
+#
+# Slim multi-arch container packaging image assembled from GitHub Actions compiled artifacts
+# (artifacts/<TARGETARCH>/dbx-web + optional artifacts/dist).
+# Stage 1 builds a custom headless Java 17 runtime via jlink (~50 MB vs ~245 MB full JRE + X11/font deps).
+
+FROM ubuntu:24.04 AS jre-builder
+ENV JAVA_TOOL_OPTIONS="-XX:+IgnoreUnrecognizedVMOptions -XX:UseSVE=0"
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    binutils \
+    ca-certificates-java \
+    openjdk-17-jdk-headless \
+    && jlink \
+      --add-modules java.base,java.logging,java.management,java.naming,java.net.http,java.rmi,java.security.jgss,java.security.sasl,java.sql,java.sql.rowset,java.transaction.xa,java.xml,jdk.charsets,jdk.crypto.cryptoki,jdk.crypto.ec,jdk.httpserver,jdk.naming.dns,jdk.unsupported \
+      --strip-debug \
+      --no-man-pages \
+      --no-header-files \
+      --compress=2 \
+      --output /opt/jre \
+    && cp -Lf /etc/ssl/certs/java/cacerts /opt/jre/lib/security/cacerts
+
+FROM ubuntu:24.04
+LABEL org.opencontainers.image.source="https://github.com/Tiath/dbx-team"
+ARG TARGETARCH
+ARG DBX_TEAM_VERSION=0.6.84-team.3
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    libstdc++6 \
+    zlib1g \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/locale/* \
+    && mkdir -p /app/data /app/audit /app/backups /app/static
+
+COPY --from=jre-builder /opt/jre /opt/jre
+RUN ln -sf /opt/jre/bin/java /usr/bin/java
+
+# Place dbx-web before frontend static assets so frontend-only updates reuse the binary layer too.
+# Release builds compile dbx-web with pre-compressed `embed-static` and pass an empty artifacts/dist/,
+# eliminating duplicate static asset layers inside the container image.
+COPY --chmod=0755 artifacts/${TARGETARCH}/dbx-web /usr/local/bin/dbx-web
+COPY artifacts/dist/ /app/static/
+
+ENV DBX_TEAM_MODE=1
+ENV DBX_TEAM_VERSION=${DBX_TEAM_VERSION}
+ENV DBX_STATIC_DIR=/app/static
+ENV DBX_DATA_DIR=/app/data
+ENV DBX_AUDIT_DIR=/app/audit
+ENV DBX_BACKUP_ROOT=/app/backups
+ENV DBX_JAVA_BIN=/opt/jre/bin/java
+
+EXPOSE 4224
+CMD ["dbx-web"]

@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 export type ChangelogItem = {
   title: string;
   desc: string;
@@ -80,6 +81,9 @@ export function changelogWebsiteUrl(lang: ChangelogLang): string {
 }
 
 export function changelogReleaseUrl(tag: string): string {
+  if (/-team\./i.test(tag)) {
+    return `https://github.com/Tiath/dbx-team/releases/tag/${encodeURIComponent(tag)}`;
+  }
   return `https://github.com/t8y2/dbx/releases/tag/${encodeURIComponent(tag)}`;
 }
 

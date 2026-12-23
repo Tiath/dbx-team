@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -287,6 +288,9 @@ pub async fn execute_import(
     }
 
     let import_id = req.import_id.clone();
+    if let Some(team) = state.app.team_runtime() {
+        team.claim_handle("mongo_import", &import_id);
+    }
     let initial_progress = serde_json::to_string(&initial_import_progress(&import_id, started_at))
         .map_err(|error| AppError::from(error.to_string()))?;
     let (tx, _) = tokio::sync::watch::channel(initial_progress);
@@ -294,32 +298,36 @@ pub async fn execute_import(
 
     let app = state.app.clone();
     let state_clone = state.clone();
-    tokio::spawn(async move {
-        let tx_clone = tx.clone();
-        let result = mongodb_import_export::import_mongodb_file_core(
-            &app,
-            &req,
-            |id| {
-                let id = id.to_string();
-                Box::pin(async move { transfer::is_cancelled(&id).await })
-            },
-            |progress| send_import_progress(&tx_clone, &progress),
-        )
-        .await;
-        if let Err(error) = result {
-            let current = tx.borrow().clone();
-            if let Ok(mut progress) = serde_json::from_str::<MongoImportProgress>(&current) {
-                if progress.status == MongoImportStatus::Running {
-                    progress.phase = MongoImportPhase::Done;
-                    progress.status = MongoImportStatus::Error;
-                    progress.error_message = Some(error.display_message());
-                    send_import_progress(&tx, &progress);
+    let credential_owner = dbx_core::session_credentials::current_credential_owner();
+    tokio::spawn(dbx_core::team::inherit_current_principal(dbx_core::session_credentials::with_credential_owner(
+        credential_owner,
+        async move {
+            let tx_clone = tx.clone();
+            let result = mongodb_import_export::import_mongodb_file_core(
+                &app,
+                &req,
+                |id| {
+                    let id = id.to_string();
+                    Box::pin(async move { transfer::is_cancelled(&id).await })
+                },
+                |progress| send_import_progress(&tx_clone, &progress),
+            )
+            .await;
+            if let Err(error) = result {
+                let current = tx.borrow().clone();
+                if let Ok(mut progress) = serde_json::from_str::<MongoImportProgress>(&current) {
+                    if progress.status == MongoImportStatus::Running {
+                        progress.phase = MongoImportPhase::Done;
+                        progress.status = MongoImportStatus::Error;
+                        progress.error_message = Some(error.display_message());
+                        send_import_progress(&tx, &progress);
+                    }
                 }
             }
-        }
-        cleanup_uploaded_import_source(&req.file_path).await;
-        schedule_import_progress_cleanup(state_clone, req.import_id.clone());
-    });
+            cleanup_uploaded_import_source(&req.file_path).await;
+            schedule_import_progress_cleanup(state_clone, req.import_id.clone());
+        },
+    )));
 
     Ok(Json(serde_json::json!({ "importId": import_id })))
 }
@@ -336,9 +344,14 @@ pub async fn import_progress(
 }
 
 pub async fn cancel_import(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     Json(req): Json<CancelImportRequest>,
 ) -> Json<serde_json::Value> {
+    if let Some(team) = state.app.team_runtime() {
+        if team.verify_handle_owner("mongo_import", &req.import_id).is_err() {
+            return Json(serde_json::json!({ "cancelled": false }));
+        }
+    }
     transfer::set_cancelled(&req.import_id).await;
     Json(serde_json::json!({ "cancelled": true }))
 }
@@ -435,6 +448,18 @@ pub async fn start_export(
 ) -> Result<Json<serde_json::Value>, AppError> {
     let mut req = body.request;
     let export_id = req.export_id.clone();
+    if let Some(team) = state.app.team_runtime() {
+        let cfg = dbx_core::team::lookup_connection_config(&state.app, &req.connection_id).await;
+        team.authorize_and_record_export(
+            &req.connection_id,
+            cfg.as_ref(),
+            Some(&req.database),
+            "EXPORT:MONGO_COLLECTION",
+            &format!("MONGO EXPORT {}.{} format={:?}", req.database, req.collection, req.format),
+        )
+        .map_err(AppError::forbidden)?;
+        team.claim_handle("export", &export_id);
+    }
     let tmp_dir = state.data_dir.join("tmp");
     std::fs::create_dir_all(&tmp_dir).map_err(|e| AppError::from(e.to_string()))?;
     let ext = match req.format {
@@ -490,8 +515,8 @@ pub async fn start_export(
 
         match result {
             Ok(_) => {
-                // The download must exist before a terminal event can reach the browser.
-                state_clone.export_files.write().await.insert(req.export_id.clone(), export_file);
+                // The download must exist (locally and in cluster S3/MinIO) before a terminal event reaches the browser.
+                state_clone.register_ready_export_file(&req.export_id, export_file).await;
             }
             Err(error) => {
                 let _ = tokio::fs::remove_file(&req.file_path).await;
@@ -530,10 +555,16 @@ pub async fn export_progress(
 }
 
 pub async fn cancel_export(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     Json(req): Json<CancelExportRequest>,
 ) -> Json<serde_json::Value> {
+    if let Some(team) = state.app.team_runtime() {
+        if team.verify_handle_owner("export", &req.export_id).is_err() {
+            return Json(serde_json::json!({ "cancelled": false }));
+        }
+    }
     transfer::set_cancelled(&req.export_id).await;
+    crate::team::cluster_web::broadcast_export_cancel(&state, &req.export_id, None).await;
     Json(serde_json::json!({ "cancelled": true }))
 }
 
@@ -541,12 +572,14 @@ pub async fn export_download(
     State(state): State<Arc<WebState>>,
     Path(export_id): Path<String>,
 ) -> Result<Response, AppError> {
-    let export_file = state
-        .export_files
-        .write()
-        .await
-        .remove(&export_id)
-        .ok_or_else(|| AppError::from("Export file not found".to_string()))?;
+    if let Some(team) = state.app.team_runtime() {
+        team.verify_handle_owner("export", &export_id).map_err(AppError::forbidden)?;
+    }
+    let export_file =
+        state.take_export_file_for_stream(&export_id, "Export file not found").await.map_err(AppError::from)?;
+    if let Some(team) = state.app.team_runtime() {
+        team.release_handle("export", &export_id);
+    }
     export_file_response(export_file).await
 }
 

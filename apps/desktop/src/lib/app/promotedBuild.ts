@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 import { ref } from "vue";
 import { safeLocalStorageGet, safeLocalStorageSet } from "@/lib/backend/safeStorage";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
@@ -56,9 +57,10 @@ export function isPromotedBuild(buildVersion: string): boolean {
   return Boolean(build) && build === promotedBuild.value;
 }
 
-/** Whether the version still carries a prerelease suffix (`-beta.…`). */
+/** Whether the version still carries a prerelease suffix (`-beta.…`). Team Edition `-team.N` suffixes are stable releases. */
 export function isPrereleaseBuild(buildVersion: string): boolean {
-  return normalizeBuildVersion(buildVersion).includes("-");
+  const normalized = normalizeBuildVersion(buildVersion);
+  return normalized.includes("-") && !/-team\.\d+$/i.test(normalized);
 }
 
 // Re-report the remembered build once at startup: the backend may have lost it

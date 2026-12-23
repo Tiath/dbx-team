@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 use std::future::Future;
 use std::sync::Arc;
 
@@ -1213,6 +1214,14 @@ pub async fn execute_oracle_routine_operation(
     if database != original.target.database {
         return Err(AppError::from("Routine operation cannot switch its approved target database"));
     }
+    let check_key = if original.target.database.is_empty() {
+        original.target.connection_id.clone()
+    } else {
+        format!("{}:{}", original.target.connection_id, original.target.database)
+    };
+    dbx_core::team::team_check_sql_permission_only(&state.app, &check_key, &request.approved_sql)
+        .await
+        .map_err(AppError::forbidden)?;
     dbx_core::schema::oracle_routines::execute_oracle_routine_operation_core(
         state.app.clone(),
         request.operation_id,

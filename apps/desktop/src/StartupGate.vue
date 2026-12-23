@@ -1,4 +1,5 @@
 <script setup lang="ts">
+// Modified by Tiath for DBX Team Edition
 import { defineAsyncComponent, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import StartupLoading from "@/components/layout/StartupLoading.vue";
@@ -100,7 +101,7 @@ onUnmounted(() => authRequest?.abort());
 </script>
 <template>
   <StartupLoading v-if="checkingLocale || localeFailed || checkingAuth || authFailed" :label="authFailed ? t('migration.authFailed') : !checkingLocale && !localeFailed ? t('migration.checking') : undefined" :error="localeFailed || authFailed" :retry="localeFailed ? initializeLocale : initialize" />
-  <LoginPage v-else-if="loginRequired" :setup-mode="setupRequired" :branding="startupAuthentication?.login_branding" @authenticated="authenticated" />
+  <LoginPage v-else-if="loginRequired" :setup-mode="setupRequired" :team-mode="startupAuthentication?.team_mode === true" :branding="startupAuthentication?.login_branding" @authenticated="authenticated" />
   <SecurityMigrationWizard v-else-if="blocking" :store="migration" />
   <App v-else :startup-authentication="startupAuthentication" />
 </template>

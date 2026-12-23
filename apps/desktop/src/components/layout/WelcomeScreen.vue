@@ -1,4 +1,5 @@
 <script setup lang="ts">
+// Modified by Tiath for DBX Team Edition
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 import { ArrowRight, Code2, Database, DatabaseZap, Download, FilePlus2, History, Plus, Search, Settings2, ShieldCheck, Sparkles, Table2 } from "@lucide/vue";
@@ -20,14 +21,18 @@ export interface WelcomeSavedSqlHistoryItem {
   openCount?: number;
 }
 
-defineProps<{
-  connectionStats: { total: number; connected: number; types: number };
-  recentConnections: ConnectionConfig[];
-  savedSqlHistoryItems: WelcomeSavedSqlHistoryItem[];
-  welcomePageMode: WelcomePageMode;
-  appVersion: string;
-  canNewQuery: boolean;
-}>();
+withDefaults(
+  defineProps<{
+    connectionStats: { total: number; connected: number; types: number };
+    recentConnections: ConnectionConfig[];
+    savedSqlHistoryItems: WelcomeSavedSqlHistoryItem[];
+    welcomePageMode: WelcomePageMode;
+    appVersion: string;
+    canNewQuery: boolean;
+    canManageConnections?: boolean;
+  }>(),
+  { canManageConnections: true },
+);
 
 const emit = defineEmits<{
   "open-connection-query": [connectionId: string];
@@ -44,7 +49,8 @@ const emit = defineEmits<{
 
 type ImportSource = "dbx" | "navicat" | "dbeaver" | "datagrip" | "sqlark" | "rdm" | "another-redis";
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
+const isZh = computed(() => String(locale.value).toLowerCase().startsWith("zh"));
 
 const importSourceItems = computed(() => [
   { value: "dbx", label: t("sidebar.importDbx") },
@@ -73,12 +79,12 @@ function welcomeConnectionSubtitle(connection: ConnectionConfig): string {
           <div class="welcome-intro-glow pointer-events-none absolute -right-24 -top-24 h-64 w-64 rounded-full bg-primary/15 blur-3xl" />
           <div class="relative max-w-2xl">
             <div class="flex flex-col items-start gap-2 @3xs:flex-row @3xs:items-center @3xs:gap-3">
-              <div class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border bg-background/80 p-0.5 shadow-sm"><AppLogo class="h-full w-full object-contain" /></div>
+              <div class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border bg-background/80 p-1.5 shadow-sm"><AppLogo variant="mark" class="h-full w-full" /></div>
               <div class="text-[10px] font-medium uppercase tracking-[0.16em] text-muted-foreground @2xl:text-xs @2xl:tracking-[0.24em]">{{ t("welcome.introEyebrow") }}</div>
             </div>
             <h1 class="mt-5 text-xl font-semibold tracking-tight @3xs:mt-6 @2xl:text-3xl @4xl:text-4xl">{{ t("welcome.introTitle") }}</h1>
             <p class="mt-3 max-w-xl text-xs leading-5 text-muted-foreground @2xl:text-sm @2xl:leading-6 @4xl:text-base">{{ t("welcome.introDescription") }}</p>
-            <div class="mt-5 flex flex-wrap items-center gap-2 @2xl:mt-7">
+            <div v-if="canManageConnections" class="mt-5 flex flex-wrap items-center gap-2 @2xl:mt-7">
               <button type="button" class="inline-flex h-9 items-center gap-2 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90" @click="emit('new-connection')">
                 <Plus class="h-4 w-4" /> {{ t("welcome.introNewConnection") }} <ArrowRight class="h-3.5 w-3.5" />
               </button>
@@ -136,10 +142,11 @@ function welcomeConnectionSubtitle(connection: ConnectionConfig): string {
         </div>
 
         <div class="mt-5 flex flex-wrap items-center justify-center gap-2 text-[10px] text-muted-foreground/60 @2xl:mt-6 @2xl:gap-3 @2xl:text-[11px]">
-          <span>DBX {{ appVersion ? "v" + displayAppVersion(appVersion) : "" }}</span
-          ><span>·</span>
+          <span>DBX Team {{ appVersion ? "v" + displayAppVersion(appVersion) : "" }}</span>
+          <span>·</span>
           <a href="#" class="hover:text-foreground" @click.prevent="emit('open-github')">GitHub</a>
-          <span>·</span><button type="button" class="hover:text-foreground" @click="emit('open-website')">{{ t("welcome.mcpLearnMore") }}</button>
+          <span>·</span>
+          <a href="https://github.com/t8y2/dbx" target="_blank" rel="noopener noreferrer" class="hover:text-foreground">{{ isZh ? "基于开源 t8y2/dbx (Apache-2.0 · 非官方社区版)" : "Built on t8y2/dbx (Apache-2.0 · Community Edition)" }}</a>
         </div>
       </div>
     </div>
@@ -192,7 +199,7 @@ function welcomeConnectionSubtitle(connection: ConnectionConfig): string {
             <div class="text-sm font-medium">{{ t("welcome.shortcuts") }}</div>
           </div>
           <div class="grid min-w-0 gap-1 p-2">
-            <button class="flex min-w-0 items-center gap-2 overflow-hidden rounded-md px-3 py-2 text-left text-sm hover:bg-muted/50" @click="emit('new-connection')">
+            <button v-if="canManageConnections" class="flex min-w-0 items-center gap-2 overflow-hidden rounded-md px-3 py-2 text-left text-sm hover:bg-muted/50" @click="emit('new-connection')">
               <Plus class="h-4 w-4 shrink-0" /> <span class="min-w-0 truncate">{{ t("toolbar.newConnection") }}</span>
             </button>
             <button v-if="canNewQuery" class="flex min-w-0 items-center gap-2 overflow-hidden rounded-md px-3 py-2 text-left text-sm hover:bg-muted/50" @click="emit('new-query')">
@@ -201,7 +208,7 @@ function welcomeConnectionSubtitle(connection: ConnectionConfig): string {
             <button class="flex min-w-0 items-center gap-2 overflow-hidden rounded-md px-3 py-2 text-left text-sm hover:bg-muted/50" @click="emit('show-history')">
               <History class="h-4 w-4 shrink-0" /> <span class="min-w-0 truncate">{{ t("history.title") }}</span>
             </button>
-            <button class="flex min-w-0 items-center gap-2 overflow-hidden rounded-md px-3 py-2 text-left text-sm hover:bg-muted/50" @click="emit('import-config', 'dbx')">
+            <button v-if="canManageConnections" class="flex min-w-0 items-center gap-2 overflow-hidden rounded-md px-3 py-2 text-left text-sm hover:bg-muted/50" @click="emit('import-config', 'dbx')">
               <Download class="h-4 w-4 shrink-0" /> <span class="min-w-0 truncate">{{ t("sidebar.import") }}</span>
             </button>
             <div class="mt-2 min-w-0 overflow-hidden rounded-md bg-muted/30 px-3 py-2 text-xs leading-5 text-muted-foreground">
@@ -239,7 +246,7 @@ function welcomeConnectionSubtitle(connection: ConnectionConfig): string {
       </div>
 
       <!-- MCP Integration Hint -->
-      <div class="min-w-0 overflow-hidden rounded-lg border bg-muted/10 px-5 py-4">
+      <div v-if="canManageConnections" class="min-w-0 overflow-hidden rounded-lg border bg-muted/10 px-5 py-4">
         <div class="flex min-w-0 items-start gap-3">
           <Sparkles class="h-4 w-4 mt-0.5 text-muted-foreground shrink-0" />
           <div class="min-w-0 flex-1">
@@ -256,10 +263,12 @@ function welcomeConnectionSubtitle(connection: ConnectionConfig): string {
       </div>
 
       <!-- Project Info -->
-      <div class="mt-2 flex items-center justify-center gap-3 text-[11px] text-muted-foreground/60">
-        <span>DBX {{ appVersion ? "v" + displayAppVersion(appVersion) : "" }}</span>
+      <div class="mt-2 flex flex-wrap items-center justify-center gap-3 text-[11px] text-muted-foreground/60">
+        <span>DBX Team {{ appVersion ? "v" + displayAppVersion(appVersion) : "" }}</span>
         <span>·</span>
         <a href="#" class="hover:text-foreground transition-colors" @click.prevent="emit('open-github')">GitHub</a>
+        <span>·</span>
+        <a href="https://github.com/t8y2/dbx" target="_blank" rel="noopener noreferrer" class="hover:text-foreground transition-colors">{{ isZh ? "基于开源 t8y2/dbx (Apache-2.0 · 非官方社区版)" : "Built on t8y2/dbx (Apache-2.0 · Community Edition)" }}</a>
       </div>
     </div>
   </div>

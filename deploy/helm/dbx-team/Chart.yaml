@@ -1,0 +1,17 @@
+apiVersion: v2
+name: dbx-team
+description: Enterprise Multi-Tenant Database Web Workbench & Fail-Closed Unified Audit Gateway (L2 Active-Active K8s HA with PostgreSQL + S3/MinIO, or L1 Standalone SQLite)
+type: application
+version: 0.3.0
+appVersion: "0.6.84-team.3"
+home: https://github.com/Tiath/dbx-team
+sources:
+  - https://github.com/Tiath/dbx-team
+keywords:
+  - database
+  - sql-client
+  - audit-gateway
+  - mcp
+  - multi-tenant
+maintainers:
+  - name: Tiath

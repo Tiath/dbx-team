@@ -1,4 +1,5 @@
 <script setup lang="ts">
+// Modified by Tiath for DBX Team Edition
 import { ref, computed, watch, onMounted, onBeforeUnmount } from "vue";
 import { useI18n } from "vue-i18n";
 import { invoke } from "@tauri-apps/api/core";
@@ -10,6 +11,7 @@ import { resolveSshPrompt } from "@/lib/backend/api";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
 import { subscribeWebAppEvent } from "@/lib/backend/webAppEvents";
 import { apiUrl } from "@/lib/common/webPath";
+import { useSettingsStore } from "@/stores/settingsStore";
 
 interface SshPromptRequest {
   id: string;
@@ -179,6 +181,7 @@ async function setupTauriPromptBridge() {
 // dialog still appears. `enqueuePrompt` dedupes by id, so repeated polls are
 // harmless.
 async function fetchPendingPrompts() {
+  if (!useSettingsStore().canManageServerAdmin) return;
   try {
     const res = await fetch(apiUrl("/api/ssh/prompts/pending"), { credentials: "include" });
     if (!res.ok) return;

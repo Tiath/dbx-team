@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 use crate::connection::{AppState, PoolKind};
 use crate::db::redis_driver::{
     self, RedisBlob, RedisCollectionPage, RedisCommandResult, RedisConnection, RedisDatabaseInfo, RedisKeyMetadata,
@@ -16,6 +17,26 @@ pub use value_scan::{
 
 async fn ensure_redis_pool(state: &AppState, connection_id: &str) -> Result<(), String> {
     state.get_or_create_pool(connection_id, None).await.map(|_| ())
+}
+
+async fn audit_redis_op<T, F>(
+    state: &AppState,
+    connection_id: &str,
+    db: Option<u32>,
+    command_display: String,
+    classified: Option<crate::team::ClassifiedOperation>,
+    origin: &str,
+    fut: F,
+    counts: impl FnOnce(&T) -> (Option<u64>, Option<u64>),
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    let ticket =
+        crate::team::team_begin_redis(state, connection_id, db, &command_display, classified, "redis", origin).await?;
+    let res = fut.await;
+    crate::team::team_finish_result(state, ticket, &res, false, counts);
+    res
 }
 
 /// The `SCAN COUNT` this connection's server accepted before, if any.
@@ -41,7 +62,7 @@ pub async fn redis_list_databases_core(
 ) -> Result<Vec<RedisDatabaseInfo>, String> {
     ensure_redis_pool(state, connection_id).await?;
     let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
-    match &pool {
+    let mut list = match &pool {
         PoolKind::Redis(redis) => match redis.as_ref() {
             RedisConnection::Direct(con) => {
                 let mut con = con.lock().await;
@@ -56,7 +77,17 @@ pub async fn redis_list_databases_core(
             }
         },
         _ => Err("Not a Redis connection".to_string()),
+    }?;
+    if let (Some(team), Some(principal)) = (state.team_runtime(), crate::team::current_principal()) {
+        if !principal.is_system && principal.role != crate::team::TeamRole::Admin {
+            let base_id = crate::team::base_connection_id(connection_id);
+            let access = team.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+            if !access.all_databases {
+                list.retain(|info| access.allows_database(Some(&info.db.to_string())));
+            }
+        }
     }
+    Ok(list)
 }
 
 pub async fn redis_scan_keys_core(
@@ -85,6 +116,16 @@ pub async fn redis_scan_keys_batch_core(
     max_iterations: usize,
     include_types: bool,
 ) -> Result<RedisScanResult, String> {
+    let _ = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("SCAN {cursor} MATCH {pattern} COUNT {count}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "REDIS:SCAN")),
+        "redis",
+        "system_metadata",
+    )
+    .await?;
     ensure_redis_pool(state, connection_id).await?;
     let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
     let mut limit = redis_scan_count_limit(state, connection_id).await;
@@ -128,6 +169,16 @@ pub async fn redis_key_metadata_batch_in_db_core(
     db: u32,
     key_raws: &[String],
 ) -> Result<Vec<RedisKeyMetadata>, String> {
+    let _ = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("TYPE/TTL ({} keys)", key_raws.len()),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "REDIS:METADATA")),
+        "redis",
+        "system_metadata",
+    )
+    .await?;
     ensure_redis_pool(state, connection_id).await?;
     let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
     let mut keys = Vec::with_capacity(key_raws.len());
@@ -186,29 +237,55 @@ async fn redis_scan_values_controlled(
     control: RedisValueScanControl<'_>,
 ) -> Result<RedisValueScanPage, String> {
     let RedisValueScanRequest { connection_id, db, cursor, pattern, query, include_key_matches, count } = request;
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(*db),
+        &format!("VALUE_SCAN {cursor} MATCH {pattern} QUERY {query}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "REDIS:VALUE_SCAN")),
+        "redis",
+        "user",
+    )
+    .await?;
     let Some(pool) = control.wait(ensure_redis_pool(state, connection_id)).await else {
+        crate::team::team_finish_ok(state, ticket, None, Some(0));
         return Ok(RedisValueScanPage::cancelled(*cursor, 0));
     };
-    pool?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
+    if let Err(err) = pool {
+        let fail: Result<(), String> = Err(err.clone());
+        crate::team::team_finish_result(state, ticket, &fail, false, |_| (None, None));
+        return Err(err);
+    }
+    let Some(pool) = state.pool_handle(connection_id).await else {
+        let err = "Connection not found".to_string();
+        let fail: Result<(), String> = Err(err.clone());
+        crate::team::team_finish_result(state, ticket, &fail, false, |_| (None, None));
+        return Err(err);
+    };
     let mut limit = redis_scan_count_limit(state, connection_id).await;
     let result = match &pool {
         PoolKind::Redis(redis) => match redis.as_ref() {
             RedisConnection::Direct(direct) => {
-                let Some(con) = control.wait(direct.value_scan_connection(*db)).await else {
+                let Some(con_res) = control.wait(direct.value_scan_connection(*db)).await else {
+                    crate::team::team_finish_ok(state, ticket, None, Some(0));
                     return Ok(RedisValueScanPage::cancelled(*cursor, 0));
                 };
-                redis_driver::scan_values_page_controlled(
-                    &mut con?,
-                    *cursor,
-                    pattern,
-                    query,
-                    *include_key_matches,
-                    *count,
-                    &mut limit,
-                    control,
-                )
-                .await
+                match con_res {
+                    Ok(mut con) => {
+                        redis_driver::scan_values_page_controlled(
+                            &mut con,
+                            *cursor,
+                            pattern,
+                            query,
+                            *include_key_matches,
+                            *count,
+                            &mut limit,
+                            control,
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
+                }
             }
             RedisConnection::Cluster(cluster) => {
                 redis_driver::scan_cluster_values_page_controlled(
@@ -225,9 +302,10 @@ async fn redis_scan_values_controlled(
                 .await
             }
         },
-        _ => return Err("Not a Redis connection".to_string()),
+        _ => Err("Not a Redis connection".to_string()),
     };
     remember_redis_scan_count_limit(state, connection_id, limit).await;
+    crate::team::team_finish_result(state, ticket, &result, false, |p| (None, Some(p.result.keys.len() as u64)));
     result
 }
 
@@ -253,28 +331,51 @@ pub async fn redis_get_value_in_db_with_preview_limit_core(
 ) -> Result<RedisValue, String> {
     let preview_limit_bytes = preview_limit_bytes.unwrap_or(redis_driver::STRING_PREVIEW_MAX_BYTES);
     redis_driver::validate_value_preview_limit(preview_limit_bytes)?;
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            let scope = redis_driver::RedisOperationScope { connection_id: connection_id.to_string(), db };
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::get_value_scoped_with_preview_limit(&mut *con, &key, &scope, preview_limit_bytes)
-                        .await
+    audit_redis_op(
+        state,
+        connection_id,
+        Some(db),
+        format!("GET {key_raw}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "REDIS:GET")),
+        "user",
+        async {
+            ensure_redis_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
+            match &pool {
+                PoolKind::Redis(redis) => {
+                    let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                    let scope = redis_driver::RedisOperationScope { connection_id: connection_id.to_string(), db };
+                    match redis.as_ref() {
+                        RedisConnection::Direct(con) => {
+                            let mut con = con.lock().await;
+                            redis_driver::select_db(&mut *con, db).await?;
+                            redis_driver::get_value_scoped_with_preview_limit(
+                                &mut *con,
+                                &key,
+                                &scope,
+                                preview_limit_bytes,
+                            )
+                            .await
+                        }
+                        RedisConnection::Cluster(cluster) => {
+                            redis_driver::ensure_cluster_database(cluster, db).await?;
+                            let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                            redis_driver::get_value_scoped_with_preview_limit(
+                                &mut con,
+                                &key,
+                                &scope,
+                                preview_limit_bytes,
+                            )
+                            .await
+                        }
+                    }
                 }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::get_value_scoped_with_preview_limit(&mut con, &key, &scope, preview_limit_bytes).await
-                }
+                _ => Err("Not a Redis connection".to_string()),
             }
-        }
-        _ => Err("Not a Redis connection".to_string()),
-    }
+        },
+        |_| (None, Some(1)),
+    )
+    .await
 }
 
 pub async fn redis_get_raw_value_in_db_core(
@@ -283,26 +384,38 @@ pub async fn redis_get_raw_value_in_db_core(
     db: u32,
     key_raw: &str,
 ) -> Result<RedisBlob, String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::get_raw_value(&mut *con, &key).await
+    audit_redis_op(
+        state,
+        connection_id,
+        Some(db),
+        format!("GET_RAW {key_raw}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "REDIS:GET")),
+        "user",
+        async {
+            ensure_redis_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
+            match &pool {
+                PoolKind::Redis(redis) => {
+                    let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                    match redis.as_ref() {
+                        RedisConnection::Direct(con) => {
+                            let mut con = con.lock().await;
+                            redis_driver::select_db(&mut *con, db).await?;
+                            redis_driver::get_raw_value(&mut *con, &key).await
+                        }
+                        RedisConnection::Cluster(cluster) => {
+                            redis_driver::ensure_cluster_database(cluster, db).await?;
+                            let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                            redis_driver::get_raw_value(&mut con, &key).await
+                        }
+                    }
                 }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::get_raw_value(&mut con, &key).await
-                }
+                _ => Err("Not a Redis connection".to_string()),
             }
-        }
-        _ => Err("Not a Redis connection".to_string()),
-    }
+        },
+        |_| (None, Some(1)),
+    )
+    .await
 }
 
 /// Fetch only the TTL for a selected key. This avoids repeatedly loading a
@@ -313,6 +426,16 @@ pub async fn redis_get_ttl_in_db_core(
     db: u32,
     key_raw: &str,
 ) -> Result<i64, String> {
+    let _ = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("TTL {key_raw}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "REDIS:TTL")),
+        "redis",
+        "system_metadata",
+    )
+    .await?;
     ensure_redis_pool(state, connection_id).await?;
     let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
     match &pool {
@@ -343,6 +466,16 @@ pub async fn redis_stream_entries_in_db_core(
     cursor: Option<&str>,
     newest_first: bool,
 ) -> Result<RedisStreamPage, String> {
+    let _ = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("XRANGE {key_raw}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "REDIS:XRANGE")),
+        "redis",
+        "system_metadata",
+    )
+    .await?;
     ensure_redis_pool(state, connection_id).await?;
     let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
     match &pool {
@@ -371,6 +504,16 @@ pub async fn redis_stream_groups_in_db_core(
     db: u32,
     key_raw: &str,
 ) -> Result<Vec<RedisStreamGroup>, String> {
+    let _ = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("XINFO GROUPS {key_raw}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "REDIS:XINFO")),
+        "redis",
+        "system_metadata",
+    )
+    .await?;
     ensure_redis_pool(state, connection_id).await?;
     let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
     match &pool {
@@ -400,6 +543,16 @@ pub async fn redis_stream_consumers_in_db_core(
     key_raw: &str,
     group_raw: &str,
 ) -> Result<Vec<RedisStreamConsumer>, String> {
+    let _ = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("XINFO CONSUMERS {key_raw} {group_raw}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "REDIS:XINFO")),
+        "redis",
+        "system_metadata",
+    )
+    .await?;
     ensure_redis_pool(state, connection_id).await?;
     let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
     match &pool {
@@ -432,6 +585,16 @@ pub async fn redis_stream_pending_in_db_core(
     cursor: Option<&str>,
     consumer_raw: Option<&str>,
 ) -> Result<RedisStreamPendingPage, String> {
+    let _ = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("XPENDING {key_raw} {group_raw}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "REDIS:XPENDING")),
+        "redis",
+        "system_metadata",
+    )
+    .await?;
     ensure_redis_pool(state, connection_id).await?;
     let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
     match &pool {
@@ -474,26 +637,38 @@ pub async fn redis_set_string_in_db_core(
     value: &str,
     ttl: Option<i64>,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::set_string(&mut *con, &key, value, ttl).await
+    audit_redis_op(
+        state,
+        connection_id,
+        Some(db),
+        format!("SET {key_raw} (len={})", value.len()),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:SET")),
+        "user",
+        async {
+            ensure_redis_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
+            match &pool {
+                PoolKind::Redis(redis) => {
+                    let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                    match redis.as_ref() {
+                        RedisConnection::Direct(con) => {
+                            let mut con = con.lock().await;
+                            redis_driver::select_db(&mut *con, db).await?;
+                            redis_driver::set_string(&mut *con, &key, value, ttl).await
+                        }
+                        RedisConnection::Cluster(cluster) => {
+                            redis_driver::ensure_cluster_database(cluster, db).await?;
+                            let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                            redis_driver::set_string(&mut con, &key, value, ttl).await
+                        }
+                    }
                 }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::set_string(&mut con, &key, value, ttl).await
-                }
+                _ => Err("Not a Redis connection".to_string()),
             }
-        }
-        _ => Err("Not a Redis connection".to_string()),
-    }
+        },
+        |_| (Some(1), None),
+    )
+    .await
 }
 
 pub async fn redis_delete_key_core(state: &AppState, connection_id: &str, key: &str) -> Result<(), String> {
@@ -506,26 +681,38 @@ pub async fn redis_delete_key_in_db_core(
     db: u32,
     key_raw: &str,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::delete_key(&mut *con, &key).await
+    audit_redis_op(
+        state,
+        connection_id,
+        Some(db),
+        format!("DEL {key_raw}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:DEL")),
+        "user",
+        async {
+            ensure_redis_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
+            match &pool {
+                PoolKind::Redis(redis) => {
+                    let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                    match redis.as_ref() {
+                        RedisConnection::Direct(con) => {
+                            let mut con = con.lock().await;
+                            redis_driver::select_db(&mut *con, db).await?;
+                            redis_driver::delete_key(&mut *con, &key).await
+                        }
+                        RedisConnection::Cluster(cluster) => {
+                            redis_driver::ensure_cluster_database(cluster, db).await?;
+                            let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                            redis_driver::delete_key(&mut con, &key).await
+                        }
+                    }
                 }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::delete_key(&mut con, &key).await
-                }
+                _ => Err("Not a Redis connection".to_string()),
             }
-        }
-        _ => Err("Not a Redis connection".to_string()),
-    }
+        },
+        |_| (Some(1), None),
+    )
+    .await
 }
 
 pub async fn redis_rename_key_in_db_core(
@@ -535,28 +722,40 @@ pub async fn redis_rename_key_in_db_core(
     key_raw: &str,
     new_key_raw: &str,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
-    let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-    let new_key = redis_driver::redis_key_raw_to_bytes(new_key_raw)?;
-    if key == new_key {
-        return Ok(());
-    }
-    match &pool {
-        PoolKind::Redis(redis) => match redis.as_ref() {
-            RedisConnection::Direct(con) => {
-                let mut con = con.lock().await;
-                redis_driver::select_db(&mut *con, db).await?;
-                redis_driver::rename_key(&mut *con, &key, &new_key).await
+    audit_redis_op(
+        state,
+        connection_id,
+        Some(db),
+        format!("RENAME {key_raw} {new_key_raw}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:RENAME")),
+        "user",
+        async {
+            ensure_redis_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
+            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+            let new_key = redis_driver::redis_key_raw_to_bytes(new_key_raw)?;
+            if key == new_key {
+                return Ok(());
             }
-            RedisConnection::Cluster(cluster) => {
-                redis_driver::ensure_cluster_database(cluster, db).await?;
-                let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                redis_driver::rename_key(&mut con, &key, &new_key).await
+            match &pool {
+                PoolKind::Redis(redis) => match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::rename_key(&mut *con, &key, &new_key).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::rename_key(&mut con, &key, &new_key).await
+                    }
+                },
+                _ => Err("Not a Redis connection".to_string()),
             }
         },
-        _ => Err("Not a Redis connection".to_string()),
-    }
+        |_| (Some(1), None),
+    )
+    .await
 }
 
 pub async fn redis_hash_set_core(
@@ -579,26 +778,41 @@ pub async fn redis_hash_set_in_db_core(
     value: &str,
     ttl: Option<i64>,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::hash_set(&mut *con, &key, field, value, ttl).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::hash_set(&mut con, &key, field, value, ttl).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("HSET {key_raw} {field}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:HSET")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::hash_set(&mut *con, &key, field, value, ttl).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::hash_set(&mut con, &key, field, value, ttl).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn redis_hash_del_core(state: &AppState, connection_id: &str, key: &str, field: &str) -> Result<(), String> {
@@ -612,26 +826,41 @@ pub async fn redis_hash_del_in_db_core(
     key_raw: &str,
     field: &str,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::hash_del(&mut *con, &key, field).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::hash_del(&mut con, &key, field).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("HDEL {key_raw} {field}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:HDEL")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::hash_del(&mut *con, &key, field).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::hash_del(&mut con, &key, field).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 /// Atomically update a Redis hash field and optionally rename it.
@@ -649,26 +878,41 @@ pub async fn redis_hash_field_update_in_db_core(
     new_field: &str,
     value: &str,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::hash_field_update(&mut *con, &key, old_field, new_field, value).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::hash_field_update(&mut con, &key, old_field, new_field, value).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("HSET_UPDATE {key_raw} {old_field}->{new_field}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:HSET")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::hash_field_update(&mut *con, &key, old_field, new_field, value).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::hash_field_update(&mut con, &key, old_field, new_field, value).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn redis_hash_field_set_ttl_in_db_core(
@@ -679,26 +923,41 @@ pub async fn redis_hash_field_set_ttl_in_db_core(
     field: &str,
     ttl: i64,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::set_hash_field_ttl(&mut *con, &key, field, ttl).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::set_hash_field_ttl(&mut con, &key, field, ttl).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("HEXPIRE {key_raw} {ttl} FIELDS 1 {field}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:HEXPIRE")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::set_hash_field_ttl(&mut *con, &key, field, ttl).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::set_hash_field_ttl(&mut con, &key, field, ttl).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn redis_hash_field_set_expire_at_in_db_core(
@@ -709,26 +968,41 @@ pub async fn redis_hash_field_set_expire_at_in_db_core(
     field: &str,
     expire_at: i64,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::set_hash_field_expire_at(&mut *con, &key, field, expire_at).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::set_hash_field_expire_at(&mut con, &key, field, expire_at).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("HEXPIREAT {key_raw} {expire_at} FIELDS 1 {field}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:HEXPIREAT")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::set_hash_field_expire_at(&mut *con, &key, field, expire_at).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::set_hash_field_expire_at(&mut con, &key, field, expire_at).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn redis_list_push_core(
@@ -751,26 +1025,41 @@ pub async fn redis_list_push_in_db_core(
     ttl: Option<i64>,
     side: redis_driver::ListPushSide,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::list_push(&mut *con, &key, value, ttl, side).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::list_push(&mut con, &key, value, ttl, side).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("LPUSH/RPUSH {key_raw}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:LPUSH")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::list_push(&mut *con, &key, value, ttl, side).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::list_push(&mut con, &key, value, ttl, side).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn redis_list_set_in_db_core(
@@ -781,26 +1070,41 @@ pub async fn redis_list_set_in_db_core(
     index: i64,
     value: &str,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::list_set(&mut *con, &key, index, value).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::list_set(&mut con, &key, index, value).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("LSET {key_raw} {index}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:LSET")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::list_set(&mut *con, &key, index, value).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::list_set(&mut con, &key, index, value).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn redis_list_remove_core(
@@ -819,26 +1123,41 @@ pub async fn redis_list_remove_in_db_core(
     key_raw: &str,
     index: i64,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::list_remove(&mut *con, &key, index).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::list_remove(&mut con, &key, index).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("LREM {key_raw} index={index}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:LREM")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::list_remove(&mut *con, &key, index).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::list_remove(&mut con, &key, index).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn redis_set_add_core(
@@ -859,26 +1178,41 @@ pub async fn redis_set_add_in_db_core(
     member: &str,
     ttl: Option<i64>,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::set_add(&mut *con, &key, member, ttl).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::set_add(&mut con, &key, member, ttl).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("SADD {key_raw}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:SADD")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::set_add(&mut *con, &key, member, ttl).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::set_add(&mut con, &key, member, ttl).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn redis_set_remove_core(
@@ -897,26 +1231,41 @@ pub async fn redis_set_remove_in_db_core(
     key_raw: &str,
     member: &str,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::set_remove(&mut *con, &key, member).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::set_remove(&mut con, &key, member).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("SREM {key_raw}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:SREM")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::set_remove(&mut *con, &key, member).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::set_remove(&mut con, &key, member).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn redis_zadd_in_db_core(
@@ -928,26 +1277,41 @@ pub async fn redis_zadd_in_db_core(
     score: f64,
     ttl: Option<i64>,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::zadd(&mut *con, &key, member, score, ttl).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::zadd(&mut con, &key, member, score, ttl).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("ZADD {key_raw} {score}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:ZADD")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::zadd(&mut *con, &key, member, score, ttl).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::zadd(&mut con, &key, member, score, ttl).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn redis_zrem_in_db_core(
@@ -957,26 +1321,41 @@ pub async fn redis_zrem_in_db_core(
     key_raw: &str,
     member: &str,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::zrem(&mut *con, &key, member).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::zrem(&mut con, &key, member).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("ZREM {key_raw}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:ZREM")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::zrem(&mut *con, &key, member).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::zrem(&mut con, &key, member).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn redis_zset_update_in_db_core(
@@ -989,26 +1368,41 @@ pub async fn redis_zset_update_in_db_core(
     member: &str,
     score: &str,
 ) -> Result<bool, String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::zset_update(&mut *con, &key, original_member, expected_score, member, score).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::zset_update(&mut con, &key, original_member, expected_score, member, score).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("ZSET_UPDATE {key_raw} {score}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:ZADD")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::zset_update(&mut *con, &key, original_member, expected_score, member, score).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::zset_update(&mut con, &key, original_member, expected_score, member, score).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |applied| (Some(u64::from(*applied)), None));
+    res
 }
 
 pub async fn redis_stream_add_in_db_core(
@@ -1020,26 +1414,41 @@ pub async fn redis_stream_add_in_db_core(
     fields: Vec<(String, String)>,
     ttl: Option<i64>,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::stream_add(&mut *con, &key, entry_id, &fields, ttl).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::stream_add(&mut con, &key, entry_id, &fields, ttl).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("XADD {key_raw} {entry_id} ({} fields)", fields.len()),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:XADD")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::stream_add(&mut *con, &key, entry_id, &fields, ttl).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::stream_add(&mut con, &key, entry_id, &fields, ttl).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn redis_json_set_in_db_core(
@@ -1050,26 +1459,41 @@ pub async fn redis_json_set_in_db_core(
     value: &str,
     ttl: Option<i64>,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::json_set(&mut *con, &key, value, ttl).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::json_set(&mut con, &key, value, ttl).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("JSON.SET {key_raw} $ (len={})", value.len()),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:JSON.SET")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::json_set(&mut *con, &key, value, ttl).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::json_set(&mut con, &key, value, ttl).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn redis_check_json_module_in_db_core(
@@ -1077,6 +1501,16 @@ pub async fn redis_check_json_module_in_db_core(
     connection_id: &str,
     db: u32,
 ) -> Result<bool, String> {
+    let _ = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        "COMMAND INFO JSON.SET",
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "REDIS:COMMAND")),
+        "redis",
+        "system_metadata",
+    )
+    .await?;
     ensure_redis_pool(state, connection_id).await?;
     let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
     match &pool {
@@ -1103,26 +1537,41 @@ pub async fn redis_set_ttl_in_db_core(
     key_raw: &str,
     ttl: i64,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::set_ttl(&mut *con, &key, ttl).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::set_ttl(&mut con, &key, ttl).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("EXPIRE/PERSIST {key_raw} {ttl}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:EXPIRE")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::set_ttl(&mut *con, &key, ttl).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::set_ttl(&mut con, &key, ttl).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn redis_set_expire_at_in_db_core(
@@ -1132,26 +1581,41 @@ pub async fn redis_set_expire_at_in_db_core(
     key_raw: &str,
     expire_at: i64,
 ) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::set_expire_at(&mut *con, &key, expire_at).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                    redis_driver::set_expire_at(&mut con, &key, expire_at).await
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("EXPIREAT {key_raw} {expire_at}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:EXPIREAT")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let key = redis_driver::redis_key_raw_to_bytes(key_raw)?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::set_expire_at(&mut *con, &key, expire_at).await
+                    }
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
+                        redis_driver::set_expire_at(&mut con, &key, expire_at).await
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn redis_set_keys_ttl_in_db_core(
@@ -1182,37 +1646,50 @@ async fn apply_redis_keys_expiry(
     key_raws: &[String],
     expiry: RedisKeysExpiry,
 ) -> Result<RedisKeysExpiryResult, String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let keys: Result<Vec<Vec<u8>>, String> =
-                key_raws.iter().map(|key| redis_driver::redis_key_raw_to_bytes(key)).collect();
-            let keys = keys?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::set_keys_expiry(&mut *con, &keys, expiry).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    // A cluster pipeline cannot span slots, so every key keeps
-                    // its own slot-routed connection, like `redis_delete_keys`.
-                    let mut result = RedisKeysExpiryResult::default();
-                    for key in &keys {
-                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, key, db).await?;
-                        let applied =
-                            redis_driver::set_keys_expiry(&mut con, std::slice::from_ref(key), expiry).await?;
-                        result.applied += applied.applied;
-                        result.missing_key_raws.extend(applied.missing_key_raws);
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("EXPIRE_BATCH ({} keys)", key_raws.len()),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:EXPIRE")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let keys: Result<Vec<Vec<u8>>, String> =
+                    key_raws.iter().map(|key| redis_driver::redis_key_raw_to_bytes(key)).collect();
+                let keys = keys?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::set_keys_expiry(&mut *con, &keys, expiry).await
                     }
-                    Ok(result)
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut result = RedisKeysExpiryResult::default();
+                        for key in &keys {
+                            let mut con = redis_driver::cluster_key_connection_in_db(cluster, key, db).await?;
+                            let applied =
+                                redis_driver::set_keys_expiry(&mut con, std::slice::from_ref(key), expiry).await?;
+                            result.applied += applied.applied;
+                            result.missing_key_raws.extend(applied.missing_key_raws);
+                        }
+                        Ok(result)
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |r| (Some(r.applied), None));
+    res
 }
 
 pub async fn redis_delete_keys_in_db_core(
@@ -1221,32 +1698,47 @@ pub async fn redis_delete_keys_in_db_core(
     db: u32,
     key_raws: &[String],
 ) -> Result<u64, String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => {
-            let keys: Result<Vec<Vec<u8>>, String> =
-                key_raws.iter().map(|k| redis_driver::redis_key_raw_to_bytes(k)).collect();
-            let keys = keys?;
-            match redis.as_ref() {
-                RedisConnection::Direct(con) => {
-                    let mut con = con.lock().await;
-                    redis_driver::select_db(&mut *con, db).await?;
-                    redis_driver::delete_keys(&mut *con, &keys).await
-                }
-                RedisConnection::Cluster(cluster) => {
-                    redis_driver::ensure_cluster_database(cluster, db).await?;
-                    let mut deleted = 0;
-                    for key in &keys {
-                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, key, db).await?;
-                        deleted += redis_driver::delete_keys(&mut con, std::slice::from_ref(key)).await?;
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("DEL ({} keys)", key_raws.len()),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:DEL")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => {
+                let keys: Result<Vec<Vec<u8>>, String> =
+                    key_raws.iter().map(|k| redis_driver::redis_key_raw_to_bytes(k)).collect();
+                let keys = keys?;
+                match redis.as_ref() {
+                    RedisConnection::Direct(con) => {
+                        let mut con = con.lock().await;
+                        redis_driver::select_db(&mut *con, db).await?;
+                        redis_driver::delete_keys(&mut *con, &keys).await
                     }
-                    Ok(deleted)
+                    RedisConnection::Cluster(cluster) => {
+                        redis_driver::ensure_cluster_database(cluster, db).await?;
+                        let mut deleted = 0;
+                        for key in &keys {
+                            let mut con = redis_driver::cluster_key_connection_in_db(cluster, key, db).await?;
+                            deleted += redis_driver::delete_keys(&mut con, std::slice::from_ref(key)).await?;
+                        }
+                        Ok(deleted)
+                    }
                 }
             }
+            _ => Err("Not a Redis connection".to_string()),
         }
-        _ => Err("Not a Redis connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |n| (Some(*n), None));
+    res
 }
 
 /// Deletes every key under a key-browser group.
@@ -1261,78 +1753,104 @@ pub async fn redis_delete_keys_by_pattern_in_db_core(
     db: u32,
     pattern: &str,
 ) -> Result<u64, String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    let mut limit = redis_scan_count_limit(state, connection_id).await;
-    let result = match &pool {
-        PoolKind::Redis(redis) => match redis.as_ref() {
-            RedisConnection::Direct(con) => {
-                let mut con = con.lock().await;
-                redis_driver::select_db(&mut *con, db).await?;
-                redis_driver::delete_keys_by_pattern(
-                    &mut *con,
-                    pattern,
-                    redis_driver::DELETE_KEYS_BY_PATTERN_SCAN_COUNT,
-                    &mut limit,
-                )
-                .await
-            }
-            RedisConnection::Cluster(cluster) => {
-                redis_driver::ensure_cluster_database(cluster, db).await?;
-                // One node's SCAN only covers its own slots, so the subtree is
-                // scanned node-by-node through the shared cluster cursor and
-                // every key keeps its slot-routed connection, like
-                // `redis_delete_keys_in_db_core`.
-                let mut cursor = 0u64;
-                let mut deleted = 0u64;
-                let total = loop {
-                    let page = redis_driver::scan_cluster_keys_batch_in_db_with_limit(
-                        cluster,
-                        db,
-                        cursor,
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("DEL_BY_PATTERN {pattern}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:DEL_PATTERN")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        let mut limit = redis_scan_count_limit(state, connection_id).await;
+        let result = match &pool {
+            PoolKind::Redis(redis) => match redis.as_ref() {
+                RedisConnection::Direct(con) => {
+                    let mut con = con.lock().await;
+                    redis_driver::select_db(&mut *con, db).await?;
+                    redis_driver::delete_keys_by_pattern(
+                        &mut *con,
                         pattern,
                         redis_driver::DELETE_KEYS_BY_PATTERN_SCAN_COUNT,
-                        1,
-                        false,
                         &mut limit,
                     )
-                    .await?;
-                    for key in &page.keys {
-                        let raw = redis_driver::redis_key_raw_to_bytes(&key.key_raw)?;
-                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, &raw, db).await?;
-                        deleted += redis_driver::delete_keys(&mut con, std::slice::from_ref(&raw)).await?;
-                    }
-                    cursor = page.cursor;
-                    if cursor == 0 {
-                        break deleted;
-                    }
-                };
-                Ok(total)
-            }
-        },
-        _ => return Err("Not a Redis connection".to_string()),
-    };
-    remember_redis_scan_count_limit(state, connection_id, limit).await;
-    result
+                    .await
+                }
+                RedisConnection::Cluster(cluster) => {
+                    redis_driver::ensure_cluster_database(cluster, db).await?;
+                    let mut cursor = 0u64;
+                    let mut deleted = 0u64;
+                    let total = loop {
+                        let page = redis_driver::scan_cluster_keys_batch_in_db_with_limit(
+                            cluster,
+                            db,
+                            cursor,
+                            pattern,
+                            redis_driver::DELETE_KEYS_BY_PATTERN_SCAN_COUNT,
+                            1,
+                            false,
+                            &mut limit,
+                        )
+                        .await?;
+                        for key in &page.keys {
+                            let raw = redis_driver::redis_key_raw_to_bytes(&key.key_raw)?;
+                            let mut con = redis_driver::cluster_key_connection_in_db(cluster, &raw, db).await?;
+                            deleted += redis_driver::delete_keys(&mut con, std::slice::from_ref(&raw)).await?;
+                        }
+                        cursor = page.cursor;
+                        if cursor == 0 {
+                            break deleted;
+                        }
+                    };
+                    Ok(total)
+                }
+            },
+            _ => return Err("Not a Redis connection".to_string()),
+        };
+        remember_redis_scan_count_limit(state, connection_id, limit).await;
+        result
+    }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |n| (Some(*n), None));
+    res
 }
 
 pub async fn redis_flush_db_core(state: &AppState, connection_id: &str, db: u32) -> Result<(), String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => match redis.as_ref() {
-            RedisConnection::Direct(con) => {
-                let mut con = con.lock().await;
-                redis_driver::select_db(&mut *con, db).await?;
-                redis_driver::flush_db(&mut *con).await
-            }
-            RedisConnection::Cluster(cluster) => {
-                redis_driver::ensure_cluster_database(cluster, db).await?;
-                redis_driver::flush_cluster_in_db(cluster, db).await
-            }
-        },
-        _ => Err("Not a Redis connection".to_string()),
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        "FLUSHDB",
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Admin, "REDIS:FLUSHDB")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => match redis.as_ref() {
+                RedisConnection::Direct(con) => {
+                    let mut con = con.lock().await;
+                    redis_driver::select_db(&mut *con, db).await?;
+                    redis_driver::flush_db(&mut *con).await
+                }
+                RedisConnection::Cluster(cluster) => {
+                    redis_driver::ensure_cluster_database(cluster, db).await?;
+                    redis_driver::flush_cluster_in_db(cluster, db).await
+                }
+            },
+            _ => Err("Not a Redis connection".to_string()),
+        }
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (None, None));
+    res
 }
 
 pub async fn redis_execute_command_core(
@@ -1342,27 +1860,34 @@ pub async fn redis_execute_command_core(
     command: &str,
     skip_safety_check: bool,
 ) -> Result<RedisCommandResult, String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => match redis.as_ref() {
-            RedisConnection::Direct(con) => {
-                let mut con = con.lock().await;
-                redis_driver::execute_console_command(&mut *con, db, command, skip_safety_check).await
-            }
-            RedisConnection::Cluster(cluster) => {
-                let argv = cluster_console_argv(command)?;
-                redis_driver::ensure_cluster_database(cluster, db).await?;
-                let mut con = if command_may_target_first_key(&argv) {
-                    redis_driver::cluster_key_connection_in_db(cluster, &argv[1], db).await?
-                } else {
-                    redis_driver::cluster_any_connection_in_db(cluster, db).await?
-                };
-                redis_driver::execute_command(&mut con, command, skip_safety_check).await
-            }
-        },
-        _ => Err("Not a Redis connection".to_string()),
+    let ticket =
+        crate::team::team_begin_redis(state, connection_id, Some(db), command, None, "redis_console", "user").await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => match redis.as_ref() {
+                RedisConnection::Direct(con) => {
+                    let mut con = con.lock().await;
+                    redis_driver::execute_console_command(&mut *con, db, command, skip_safety_check).await
+                }
+                RedisConnection::Cluster(cluster) => {
+                    let argv = cluster_console_argv(command)?;
+                    redis_driver::ensure_cluster_database(cluster, db).await?;
+                    let mut con = if command_may_target_first_key(&argv) {
+                        redis_driver::cluster_key_connection_in_db(cluster, &argv[1], db).await?
+                    } else {
+                        redis_driver::cluster_any_connection_in_db(cluster, db).await?
+                    };
+                    redis_driver::execute_command(&mut con, command, skip_safety_check).await
+                }
+            },
+            _ => Err("Not a Redis connection".to_string()),
+        }
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (None, None));
+    res
 }
 
 fn cluster_console_argv(command: &str) -> Result<Vec<Vec<u8>>, String> {
@@ -1398,6 +1923,16 @@ pub async fn redis_load_more_in_db_core(
     filter: Option<&str>,
     sort_direction: Option<&str>,
 ) -> Result<RedisCollectionPage, String> {
+    let _ = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("LOAD_MORE {key_type} {key_raw} cursor={cursor}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "REDIS:SCAN")),
+        "redis",
+        "system_metadata",
+    )
+    .await?;
     ensure_redis_pool(state, connection_id).await?;
     let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
     match &pool {
@@ -1448,59 +1983,104 @@ pub async fn redis_publish_core(
     channel: &str,
     message: &str,
 ) -> Result<u64, String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => match redis.as_ref() {
-            RedisConnection::Direct(con) => {
-                let mut con = con.lock().await;
-                redis_driver::select_db(&mut *con, db).await?;
-                redis_driver::publish_message(&mut *con, channel, message).await
-            }
-            RedisConnection::Cluster(cluster) => {
-                redis_driver::ensure_cluster_database(cluster, db).await?;
-                let mut con = redis_driver::cluster_any_connection_in_db(cluster, db).await?;
-                redis_driver::publish_message(&mut con, channel, message).await
-            }
-        },
-        _ => Err("Not a Redis connection".to_string()),
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        Some(db),
+        &format!("PUBLISH {channel} (len={})", message.len()),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "REDIS:PUBLISH")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => match redis.as_ref() {
+                RedisConnection::Direct(con) => {
+                    let mut con = con.lock().await;
+                    redis_driver::select_db(&mut *con, db).await?;
+                    redis_driver::publish_message(&mut *con, channel, message).await
+                }
+                RedisConnection::Cluster(cluster) => {
+                    redis_driver::ensure_cluster_database(cluster, db).await?;
+                    let mut con = redis_driver::cluster_any_connection_in_db(cluster, db).await?;
+                    redis_driver::publish_message(&mut con, channel, message).await
+                }
+            },
+            _ => Err("Not a Redis connection".to_string()),
+        }
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |n| (Some(*n), None));
+    res
 }
 
 pub async fn redis_create_monitor_core(state: &AppState, connection_id: &str) -> Result<redis::aio::Monitor, String> {
-    let config = state.configs.read().await.get(connection_id).ok_or("Connection config not found")?.clone();
-    if config.db_type != crate::models::connection::DatabaseType::Redis {
-        return Err("Not a Redis connection".to_string());
-    }
-    if config.uses_redis_sentinel() || config.uses_redis_cluster() {
-        return Err(
-            "MONITOR requires a direct Redis node connection; connect to the node you want to monitor".to_string()
-        );
-    }
-    let (host, port) = state.connection_host_port(connection_id, &config).await?;
-    let mut runtime_config = config.clone();
-    state.apply_session_credential(&config, &mut runtime_config, connection_id);
-    redis_driver::connect_monitor(
-        &runtime_config,
-        &host,
-        port,
-        std::time::Duration::from_secs(config.effective_connect_timeout_secs()),
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        None,
+        "MONITOR",
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Admin, "REDIS:MONITOR")),
+        "redis",
+        "user",
     )
-    .await
+    .await?;
+    let res = async {
+        let config = state.configs.read().await.get(connection_id).ok_or("Connection config not found")?.clone();
+        if config.db_type != crate::models::connection::DatabaseType::Redis {
+            return Err("Not a Redis connection".to_string());
+        }
+        if config.uses_redis_sentinel() || config.uses_redis_cluster() {
+            return Err(
+                "MONITOR requires a direct Redis node connection; connect to the node you want to monitor".to_string()
+            );
+        }
+        let (host, port) = state.connection_host_port(connection_id, &config).await?;
+        let mut runtime_config = config.clone();
+        state.apply_session_credential(&config, &mut runtime_config, connection_id);
+        redis_driver::connect_monitor(
+            &runtime_config,
+            &host,
+            port,
+            std::time::Duration::from_secs(config.effective_connect_timeout_secs()),
+        )
+        .await
+    }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (None, None));
+    res
 }
 
 pub async fn redis_create_pubsub_core(state: &AppState, connection_id: &str) -> Result<redis::aio::PubSub, String> {
-    let configs = state.configs.read().await;
-    let config = configs.get(connection_id).ok_or("Connection config not found")?.clone();
-    drop(configs);
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        None,
+        "SUBSCRIBE",
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "REDIS:PUBSUB")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        let configs = state.configs.read().await;
+        let config = configs.get(connection_id).ok_or("Connection config not found")?.clone();
+        drop(configs);
 
-    if config.db_type != crate::models::connection::DatabaseType::Redis {
-        return Err("Not a Redis connection".to_string());
+        if config.db_type != crate::models::connection::DatabaseType::Redis {
+            return Err("Not a Redis connection".to_string());
+        }
+
+        let (host, port) = state.connection_host_port(connection_id, &config).await?;
+        let timeout = std::time::Duration::from_secs(config.effective_connect_timeout_secs());
+        redis_driver::connect_pubsub(&config, &host, port, timeout).await
     }
-
-    let (host, port) = state.connection_host_port(connection_id, &config).await?;
-    let timeout = std::time::Duration::from_secs(config.effective_connect_timeout_secs());
-    redis_driver::connect_pubsub(&config, &host, port, timeout).await
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (None, None));
+    res
 }
 
 pub async fn redis_slowlog_get_core(
@@ -1510,28 +2090,41 @@ pub async fn redis_slowlog_get_core(
     node_host: Option<String>,
     node_port: Option<u16>,
 ) -> Result<Vec<redis_driver::RedisSlowlogEntry>, String> {
-    ensure_redis_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::Redis(redis) => match redis.as_ref() {
-            RedisConnection::Direct(con) => {
-                let mut con = con.lock().await;
-                // SLOWLOG is a server-level command, no select_db needed
-                redis_driver::get_slowlog(&mut *con, count).await
-            }
-            RedisConnection::Cluster(cluster) => {
-                if let (Some(host), Some(port)) = (node_host.as_ref(), node_port) {
-                    let endpoint = redis_driver::RedisNodeEndpoint { host: host.clone(), port };
-                    let mut con = redis_driver::connect_cluster_node(cluster, &endpoint).await?;
-                    redis_driver::get_slowlog(&mut con, count).await
-                } else {
-                    // No node specified — return empty (frontend enforces selection)
-                    Ok(Vec::new())
+    let ticket = crate::team::team_begin_redis(
+        state,
+        connection_id,
+        None,
+        &format!("SLOWLOG GET {count}"),
+        Some(crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "REDIS:SLOWLOG_RO")),
+        "redis",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_redis_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::Redis(redis) => match redis.as_ref() {
+                RedisConnection::Direct(con) => {
+                    let mut con = con.lock().await;
+                    redis_driver::get_slowlog(&mut *con, count).await
                 }
-            }
-        },
-        _ => Err("Not a Redis connection".to_string()),
+                RedisConnection::Cluster(cluster) => {
+                    if let (Some(host), Some(port)) = (node_host.as_ref(), node_port) {
+                        let endpoint = redis_driver::RedisNodeEndpoint { host: host.clone(), port };
+                        let mut con = redis_driver::connect_cluster_node(cluster, &endpoint).await?;
+                        redis_driver::get_slowlog(&mut con, count).await
+                    } else {
+                        Ok(Vec::new())
+                    }
+                }
+            },
+            _ => Err("Not a Redis connection".to_string()),
+        }
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |rows| (None, Some(rows.len() as u64)));
+    res
 }
 
 pub async fn redis_cluster_master_nodes_core(

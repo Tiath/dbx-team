@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+# Modified by Tiath for DBX Team Edition
 
 # Stage 1: Build frontend (native, no emulation)
 FROM --platform=$BUILDPLATFORM node:22-slim AS frontend
@@ -74,7 +75,7 @@ RUN for crate in dbx-platform dbx-types dbx-sql dbx-sql-core dbx-sql-data dbx-sq
     done \
     && echo 'fn main() {}' > crates/dbx-sqlite-worker/src/main.rs
 RUN mkdir -p crates/dbx-core/src && echo '' > crates/dbx-core/src/lib.rs \
-    && mkdir -p crates/dbx-web/src && echo 'fn main() {}' > crates/dbx-web/src/main.rs \
+    && mkdir -p crates/dbx-web/src/bin && echo 'pub fn run() {}' > crates/dbx-web/src/main.rs && echo 'fn main() {}' > crates/dbx-web/src/bin/dbx-web.rs \
     && mkdir -p crates/dbx-mcp/src && echo '' > crates/dbx-mcp/src/lib.rs && echo 'fn main() {}' > crates/dbx-mcp/src/main.rs \
     && mkdir -p crates/dbx-cli/src && echo 'fn main() {}' > crates/dbx-cli/src/main.rs \
     && mkdir -p src-tauri/src && echo 'fn main() {}' > src-tauri/src/main.rs && echo 'pub fn run() {}' > src-tauri/src/lib.rs
@@ -121,6 +122,7 @@ RUN case "$TARGETARCH" in \
 
 # Stage 3: Final image
 FROM debian:bookworm-slim
+LABEL org.opencontainers.image.source="https://github.com/Tiath/dbx-team"
 ARG TARGETPLATFORM
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -129,11 +131,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libfreetype6 \
     libssl3 \
     openjdk-17-jre-headless \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /app/data /app/audit /app/backups /app/static
 COPY --from=backend /out/${TARGETPLATFORM}/dbx-web /usr/local/bin/
 COPY --from=frontend /app/dist /app/static
+ARG DBX_TEAM_VERSION=0.6.84-team.3
+ENV DBX_TEAM_MODE=1
+ENV DBX_TEAM_VERSION=${DBX_TEAM_VERSION}
 ENV DBX_STATIC_DIR=/app/static
 ENV DBX_DATA_DIR=/app/data
+ENV DBX_AUDIT_DIR=/app/audit
 ENV DBX_BACKUP_ROOT=/app/backups
 ENV DBX_JAVA_BIN=/usr/bin/java
 EXPOSE 4224

@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 #![recursion_limit = "256"]
 
 pub mod admin;
@@ -8,6 +9,7 @@ pub mod host;
 pub mod observability;
 pub mod persistence;
 pub mod safety;
+pub mod team;
 
 pub use dbx_ai_provider::{
     agent_events, ai_claude_code_cli, ai_cli_agent, ai_codebuddy_cli, ai_codex_cli, ai_cursor_cli, ai_effort,

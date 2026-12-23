@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 import { isMacShortcutPlatform, parseShortcutParts } from "@/lib/editor/shortcutDisplay";
 import { readNormalizedShortcutSettings, DEFAULT_SHORTCUT_SETTINGS, type ShortcutActionId, type ShortcutSettings } from "@/lib/editor/shortcutRegistry";
 
@@ -440,6 +441,7 @@ export interface SaveShortcutSurfaceInput {
   settingsPageOpen?: boolean;
   pluginCenterOpen?: boolean;
   driverStoreOpen?: boolean;
+  teamManagementOpen?: boolean;
   activeTabMode?: string | null;
   saveSqlDialogOpen?: boolean;
 }
@@ -448,7 +450,7 @@ export function saveShortcutSurface(input: SaveShortcutSurfaceInput): SaveShortc
   if (input.settingsPageOpen) return "settings";
   // Browsing surfaces have nothing to save, and must not fall through to the
   // query branch just because a query tab is still the active tab.
-  if (input.pluginCenterOpen || input.driverStoreOpen) return "none";
+  if (input.pluginCenterOpen || input.driverStoreOpen || input.teamManagementOpen) return "none";
   if (input.activeTabMode !== "query" || input.saveSqlDialogOpen) return "none";
   return "query";
 }

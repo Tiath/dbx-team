@@ -1,4 +1,5 @@
 <script lang="ts">
+// Modified by Tiath for DBX Team Edition
 import { reactive } from "vue";
 
 /**
@@ -69,6 +70,7 @@ import {
   Search,
   Server,
   Settings,
+  Shield,
   Tag,
   Ungroup,
   X,
@@ -86,7 +88,7 @@ import DatabaseIcon from "@/components/icons/DatabaseIcon.vue";
 import TabExecutionStatus from "@/components/layout/TabExecutionStatus.vue";
 import TabModeIcon from "@/components/layout/TabModeIcon.vue";
 import ReadOnlySessionControl from "@/components/connection/ReadOnlySessionControl.vue";
-import { EDITOR_TOOLBAR_ACTIONS } from "./editorToolbarActions";
+import { EDITOR_TOOLBAR_ACTIONS, type SpecialPageTabsState } from "./editorToolbarActions";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { QUERY_TAB_GROUP_SELECT_EVENT, QUERY_TAB_REVEAL_EVENT, useQueryStore } from "@/stores/queryStore";
 import { useSettingsStore } from "@/stores/settingsStore";
@@ -147,7 +149,7 @@ const props = defineProps<{
   /** A detached tab is being dragged over this bar — highlight it as the drop target. */
   detachedDropTarget?: boolean;
   /** App-level special pages appended after the tabs. */
-  specialPageTabs?: { settingsOpen: boolean; settingsActive: boolean; driverStoreOpen: boolean; driverStoreActive: boolean; pluginCenterOpen: boolean; pluginCenterActive: boolean; driverUpdateCount: number };
+  specialPageTabs?: SpecialPageTabsState;
 }>();
 
 const emit = defineEmits<{
@@ -165,10 +167,13 @@ const emit = defineEmits<{
   "close-driver-store": [];
   "activate-plugin-center": [];
   "close-plugin-center": [];
+  "activate-team-management": [];
+  "close-team-management": [];
   "save-all-tabs": [];
 }>();
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
+const teamManagementTabLabel = computed(() => (String(locale.value).toLowerCase().startsWith("zh") ? "团队与审计" : "Team & Audit"));
 const queryStore = useQueryStore();
 const settingsStore = useSettingsStore();
 const connectionStore = useConnectionStore();
@@ -195,7 +200,7 @@ const isClassicLayout = computed(() => settingsStore.editorSettings.appLayout ==
 // Special pages append to the focused group's strip only: one instance at a
 // time, in the pane the user is working in (v0.6.2 kept them in the single strip).
 const showSpecialPageTabs = computed(() => {
-  if (!props.specialPageTabs || !(props.specialPageTabs.settingsOpen || props.specialPageTabs.driverStoreOpen || props.specialPageTabs.pluginCenterOpen)) return false;
+  if (!props.specialPageTabs || !(props.specialPageTabs.settingsOpen || props.specialPageTabs.driverStoreOpen || props.specialPageTabs.pluginCenterOpen || props.specialPageTabs.teamManagementOpen)) return false;
   // With no regular query tabs there is no focus event to establish the
   // focused group. Render the special-page tab in the sole (main) group so
   // opening Plugin Center or Driver Manager by itself still creates a tab.
@@ -203,7 +208,7 @@ const showSpecialPageTabs = computed(() => {
   const isEmptyWorkspaceMainGroup = queryStore.tabs.length === 0 && props.groupId === queryStore.groups[0]?.id;
   return isFocusedGroup || isEmptyWorkspaceMainGroup;
 });
-const specialPageActive = computed(() => !!(props.specialPageTabs?.settingsActive || props.specialPageTabs?.driverStoreActive || props.specialPageTabs?.pluginCenterActive));
+const specialPageActive = computed(() => !!(props.specialPageTabs?.settingsActive || props.specialPageTabs?.driverStoreActive || props.specialPageTabs?.pluginCenterActive || props.specialPageTabs?.teamManagementActive));
 
 function isTabActive(tab: QueryTab): boolean {
   return !specialPageActive.value && tab.id === props.activeTabId;
@@ -283,14 +288,18 @@ function toggleCompactTabTitle() {
   compactTabTitle.value = !compactTabTitle.value;
 }
 
-function getSpecialPageTabMenuItems(surface: "settings" | "driverStore" | "pluginCenter"): ContextMenuItem[] {
-  const closeCurrent = surface === "settings" ? () => emit("close-settings") : surface === "driverStore" ? () => emit("close-driver-store") : () => emit("close-plugin-center");
-  const otherOpen =
-    surface === "settings" ? props.specialPageTabs?.driverStoreOpen || props.specialPageTabs?.pluginCenterOpen : surface === "driverStore" ? props.specialPageTabs?.settingsOpen || props.specialPageTabs?.pluginCenterOpen : props.specialPageTabs?.settingsOpen || props.specialPageTabs?.driverStoreOpen;
+function getSpecialPageTabMenuItems(surface: SpecialPageSurface): ContextMenuItem[] {
+  const closeCurrent = () => closeSpecialPage(surface);
+  const openSurfaces: SpecialPageSurface[] = [];
+  if (props.specialPageTabs?.settingsOpen) openSurfaces.push("settings");
+  if (props.specialPageTabs?.driverStoreOpen) openSurfaces.push("driverStore");
+  if (props.specialPageTabs?.pluginCenterOpen) openSurfaces.push("pluginCenter");
+  if (props.specialPageTabs?.teamManagementOpen) openSurfaces.push("teamManagement");
+  const otherOpen = openSurfaces.some((item) => item !== surface);
   const closeOthers = () => {
-    if (surface !== "settings") emit("close-settings");
-    if (surface !== "driverStore") emit("close-driver-store");
-    if (surface !== "pluginCenter") emit("close-plugin-center");
+    for (const item of openSurfaces) {
+      if (item !== surface) closeSpecialPage(item);
+    }
   };
   return [
     { label: compactTabTitle.value ? t("contextMenu.fullTabTitle") : t("contextMenu.compactTabTitle"), action: toggleCompactTabTitle, icon: compactTabTitle.value ? Maximize2 : Minimize2 },
@@ -1782,7 +1791,7 @@ const twoRowSelectedKey = computed<string | null>(() => {
 });
 const twoRowSelectedTabCount = computed(() => twoRowGroupItems.value.find((group) => group.key === twoRowSelectedKey.value)?.count ?? 0);
 
-type SpecialPageSurface = "pluginCenter" | "settings" | "driverStore";
+type SpecialPageSurface = "pluginCenter" | "settings" | "driverStore" | "teamManagement";
 
 /**
  * App-level surfaces pinned to the right end of the group rail. They are
@@ -1796,6 +1805,7 @@ const railSpecialPageItems = computed<{ surface: SpecialPageSurface; label: stri
   const items: { surface: SpecialPageSurface; label: string; icon: Component; iconClass: string; active: boolean; badge: number }[] = [];
   if (pages.pluginCenterOpen) items.push({ surface: "pluginCenter", label: t("toolbar.pluginCenter"), icon: PlugZap, iconClass: "text-violet-600 dark:text-violet-400", active: !!pages.pluginCenterActive, badge: 0 });
   if (pages.settingsOpen) items.push({ surface: "settings", label: t("settings.title"), icon: Settings, iconClass: "text-sky-600 dark:text-sky-400", active: !!pages.settingsActive, badge: 0 });
+  if (pages.teamManagementOpen) items.push({ surface: "teamManagement", label: teamManagementTabLabel.value, icon: Shield, iconClass: "text-emerald-600 dark:text-emerald-400", active: !!pages.teamManagementActive, badge: 0 });
   if (pages.driverStoreOpen) items.push({ surface: "driverStore", label: t("toolbar.driverManager"), icon: Package, iconClass: "text-amber-600 dark:text-amber-400", active: !!pages.driverStoreActive, badge: pages.driverUpdateCount ?? 0 });
   return items;
 });
@@ -1803,12 +1813,14 @@ const railSpecialPageItems = computed<{ surface: SpecialPageSurface; label: stri
 function activateSpecialPage(surface: SpecialPageSurface) {
   if (surface === "settings") emit("activate-settings");
   else if (surface === "driverStore") emit("activate-driver-store");
+  else if (surface === "teamManagement") emit("activate-team-management");
   else emit("activate-plugin-center");
 }
 
 function closeSpecialPage(surface: SpecialPageSurface) {
   if (surface === "settings") emit("close-settings");
   else if (surface === "driverStore") emit("close-driver-store");
+  else if (surface === "teamManagement") emit("close-team-management");
   else emit("close-plugin-center");
 }
 
@@ -2720,6 +2732,7 @@ watch(
     props.tabs.map((tab) => `${tab.id}:${tab.pinned ? "1" : "0"}:${tab.title}:${tab.mode}`).join("|"),
     props.specialPageTabs?.settingsOpen,
     props.specialPageTabs?.driverStoreOpen,
+    props.specialPageTabs?.teamManagementOpen,
     settingsStore.editorSettings.tabLayout,
     settingsStore.editorSettings.tabWrapMaxRows,
     settingsStore.editorSettings.tabGroupMode,
@@ -2761,7 +2774,7 @@ watch(
   { flush: "post" },
 );
 
-watch([() => props.specialPageTabs?.settingsActive, () => props.specialPageTabs?.driverStoreActive, () => props.specialPageTabs?.pluginCenterActive, () => settingsStore.editorSettings.tabPlacement, () => props.tabBarCollapsed], () => {
+watch([() => props.specialPageTabs?.settingsActive, () => props.specialPageTabs?.driverStoreActive, () => props.specialPageTabs?.pluginCenterActive, () => props.specialPageTabs?.teamManagementActive, () => settingsStore.editorSettings.tabPlacement, () => props.tabBarCollapsed], () => {
   nextTick(() => {
     updateScrollButtons();
     if (showSpecialPageTabs.value && specialPageActive.value) {
@@ -3165,6 +3178,31 @@ watch([() => props.specialPageTabs?.settingsActive, () => props.specialPageTabs?
                       <Settings class="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
                       <span v-if="!isTabBarCollapsed" class="min-w-0 flex-1 truncate">{{ t("settings.title") }}</span>
                       <button v-if="!isTabBarCollapsed" class="shrink-0 rounded p-0.5 hover:bg-muted-foreground/20" :aria-label="t('common.close')" :title="t('common.close')" @click.stop="emit('close-settings')">
+                        <X class="h-3 w-3" />
+                      </button>
+                    </div>
+                  </CustomContextMenu>
+                  <CustomContextMenu v-if="specialPageTabs?.teamManagementOpen" :items="getSpecialPageTabMenuItems('teamManagement')" v-slot="{ onContextMenu }">
+                    <div
+                      data-team-management-tab
+                      class="app-tab-pill group flex shrink-0 cursor-default items-center gap-1 px-2 text-xs transition-colors whitespace-nowrap select-none"
+                      :class="specialPageTabClass(!!specialPageTabs?.teamManagementActive)"
+                      :style="specialPageTabStyle(!!specialPageTabs?.teamManagementActive)"
+                      :data-active-tab="specialPageTabs?.teamManagementActive"
+                      :title="teamManagementTabLabel"
+                      :aria-label="teamManagementTabLabel"
+                      :aria-pressed="!!specialPageTabs?.teamManagementActive"
+                      role="button"
+                      tabindex="0"
+                      @click="emit('activate-team-management')"
+                      @keydown.enter.self.prevent="emit('activate-team-management')"
+                      @keydown.space.self.prevent="emit('activate-team-management')"
+                      @contextmenu="onContextMenu"
+                      @mousedown.middle.prevent="emit('close-team-management')"
+                    >
+                      <Shield class="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                      <span v-if="!isTabBarCollapsed" class="min-w-0 flex-1 truncate">{{ teamManagementTabLabel }}</span>
+                      <button v-if="!isTabBarCollapsed" class="shrink-0 rounded p-0.5 hover:bg-muted-foreground/20" :aria-label="t('common.close')" :title="t('common.close')" @click.stop="emit('close-team-management')">
                         <X class="h-3 w-3" />
                       </button>
                     </div>

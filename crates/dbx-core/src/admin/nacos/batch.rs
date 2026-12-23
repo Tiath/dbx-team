@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -105,8 +106,25 @@ pub async fn nacos_export_config_archive_core(
     selector: NacosConfigSelector,
     destination: &Path,
 ) -> Result<NacosBatchReport, String> {
-    let admin = get_admin(state, conn_id).await?;
-    export_config_archive(admin, selector, destination).await
+    let ns = if selector.namespace.trim().is_empty() { "public" } else { selector.namespace.trim() }.to_string();
+    let stmt = format!("nacos.exportConfigs(ns='{ns}')");
+    crate::team::team_audit_op(
+        state,
+        conn_id,
+        Some(&ns),
+        Some(&ns),
+        crate::team::OperationPerm::Export,
+        "NACOS:EXPORT_CONFIGS",
+        &stmt,
+        "nacos",
+        "user",
+        |rep: &NacosBatchReport| (None, Some(rep.total)),
+        async {
+            let admin = get_admin(state, conn_id).await?;
+            export_config_archive(admin, selector, destination).await
+        },
+    )
+    .await
 }
 
 pub async fn nacos_preview_config_import_core(
@@ -115,9 +133,26 @@ pub async fn nacos_preview_config_import_core(
     target_namespace: &str,
     archive_path: &Path,
 ) -> Result<NacosBatchPreview, String> {
-    ensure_connection_writable(state, conn_id, "Import Nacos configurations").await?;
-    let admin = get_admin(state, conn_id).await?;
-    preview_import(admin, target_namespace, archive_path).await
+    let ns = if target_namespace.trim().is_empty() { "public" } else { target_namespace.trim() }.to_string();
+    let stmt = format!("nacos.previewConfigImport(ns='{ns}')");
+    crate::team::team_audit_op(
+        state,
+        conn_id,
+        Some(&ns),
+        Some(&ns),
+        crate::team::OperationPerm::Dml,
+        "NACOS:PREVIEW_IMPORT",
+        &stmt,
+        "nacos",
+        "user",
+        |p: &NacosBatchPreview| (None, Some(p.total)),
+        async {
+            ensure_connection_writable(state, conn_id, "Import Nacos configurations").await?;
+            let admin = get_admin(state, conn_id).await?;
+            preview_import(admin, target_namespace, archive_path).await
+        },
+    )
+    .await
 }
 
 pub async fn nacos_apply_config_import_core(
@@ -129,19 +164,69 @@ pub async fn nacos_apply_config_import_core(
     plan_hash: &str,
     policy: &NacosConflictPolicy,
 ) -> Result<NacosBatchReport, String> {
-    ensure_connection_writable(state, conn_id, "Import Nacos configurations").await?;
-    let admin = get_admin(state, conn_id).await?;
-    apply_import(admin, target_namespace, archive_path, operation_id, plan_hash, policy).await
+    let ns = if target_namespace.trim().is_empty() { "public" } else { target_namespace.trim() }.to_string();
+    let stmt = format!("nacos.applyConfigImport(ns='{ns}', op='{operation_id}')");
+    crate::team::team_audit_op(
+        state,
+        conn_id,
+        Some(&ns),
+        Some(&ns),
+        crate::team::OperationPerm::Dml,
+        "NACOS:APPLY_IMPORT",
+        &stmt,
+        "nacos",
+        "user",
+        |rep: &NacosBatchReport| (Some(rep.created + rep.overwritten), Some(rep.total)),
+        async {
+            ensure_connection_writable(state, conn_id, "Import Nacos configurations").await?;
+            let admin = get_admin(state, conn_id).await?;
+            apply_import(admin, target_namespace, archive_path, operation_id, plan_hash, policy).await
+        },
+    )
+    .await
 }
 
 pub async fn nacos_preview_config_transfer_core(
     state: &AppState,
     request: &NacosConfigTransferRequest,
 ) -> Result<NacosBatchPreview, String> {
-    ensure_connection_writable(state, &request.target_connection_id, "Copy Nacos configurations").await?;
-    let source_admin = get_admin(state, &request.source_connection_id).await?;
-    let target_admin = get_admin(state, &request.target_connection_id).await?;
-    preview_transfer(source_admin, target_admin, request).await
+    let src_ns =
+        if request.source.namespace.trim().is_empty() { "public" } else { request.source.namespace.trim() }.to_string();
+    let dst_ns =
+        if request.target_namespace.trim().is_empty() { "public" } else { request.target_namespace.trim() }.to_string();
+    // Authorize source Query first, then target Dml
+    let src_ticket = crate::team::team_begin_operation(
+        state,
+        &request.source_connection_id,
+        Some(&src_ns),
+        Some(&src_ns),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "NACOS:TRANSFER_READ"),
+        &format!("nacos.previewTransferSource(ns='{src_ns}')"),
+        "nacos",
+        "user",
+    )
+    .await?;
+    let res = crate::team::team_audit_op(
+        state,
+        &request.target_connection_id,
+        Some(&dst_ns),
+        Some(&dst_ns),
+        crate::team::OperationPerm::Dml,
+        "NACOS:PREVIEW_TRANSFER",
+        &format!("nacos.previewTransferTarget(from='{}', ns='{dst_ns}')", request.source_connection_id),
+        "nacos",
+        "user",
+        |p: &NacosBatchPreview| (None, Some(p.total)),
+        async {
+            ensure_connection_writable(state, &request.target_connection_id, "Copy Nacos configurations").await?;
+            let source_admin = get_admin(state, &request.source_connection_id).await?;
+            let target_admin = get_admin(state, &request.target_connection_id).await?;
+            preview_transfer(source_admin, target_admin, request).await
+        },
+    )
+    .await;
+    crate::team::team_finish_result(state, src_ticket, &res, false, |p| (None, Some(p.total)));
+    res
 }
 
 pub async fn nacos_apply_config_transfer_core(
@@ -149,10 +234,42 @@ pub async fn nacos_apply_config_transfer_core(
     request: &NacosConfigTransferRequest,
     plan_hash: &str,
 ) -> Result<NacosBatchReport, String> {
-    ensure_connection_writable(state, &request.target_connection_id, "Copy Nacos configurations").await?;
-    let source_admin = get_admin(state, &request.source_connection_id).await?;
-    let target_admin = get_admin(state, &request.target_connection_id).await?;
-    apply_transfer(source_admin, target_admin, request, plan_hash).await
+    let src_ns =
+        if request.source.namespace.trim().is_empty() { "public" } else { request.source.namespace.trim() }.to_string();
+    let dst_ns =
+        if request.target_namespace.trim().is_empty() { "public" } else { request.target_namespace.trim() }.to_string();
+    let src_ticket = crate::team::team_begin_operation(
+        state,
+        &request.source_connection_id,
+        Some(&src_ns),
+        Some(&src_ns),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "NACOS:TRANSFER_READ"),
+        &format!("nacos.applyTransferSource(ns='{src_ns}')"),
+        "nacos",
+        "user",
+    )
+    .await?;
+    let res = crate::team::team_audit_op(
+        state,
+        &request.target_connection_id,
+        Some(&dst_ns),
+        Some(&dst_ns),
+        crate::team::OperationPerm::Dml,
+        "NACOS:APPLY_TRANSFER",
+        &format!("nacos.applyTransferTarget(from='{}', ns='{dst_ns}')", request.source_connection_id),
+        "nacos",
+        "user",
+        |rep: &NacosBatchReport| (Some(rep.created + rep.overwritten), Some(rep.total)),
+        async {
+            ensure_connection_writable(state, &request.target_connection_id, "Copy Nacos configurations").await?;
+            let source_admin = get_admin(state, &request.source_connection_id).await?;
+            let target_admin = get_admin(state, &request.target_connection_id).await?;
+            apply_transfer(source_admin, target_admin, request, plan_hash).await
+        },
+    )
+    .await;
+    crate::team::team_finish_result(state, src_ticket, &res, false, |rep| (None, Some(rep.total)));
+    res
 }
 
 async fn transfer_configs(

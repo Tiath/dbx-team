@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 use super::operations::{BeginRoutineOperation, RoutineWriteBinding};
 use super::*;
 use crate::connection::session_credentials::{current_credential_owner, with_credential_owner};
@@ -230,11 +231,11 @@ pub async fn execute_oracle_routine_operation_core(
     let app = state.clone();
     let id = operation_id.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(with_credential_owner(owner_scope, async move {
+    tokio::spawn(crate::team::inherit_current_principal(with_credential_owner(owner_scope, async move {
         let _worker_pin = app.routine_operations.adopt_pin(&id);
         perform_write(&app, &id, binding).await;
         let _ = tx.send(());
-    }));
+    })));
     // This bounds only the response wait. The registry remains Running until
     // the original worker obtains its own result, even if the client times out.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(30), rx).await;

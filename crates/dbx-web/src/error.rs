@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -28,6 +29,10 @@ impl AppError {
 
     pub fn conflict(msg: impl Into<String>) -> Self {
         Self::with_status(msg.into(), StatusCode::CONFLICT)
+    }
+
+    pub fn unauthorized(msg: impl Into<String>) -> Self {
+        Self::with_status(msg.into(), StatusCode::UNAUTHORIZED)
     }
 
     pub fn forbidden(msg: impl Into<String>) -> Self {

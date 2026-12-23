@@ -1,4 +1,5 @@
 <script setup lang="ts">
+// Modified by Tiath for DBX Team Edition
 import { refreshSavedSqlEditorPositions } from "@/lib/app/savedSqlEditorPosition";
 import { useTableCopyTaskStore } from "@/stores/tableCopyTaskStore";
 import { uuid } from "@/lib/common/utils";
@@ -1957,10 +1958,12 @@ function requestDeleteSelectedNode(): boolean {
   }
   if (requestDropSelectedNodes()) return true;
   if (activeNode.value.type === "connection") {
+    if (!settingsStore.canManageServerAdmin) return false;
     deleteConnection();
     return true;
   }
   if (activeNode.value.type === "connection-group") {
+    if (!settingsStore.canManageServerAdmin) return false;
     deleteConnectionGroup();
     return true;
   }
@@ -8400,43 +8403,45 @@ function buildConnectionSidebarMenu(context: SidebarMenuFactoryContext): boolean
         icon: ListFilter,
       });
     }
-    items.push({ sidebarActionId: "contextMenu.editConnection", label: t("contextMenu.editConnection"), action: editConnection, icon: Pencil, shortcut: shortcutEditConnection.value });
-    if (revealConnectionFilePath.value) {
-      items.push({
-        sidebarActionId: "contextMenu.revealDatabaseFile",
-        label: t("contextMenu.revealDatabaseFile"),
-        action: revealDatabaseFile,
-        icon: FolderOpen,
-      });
-    }
-    if (canBackupSqliteDatabase.value) {
-      const config = activeNode.value.connectionId ? connectionStore.getConfig(activeNode.value.connectionId) : undefined;
-      const usesSsh = (config?.transport_layers || []).some((layer) => layer.enabled !== false && layer.type === "ssh");
-      items.push({
-        sidebarActionId: "contextMenu.backupSqliteDatabase",
-        label: t("contextMenu.backupSqliteDatabase"),
-        action: backupSqliteDatabase,
-        icon: HardDriveDownload,
-      });
-      if (usesSsh) {
+    if (settingsStore.canManageServerAdmin) {
+      items.push({ sidebarActionId: "contextMenu.editConnection", label: t("contextMenu.editConnection"), action: editConnection, icon: Pencil, shortcut: shortcutEditConnection.value });
+      if (revealConnectionFilePath.value) {
         items.push({
-          sidebarActionId: "contextMenu.restoreSqliteDatabase",
-          label: t("contextMenu.restoreSqliteDatabase"),
-          action: restoreSqliteDatabase,
-          icon: HardDriveDownload,
+          sidebarActionId: "contextMenu.revealDatabaseFile",
+          label: t("contextMenu.revealDatabaseFile"),
+          action: revealDatabaseFile,
+          icon: FolderOpen,
         });
       }
+      if (canBackupSqliteDatabase.value) {
+        const config = activeNode.value.connectionId ? connectionStore.getConfig(activeNode.value.connectionId) : undefined;
+        const usesSsh = (config?.transport_layers || []).some((layer) => layer.enabled !== false && layer.type === "ssh");
+        items.push({
+          sidebarActionId: "contextMenu.backupSqliteDatabase",
+          label: t("contextMenu.backupSqliteDatabase"),
+          action: backupSqliteDatabase,
+          icon: HardDriveDownload,
+        });
+        if (usesSsh) {
+          items.push({
+            sidebarActionId: "contextMenu.restoreSqliteDatabase",
+            label: t("contextMenu.restoreSqliteDatabase"),
+            action: restoreSqliteDatabase,
+            icon: HardDriveDownload,
+          });
+        }
+      }
+      items.push({ sidebarActionId: "contextMenu.duplicateConnection", label: connectionDuplicateMenuLabel(), action: duplicateConnection, icon: CopyPlus });
+      items.push({ label: "", separator: true });
+      items.push({
+        sidebarActionId: "contextMenu.deleteConnection",
+        label: connectionDeleteMenuLabel(),
+        action: deleteConnection,
+        icon: Trash2,
+        shortcut: shortcutDelete,
+        variant: "destructive" as const,
+      });
     }
-    items.push({ sidebarActionId: "contextMenu.duplicateConnection", label: connectionDuplicateMenuLabel(), action: duplicateConnection, icon: CopyPlus });
-    items.push({ label: "", separator: true });
-    items.push({
-      sidebarActionId: "contextMenu.deleteConnection",
-      label: connectionDeleteMenuLabel(),
-      action: deleteConnection,
-      icon: Trash2,
-      shortcut: shortcutDelete,
-      variant: "destructive" as const,
-    });
     // Plugin-contributed entries must be appended before this branch returns.
     // treeItemMenuItems() stops at the first factory that reports the node as
     // handled, so a call placed after the factory loop never runs for a
@@ -8451,8 +8456,10 @@ function buildConnectionSidebarMenu(context: SidebarMenuFactoryContext): boolean
     items.push({ label: t("contextMenu.expandAll"), action: () => connectionStore.setConnectionGroupSubtreeExpanded(node.id, true), icon: ChevronsDown });
     items.push({ label: t("contextMenu.collapseAll"), action: () => connectionStore.setConnectionGroupSubtreeExpanded(node.id, false), icon: ChevronsUp });
     items.push({ label: "", separator: true });
-    items.push({ label: t("toolbar.newConnection"), action: newConnectionInGroup, icon: Plus });
-    items.push({ label: t("connectionGroup.newGroup"), action: newSubgroup, icon: FolderPlus });
+    if (settingsStore.canManageServerAdmin) {
+      items.push({ label: t("toolbar.newConnection"), action: newConnectionInGroup, icon: Plus });
+      items.push({ label: t("connectionGroup.newGroup"), action: newSubgroup, icon: FolderPlus });
+    }
     items.push({
       sidebarActionId: "connectionGroup.openConnections",
       label: connectionGroupConnectMenuLabel(),
@@ -8468,33 +8475,35 @@ function buildConnectionSidebarMenu(context: SidebarMenuFactoryContext): boolean
       disabled: !canDisconnectConnectionGroup(),
       shortcut: shortcutDisconnectConnection.value,
     });
-    addBatchConnectionTestItem(items, connectionStore.connectionIdsInGroups([node.id]));
-    items.push({ label: "", separator: true });
-    items.push({
-      label: t("connectionGroup.renameGroup"),
-      action: startRenameGroup,
-      icon: Pencil,
-      shortcut: shortcutRename,
-    });
-    items.push({
-      label: t("connection.color"),
-      icon: Palette,
-      children: connectionColorOptions.map((color) => ({
-        label: t(color.labelKey),
-        checked: color.value === (node.sidebarColor || ""),
-        icon: Circle,
-        iconClass: `rounded-full ${color.class}`,
-        action: () => connectionStore.setConnectionGroupColor(node.id, color.value),
-      })),
-    });
-    items.push({ label: "", separator: true });
-    items.push({
-      label: connectionGroupDeleteMenuLabel(),
-      action: deleteConnectionGroup,
-      icon: Trash2,
-      shortcut: shortcutDelete,
-      variant: "destructive" as const,
-    });
+    if (settingsStore.canManageServerAdmin) {
+      addBatchConnectionTestItem(items, connectionStore.connectionIdsInGroups([node.id]));
+      items.push({ label: "", separator: true });
+      items.push({
+        label: t("connectionGroup.renameGroup"),
+        action: startRenameGroup,
+        icon: Pencil,
+        shortcut: shortcutRename,
+      });
+      items.push({
+        label: t("connection.color"),
+        icon: Palette,
+        children: connectionColorOptions.map((color) => ({
+          label: t(color.labelKey),
+          checked: color.value === (node.sidebarColor || ""),
+          icon: Circle,
+          iconClass: `rounded-full ${color.class}`,
+          action: () => connectionStore.setConnectionGroupColor(node.id, color.value),
+        })),
+      });
+      items.push({ label: "", separator: true });
+      items.push({
+        label: connectionGroupDeleteMenuLabel(),
+        action: deleteConnectionGroup,
+        icon: Trash2,
+        shortcut: shortcutDelete,
+        variant: "destructive" as const,
+      });
+    }
     return true;
   }
   return false;

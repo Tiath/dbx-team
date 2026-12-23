@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -321,6 +322,9 @@ pub async fn execute_import(
     }
 
     let import_id = req.import_id.clone();
+    if let Some(team) = state.app.team_runtime() {
+        team.claim_handle("import", &import_id);
+    }
 
     let initial_progress = serde_json::to_string(&initial_import_progress(&import_id, started_at))
         .map_err(|error| AppError::from(error.to_string()))?;
@@ -331,53 +335,57 @@ pub async fn execute_import(
 
     let app = state.app.clone();
     let state_clone = state.clone();
+    let credential_owner = dbx_core::session_credentials::current_credential_owner();
 
-    tokio::spawn(async move {
-        let db_type = match transfer::get_db_type(&app, &req.connection_id).await {
-            Ok(t) => t,
-            Err(e) => {
-                send_import_progress(&tx, &failed_import_progress(&req.import_id, started_at, e));
-                if !req.retain_source {
-                    cleanup_uploaded_import_source(&req.file_path).await;
+    tokio::spawn(dbx_core::team::inherit_current_principal(dbx_core::session_credentials::with_credential_owner(
+        credential_owner,
+        async move {
+            let db_type = match transfer::get_db_type(&app, &req.connection_id).await {
+                Ok(t) => t,
+                Err(e) => {
+                    send_import_progress(&tx, &failed_import_progress(&req.import_id, started_at, e));
+                    if !req.retain_source {
+                        cleanup_uploaded_import_source(&req.file_path).await;
+                    }
+                    schedule_import_progress_cleanup(state_clone, req.import_id.clone());
+                    return;
                 }
-                schedule_import_progress_cleanup(state_clone, req.import_id.clone());
-                return;
-            }
-        };
+            };
 
-        let pool_key = match app.get_or_create_pool(&req.connection_id, Some(&req.database)).await {
-            Ok(k) => k,
-            Err(e) => {
-                send_import_progress(&tx, &failed_import_progress(&req.import_id, started_at, e));
-                if !req.retain_source {
-                    cleanup_uploaded_import_source(&req.file_path).await;
+            let pool_key = match app.get_or_create_pool(&req.connection_id, Some(&req.database)).await {
+                Ok(k) => k,
+                Err(e) => {
+                    send_import_progress(&tx, &failed_import_progress(&req.import_id, started_at, e));
+                    if !req.retain_source {
+                        cleanup_uploaded_import_source(&req.file_path).await;
+                    }
+                    schedule_import_progress_cleanup(state_clone, req.import_id.clone());
+                    return;
                 }
-                schedule_import_progress_cleanup(state_clone, req.import_id.clone());
-                return;
+            };
+
+            let tx_clone = tx.clone();
+            let result = table_import::import_table_file_core(
+                &app,
+                &req,
+                &db_type,
+                &pool_key,
+                |id: &str| {
+                    let id = id.to_string();
+                    Box::pin(async move { transfer::is_cancelled(&id).await })
+                },
+                |progress| send_import_progress(&tx_clone, &progress),
+            )
+            .await;
+
+            let _ = result;
+
+            if !req.retain_source {
+                cleanup_uploaded_import_source(&req.file_path).await;
             }
-        };
-
-        let tx_clone = tx.clone();
-        let result = table_import::import_table_file_core(
-            &app,
-            &req,
-            &db_type,
-            &pool_key,
-            |id: &str| {
-                let id = id.to_string();
-                Box::pin(async move { transfer::is_cancelled(&id).await })
-            },
-            |progress| send_import_progress(&tx_clone, &progress),
-        )
-        .await;
-
-        let _ = result;
-
-        if !req.retain_source {
-            cleanup_uploaded_import_source(&req.file_path).await;
-        }
-        schedule_import_progress_cleanup(state_clone, req.import_id.clone());
-    });
+            schedule_import_progress_cleanup(state_clone, req.import_id.clone());
+        },
+    )));
 
     Ok(Json(serde_json::json!({ "importId": import_id })))
 }
@@ -394,9 +402,14 @@ pub async fn import_progress(
 }
 
 pub async fn cancel_import(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     Json(req): Json<CancelImportRequest>,
 ) -> Json<serde_json::Value> {
+    if let Some(team) = state.app.team_runtime() {
+        if team.verify_handle_owner("import", &req.import_id).is_err() {
+            return Json(serde_json::json!({ "cancelled": false }));
+        }
+    }
     transfer::set_cancelled(&req.import_id).await;
     Json(serde_json::json!({ "cancelled": true }))
 }

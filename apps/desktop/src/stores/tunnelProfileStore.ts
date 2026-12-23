@@ -1,6 +1,9 @@
+// Modified by Tiath for DBX Team Edition
 import { ref } from "vue";
 import { defineStore } from "pinia";
 import * as api from "@/lib/backend/api";
+import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
+import { useSettingsStore } from "@/stores/settingsStore";
 import type { TunnelProfile } from "@/types/database";
 
 /**
@@ -19,6 +22,10 @@ export const useTunnelProfileStore = defineStore("tunnelProfiles", () => {
   }
 
   async function refresh() {
+    if (!isTauriRuntime() && !useSettingsStore().canManageServerAdmin) {
+      profiles.value = [];
+      return;
+    }
     try {
       profiles.value = (await api.loadTunnelProfiles()) || [];
       isLoaded.value = true;

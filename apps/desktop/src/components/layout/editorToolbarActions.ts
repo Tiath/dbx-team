@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 import type { InjectionKey, Ref } from "vue";
 import type { ObjectSourceSavePayload } from "@/lib/table/objectSourceExport";
 
@@ -18,6 +19,8 @@ export interface SpecialPageTabsState {
   driverStoreActive: boolean;
   pluginCenterOpen: boolean;
   pluginCenterActive: boolean;
+  teamManagementOpen: boolean;
+  teamManagementActive: boolean;
   driverUpdateCount: number;
 }
 
@@ -69,6 +72,8 @@ export interface EditorToolbarActions {
   closeDriverStore(): void;
   activatePluginCenter(): void;
   closePluginCenter(): void;
+  activateTeamManagement(): void;
+  closeTeamManagement(): void;
 }
 
 export const EDITOR_TOOLBAR_ACTIONS: InjectionKey<EditorToolbarActions> = Symbol("dbx:editor-toolbar-actions");
@@ -83,7 +88,7 @@ export function createNoopEditorToolbarActions(): EditorToolbarActions {
   const mode = { value: "explain" } as Ref<"explain" | "autotrace">;
   const flag = { value: true } as Ref<boolean>;
   const specialPageTabs = {
-    value: { settingsOpen: false, settingsActive: false, driverStoreOpen: false, driverStoreActive: false, pluginCenterOpen: false, pluginCenterActive: false, driverUpdateCount: 0 },
+    value: { settingsOpen: false, settingsActive: false, driverStoreOpen: false, driverStoreActive: false, pluginCenterOpen: false, pluginCenterActive: false, teamManagementOpen: false, teamManagementActive: false, driverUpdateCount: 0 },
   } as Ref<SpecialPageTabsState>;
   return {
     canNewQuery: { value: false } as Ref<boolean>,
@@ -125,5 +130,7 @@ export function createNoopEditorToolbarActions(): EditorToolbarActions {
     closeDriverStore: noop,
     activatePluginCenter: noop,
     closePluginCenter: noop,
+    activateTeamManagement: noop,
+    closeTeamManagement: noop,
   };
 }

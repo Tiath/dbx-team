@@ -12,6 +12,13 @@ use axum::{
 };
 use url::Url;
 
+/// Resolves a bearer token for multi-user Team mode into an authenticated
+/// [`dbx_core::team::Principal`]. Returning `Ok(None)` rejects with `401
+/// Unauthorized`; returning `Err(status)` rejects with `status`.
+pub type HttpTokenResolver = Arc<
+    dyn Fn(&str, &axum::http::HeaderMap) -> Result<Option<Arc<dbx_core::team::Principal>>, StatusCode> + Send + Sync,
+>;
+
 /// Authentication and browser-origin policy for the Streamable HTTP endpoint.
 /// The token is intentionally not `Debug` and is never exposed by diagnostics.
 #[derive(Clone)]
@@ -22,6 +29,8 @@ pub struct HttpAuth {
 #[derive(Clone)]
 struct HttpAuthConfig {
     token: Option<Arc<[u8]>>,
+    team_enabled: bool,
+    token_resolver: Option<HttpTokenResolver>,
     allowed_hosts: Vec<HostRule>,
     allowed_origins: HashSet<String>,
     allow_loopback_origins: bool,
@@ -50,6 +59,26 @@ impl HttpAuth {
     ) -> Result<Self, String> {
         let config = HttpAuthConfig {
             token: validate_token(token)?.map(|token| Arc::from(token.into_bytes())),
+            team_enabled: false,
+            token_resolver: None,
+            allowed_hosts: normalize_hosts(allowed_hosts)?,
+            allowed_origins: normalize_origins(allowed_origins)?,
+            allow_loopback_origins,
+        };
+        Ok(Self { config: Arc::new(RwLock::new(config)) })
+    }
+
+    pub fn new_team(
+        enabled: bool,
+        allowed_hosts: impl IntoIterator<Item = String>,
+        allowed_origins: impl IntoIterator<Item = String>,
+        allow_loopback_origins: bool,
+        token_resolver: HttpTokenResolver,
+    ) -> Result<Self, String> {
+        let config = HttpAuthConfig {
+            token: None,
+            team_enabled: enabled,
+            token_resolver: Some(token_resolver),
             allowed_hosts: normalize_hosts(allowed_hosts)?,
             allowed_origins: normalize_origins(allowed_origins)?,
             allow_loopback_origins,
@@ -68,6 +97,8 @@ impl HttpAuth {
     ) -> Result<(), String> {
         let next = HttpAuthConfig {
             token: validate_token(token)?.map(|token| Arc::from(token.into_bytes())),
+            team_enabled: false,
+            token_resolver: None,
             allowed_hosts: normalize_hosts(allowed_hosts)?,
             allowed_origins: normalize_origins(allowed_origins)?,
             allow_loopback_origins: self
@@ -80,6 +111,29 @@ impl HttpAuth {
         Ok(())
     }
 
+    pub fn reconfigure_team(
+        &self,
+        enabled: bool,
+        allowed_hosts: impl IntoIterator<Item = String>,
+        allowed_origins: impl IntoIterator<Item = String>,
+        token_resolver: Option<HttpTokenResolver>,
+    ) -> Result<(), String> {
+        let (allow_loopback_origins, existing_resolver) = {
+            let current = self.config.read().unwrap_or_else(|error| error.into_inner());
+            (current.allow_loopback_origins, current.token_resolver.clone())
+        };
+        let next = HttpAuthConfig {
+            token: None,
+            team_enabled: enabled,
+            token_resolver: token_resolver.or(existing_resolver),
+            allowed_hosts: normalize_hosts(allowed_hosts)?,
+            allowed_origins: normalize_origins(allowed_origins)?,
+            allow_loopback_origins,
+        };
+        *self.config.write().unwrap_or_else(|error| error.into_inner()) = next;
+        Ok(())
+    }
+
     pub fn set_allowed_hosts(&self, allowed_hosts: impl IntoIterator<Item = String>) -> Result<(), String> {
         let allowed_hosts = normalize_hosts(allowed_hosts)?;
         self.config.write().unwrap_or_else(|error| error.into_inner()).allowed_hosts = allowed_hosts;
@@ -87,7 +141,12 @@ impl HttpAuth {
     }
 
     pub fn enabled(&self) -> bool {
-        self.config.read().unwrap_or_else(|error| error.into_inner()).token.is_some()
+        let config = self.config.read().unwrap_or_else(|error| error.into_inner());
+        if config.token_resolver.is_some() {
+            config.team_enabled
+        } else {
+            config.token.is_some()
+        }
     }
 
     #[cfg(test)]
@@ -144,47 +203,89 @@ fn host_is_allowed(config: &HttpAuthConfig, uri: &Uri, headers: &axum::http::Hea
         })
 }
 
-pub async fn authorize_request(State(auth): State<HttpAuth>, request: Request, next: Next) -> Response {
+pub async fn authorize_request(State(auth): State<HttpAuth>, mut request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    {
-        let config = auth.config.read().unwrap_or_else(|error| error.into_inner());
-        if config.token.is_none() {
-            log::warn!(target: "dbx_mcp::audit", "MCP HTTP request rejected: method={method} path={path} reason=server-disabled");
-            return not_found();
-        }
+    let resolved_principal = {
+        let (resolver_call, static_matched) = {
+            let config = auth.config.read().unwrap_or_else(|error| error.into_inner());
+            let is_enabled = if config.token_resolver.is_some() { config.team_enabled } else { config.token.is_some() };
+            if !is_enabled {
+                log::warn!(target: "dbx_mcp::audit", "MCP HTTP request rejected: method={method} path={path} reason=server-disabled");
+                return not_found();
+            }
 
-        if let Some(origin) = request.headers().get(header::ORIGIN) {
-            let origin = match origin.to_str() {
-                Ok(origin) => origin,
-                Err(_) => {
-                    log::warn!(target: "dbx_mcp::audit", "MCP HTTP request rejected: method={method} path={path} reason=invalid-origin");
+            if let Some(origin) = request.headers().get(header::ORIGIN) {
+                let origin = match origin.to_str() {
+                    Ok(origin) => origin,
+                    Err(_) => {
+                        log::warn!(target: "dbx_mcp::audit", "MCP HTTP request rejected: method={method} path={path} reason=invalid-origin");
+                        return forbidden();
+                    }
+                };
+                if !origin_is_allowed(&config, origin) {
+                    log::warn!(target: "dbx_mcp::audit", "MCP HTTP request rejected: method={method} path={path} origin={origin} reason=origin-not-allowed");
                     return forbidden();
                 }
-            };
-            if !origin_is_allowed(&config, origin) {
-                log::warn!(target: "dbx_mcp::audit", "MCP HTTP request rejected: method={method} path={path} origin={origin} reason=origin-not-allowed");
+            }
+
+            if !host_is_allowed(&config, request.uri(), request.headers()) {
+                log::warn!(target: "dbx_mcp::audit", "MCP HTTP request rejected: method={method} path={path} reason=host-not-allowed");
                 return forbidden();
             }
-        }
 
-        if !host_is_allowed(&config, request.uri(), request.headers()) {
-            log::warn!(target: "dbx_mcp::audit", "MCP HTTP request rejected: method={method} path={path} reason=host-not-allowed");
-            return forbidden();
-        }
-
-        let Some(token) = bearer_token(request.headers().get(header::AUTHORIZATION)) else {
-            log::warn!(target: "dbx_mcp::audit", "MCP HTTP request rejected: method={method} path={path} reason=missing-bearer-token");
-            return unauthorized();
+            let Some(token) = bearer_token(request.headers().get(header::AUTHORIZATION)) else {
+                log::warn!(target: "dbx_mcp::audit", "MCP HTTP request rejected: method={method} path={path} reason=missing-bearer-token");
+                return unauthorized();
+            };
+            if let Some(resolver) = config.token_resolver.clone() {
+                (Some((resolver, token.to_string())), false)
+            } else {
+                (None, token_matches(&config, token))
+            }
         };
-        if !token_matches(&config, token) {
-            log::warn!(target: "dbx_mcp::audit", "MCP HTTP request rejected: method={method} path={path} reason=invalid-bearer-token");
-            return unauthorized();
-        }
-    }
 
-    let response = next.run(request).await;
-    log::info!(target: "dbx_mcp::audit", "MCP HTTP request authenticated: method={method} path={path} status={}", response.status());
+        if let Some((resolver, token)) = resolver_call {
+            match resolver(&token, request.headers()) {
+                Ok(Some(principal)) => Some(principal),
+                Ok(None) => {
+                    log::warn!(target: "dbx_mcp::audit", "MCP HTTP request rejected: method={method} path={path} reason=invalid-team-mcp-token");
+                    return unauthorized();
+                }
+                Err(StatusCode::FORBIDDEN) => {
+                    log::warn!(target: "dbx_mcp::audit", "MCP HTTP request rejected: method={method} path={path} reason=forbidden-team-mcp-token");
+                    return forbidden();
+                }
+                Err(status) => {
+                    log::warn!(target: "dbx_mcp::audit", "MCP HTTP request rejected: method={method} path={path} reason=resolver-error status={status}");
+                    return (status, "MCP authentication error").into_response();
+                }
+            }
+        } else {
+            if !static_matched {
+                log::warn!(target: "dbx_mcp::audit", "MCP HTTP request rejected: method={method} path={path} reason=invalid-bearer-token");
+                return unauthorized();
+            }
+            None
+        }
+    };
+
+    let response = if let Some(principal) = resolved_principal {
+        let username = principal.username.clone();
+        request.extensions_mut().insert(principal.clone());
+        let owner_scope = Some(principal.session_id.clone());
+        let response = dbx_core::session_credentials::with_credential_owner(
+            owner_scope,
+            dbx_core::team::with_principal(principal, next.run(request)),
+        )
+        .await;
+        log::info!(target: "dbx_mcp::audit", "MCP HTTP request authenticated: method={method} path={path} user={username} status={}", response.status());
+        response
+    } else {
+        let response = next.run(request).await;
+        log::info!(target: "dbx_mcp::audit", "MCP HTTP request authenticated: method={method} path={path} status={}", response.status());
+        response
+    };
     response
 }
 

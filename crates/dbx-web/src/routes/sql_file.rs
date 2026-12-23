@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -383,8 +384,12 @@ pub async fn execute_sql_file(
 
     let app = state.app.clone();
     let state_clone = state.clone();
+    if let Some(team) = state.app.team_runtime() {
+        team.claim_handle("sql_file", &execution_id);
+    }
+    let credential_owner = dbx_core::session_credentials::current_credential_owner();
 
-    tokio::spawn(async move {
+    let task = async move {
         let _managed_previews = managed_previews;
         let started_at = std::time::Instant::now();
         let mut failure_log = start_web_failure_log(&state_clone, &req, &file_paths).await;
@@ -454,7 +459,11 @@ pub async fn execute_sql_file(
         state_clone.sql_file_failure_logs.mark_finished(&log_owner, &req.execution_id);
         cleanup_sql_file_package_paths(&file_paths);
         cleanup_sql_file_execution(&state_clone, &req.execution_id).await;
-    });
+    };
+    tokio::spawn(dbx_core::team::inherit_current_principal(dbx_core::session_credentials::with_credential_owner(
+        credential_owner,
+        task,
+    )));
 
     Ok(Json(serde_json::json!({ "executionId": execution_id })))
 }
@@ -795,6 +804,11 @@ pub async fn cancel_sql_file(
     State(state): State<Arc<WebState>>,
     Json(req): Json<CancelSqlFileRequest>,
 ) -> Json<serde_json::Value> {
+    if let Some(team) = state.app.team_runtime() {
+        if team.verify_handle_owner("sql_file", &req.execution_id).is_err() {
+            return Json(serde_json::json!({ "cancelled": false }));
+        }
+    }
     let executions = state.sql_file_executions.read().await;
     if let Some(token) = executions.get(&req.execution_id) {
         token.cancel();

@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -543,7 +544,46 @@ pub async fn connect_db_with_info(
     headers: HeaderMap,
     Json(body): Json<ConnectRequest>,
 ) -> Result<Json<ConnectionConnectResult>, AppError> {
-    let config = state.resolve_connection_credentials(body.config).await?;
+    let config = if let Some(team) = state.app.team_runtime() {
+        let principal = team.require_principal().map_err(AppError::unauthorized)?;
+        if principal.role.is_admin() {
+            state.resolve_connection_credentials(body.config).await?
+        } else {
+            let requested_db = body.config.database.clone().filter(|s| !s.trim().is_empty());
+            let mut stored = state
+                .app
+                .storage
+                .load_connections()
+                .await
+                .map_err(AppError::from)?
+                .into_iter()
+                .find(|c| c.id == body.config.id)
+                .ok_or_else(|| AppError::forbidden("Only administrator-configured connections may be opened"))?;
+            team.check_connection_pool_access(&stored.id, Some(&stored), requested_db.as_deref())
+                .map_err(AppError::forbidden)?;
+            if let Some(db) = requested_db {
+                stored.database = Some(db);
+            } else {
+                let access = team
+                    .iam
+                    .effective_access(&principal.user_id, principal.role, &stored.id)
+                    .map_err(AppError::internal)?;
+                if !access.all_databases
+                    && !stored.database.as_deref().is_some_and(|cur| access.allows_listed_database(cur))
+                {
+                    stored.database = access.databases.first().cloned();
+                }
+            }
+            // Reuse an already-open shared pool so a second team member connecting
+            // never tears down active queries of another online member.
+            if state.app.is_connection_open(&stored.id).await {
+                return Ok(Json(ConnectionConnectResult { id: stored.id, oracle_connect_variant: None }));
+            }
+            stored
+        }
+    } else {
+        state.resolve_connection_credentials(body.config).await?
+    };
     // 演示模式：只允许连接已保存的连接，端点身份以存储为准，防止伪造 body
     // 配置把服务器拨向任意主机（见 demo 模块）。
     if state.demo_mode {
@@ -816,6 +856,14 @@ pub async fn disconnect_db(
     headers: HeaderMap,
     Json(body): Json<DisconnectRequest>,
 ) -> Result<Json<()>, AppError> {
+    if state.is_team_mode() {
+        let is_admin = dbx_core::team::current_principal().is_some_and(|p| p.role.is_admin());
+        if !is_admin {
+            // Non-admin team members share administrator-managed connection pools;
+            // disconnecting in one member's browser UI must not drop the shared pool.
+            return Ok(Json(()));
+        }
+    }
     let app = &state.app;
     let permit = super::pl_debug::claim_mutation(
         &state,
@@ -1322,6 +1370,34 @@ pub async fn load_connections(
             })
             .await?;
         if let ConnectionConfigSyncAttempt::Applied((_, configs)) = attempt {
+            if let Some(team) = state.app.team_runtime() {
+                let principal = team.require_principal().map_err(AppError::unauthorized)?;
+                if principal.role == dbx_core::team::TeamRole::Auditor {
+                    return Ok(Json(Vec::new()));
+                }
+                if !principal.role.is_admin() {
+                    let access_map = team
+                        .iam
+                        .effective_access_map(&principal.user_id, principal.role)
+                        .map_err(AppError::internal)?;
+                    let filtered = configs
+                        .into_iter()
+                        .filter_map(|mut config| {
+                            let access = access_map.get(&config.id)?;
+                            if !access.perms.can_dml && !access.perms.can_ddl && !access.perms.can_admin {
+                                config.read_only = true;
+                            }
+                            if !access.all_databases
+                                && !config.database.as_deref().is_some_and(|cur| access.allows_listed_database(cur))
+                            {
+                                config.database = access.databases.first().cloned();
+                            }
+                            Some(state.connection_response(config))
+                        })
+                        .collect();
+                    return Ok(Json(filtered));
+                }
+            }
             return Ok(Json(configs.into_iter().map(|config| state.connection_response(config)).collect()));
         }
     }

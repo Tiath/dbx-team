@@ -1,7 +1,13 @@
-use std::{env, sync::RwLock};
+use std::{
+    env,
+    sync::{Arc, RwLock},
+};
 
-use dbx_core::storage::{Storage, WebMcpSettings};
-use dbx_mcp::HttpAuth;
+use dbx_core::{
+    storage::{Storage, WebMcpSettings},
+    team::{Principal, TeamRuntime},
+};
+use dbx_mcp::{HttpAuth, HttpTokenResolver};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -13,6 +19,7 @@ enum TokenSource {
     Environment,
     File,
     Managed,
+    TeamIam,
     None,
 }
 
@@ -23,12 +30,19 @@ struct DeploymentConfig {
     allowed_origins: Vec<String>,
 }
 
+struct TeamDeploymentConfig {
+    enabled: bool,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+}
+
 impl TokenSource {
     fn as_str(self) -> Option<&'static str> {
         match self {
             Self::Environment => Some("environment"),
             Self::File => Some("file"),
             Self::Managed => Some("managed"),
+            Self::TeamIam => Some("team_iam"),
             Self::None => None,
         }
     }
@@ -36,6 +50,7 @@ impl TokenSource {
 
 #[derive(Clone, Debug)]
 struct RuntimeState {
+    team_mode: bool,
     settings: WebMcpSettings,
     source: TokenSource,
     token: Option<String>,
@@ -45,6 +60,8 @@ struct RuntimeState {
 #[serde(rename_all = "camelCase")]
 pub struct WebMcpHttpStatus {
     pub enabled: bool,
+    #[serde(default)]
+    pub team_mode: bool,
     pub endpoint_path: String,
     pub token_source: Option<&'static str>,
     pub allowed_hosts: Vec<String>,
@@ -77,6 +94,45 @@ pub struct WebMcpRuntime {
 impl WebMcpRuntime {
     pub async fn load(storage: &Storage, allow_managed: bool) -> Result<Self, String> {
         Self::load_with_deployment(storage, deployment_config()?, allow_managed).await
+    }
+
+    pub async fn load_team(storage: &Storage, team_runtime: Arc<TeamRuntime>) -> Result<Self, String> {
+        Self::load_team_with_deployment(storage, team_runtime, team_deployment_config()?).await
+    }
+
+    async fn load_team_with_deployment(
+        storage: &Storage,
+        team_runtime: Arc<TeamRuntime>,
+        deployment: Option<TeamDeploymentConfig>,
+    ) -> Result<Self, String> {
+        let (source, settings) = match deployment {
+            Some(deployment) => (
+                TokenSource::Environment,
+                WebMcpSettings {
+                    enabled: deployment.enabled,
+                    allowed_hosts: deployment.allowed_hosts,
+                    allowed_origins: deployment.allowed_origins,
+                },
+            ),
+            None => {
+                let managed_settings = storage.load_web_mcp_settings().await?;
+                let source = if managed_settings.enabled { TokenSource::TeamIam } else { TokenSource::None };
+                (source, managed_settings)
+            }
+        };
+        validate_team_settings(&settings)?;
+        let auth = HttpAuth::new_team(
+            settings.enabled,
+            settings.allowed_hosts.clone(),
+            settings.allowed_origins.clone(),
+            false,
+            build_team_token_resolver(team_runtime),
+        )?;
+        Ok(Self {
+            auth,
+            state: RwLock::new(RuntimeState { team_mode: true, settings, source, token: None }),
+            operation_lock: tokio::sync::Mutex::new(()),
+        })
     }
 
     async fn load_with_deployment(
@@ -117,7 +173,7 @@ impl WebMcpRuntime {
         )?;
         Ok(Self {
             auth,
-            state: RwLock::new(RuntimeState { settings, source, token }),
+            state: RwLock::new(RuntimeState { team_mode: false, settings, source, token }),
             operation_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -126,6 +182,27 @@ impl WebMcpRuntime {
         Self {
             auth: HttpAuth::new_with_hosts(None, Vec::<String>::new(), Vec::<String>::new(), false).unwrap(),
             state: RwLock::new(RuntimeState {
+                team_mode: false,
+                settings: WebMcpSettings::default(),
+                source: TokenSource::None,
+                token: None,
+            }),
+            operation_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub fn disabled_team(team_runtime: Arc<TeamRuntime>) -> Self {
+        Self {
+            auth: HttpAuth::new_team(
+                false,
+                Vec::<String>::new(),
+                Vec::<String>::new(),
+                false,
+                build_team_token_resolver(team_runtime),
+            )
+            .unwrap(),
+            state: RwLock::new(RuntimeState {
+                team_mode: true,
                 settings: WebMcpSettings::default(),
                 source: TokenSource::None,
                 token: None,
@@ -138,8 +215,29 @@ impl WebMcpRuntime {
         self.auth.clone()
     }
 
-    pub async fn reload(&self, storage: &Storage, allow_managed: bool) -> Result<(), String> {
+    pub fn is_enabled(&self) -> bool {
+        self.auth.enabled()
+    }
+
+    pub async fn reload(
+        &self,
+        storage: &Storage,
+        allow_managed: bool,
+        team_runtime: Option<Arc<TeamRuntime>>,
+    ) -> Result<(), String> {
         let _guard = self.operation_lock.lock().await;
+        if let Some(team) = team_runtime {
+            let refreshed = Self::load_team(storage, team.clone()).await?;
+            let state = refreshed.state.into_inner().unwrap_or_else(|error| error.into_inner());
+            self.auth.reconfigure_team(
+                state.settings.enabled,
+                state.settings.allowed_hosts.clone(),
+                state.settings.allowed_origins.clone(),
+                Some(build_team_token_resolver(team)),
+            )?;
+            *self.state.write().unwrap_or_else(|error| error.into_inner()) = state;
+            return Ok(());
+        }
         let refreshed = Self::load(storage, allow_managed).await?;
         let state = refreshed.state.into_inner().unwrap_or_else(|error| error.into_inner());
         self.auth.reconfigure(
@@ -157,9 +255,23 @@ impl WebMcpRuntime {
 
     pub fn status(&self, endpoint_path: String, management_available: bool) -> WebMcpHttpStatus {
         let state = self.state.read().unwrap_or_else(|error| error.into_inner());
+        if state.team_mode {
+            return WebMcpHttpStatus {
+                enabled: state.settings.enabled,
+                team_mode: true,
+                endpoint_path,
+                token_source: state.source.as_str(),
+                allowed_hosts: state.settings.allowed_hosts.clone(),
+                allowed_origins: state.settings.allowed_origins.clone(),
+                deployment_managed: matches!(state.source, TokenSource::Environment | TokenSource::File),
+                management_available,
+                access_token: None,
+            };
+        }
         let managed = state.source == TokenSource::Managed;
         WebMcpHttpStatus {
             enabled: state.settings.enabled && state.token.is_some(),
+            team_mode: false,
             endpoint_path,
             token_source: state.source.as_str(),
             allowed_hosts: state.settings.allowed_hosts.clone(),
@@ -176,18 +288,38 @@ impl WebMcpRuntime {
     }
 
     async fn update_locked(&self, storage: &Storage, request: UpdateWebMcpRequest) -> Result<(), String> {
-        if matches!(
-            self.state.read().unwrap_or_else(|error| error.into_inner()).source,
-            TokenSource::Environment | TokenSource::File
-        ) {
-            return Err("DBX Web MCP is managed by deployment environment configuration".to_string());
-        }
+        let is_team_mode = {
+            let current = self.state.read().unwrap_or_else(|error| error.into_inner());
+            if matches!(current.source, TokenSource::Environment | TokenSource::File) {
+                return Err("DBX Web MCP is managed by deployment environment configuration".to_string());
+            }
+            current.team_mode
+        };
 
         let settings = WebMcpSettings {
             enabled: request.enabled,
             allowed_hosts: normalize_list(request.allowed_hosts),
             allowed_origins: normalize_list(request.allowed_origins),
         };
+
+        if is_team_mode {
+            validate_team_settings(&settings)?;
+            storage.save_web_mcp_credentials(&settings, None).await?;
+            self.auth.reconfigure_team(
+                settings.enabled,
+                settings.allowed_hosts.clone(),
+                settings.allowed_origins.clone(),
+                None,
+            )?;
+            *self.state.write().unwrap_or_else(|error| error.into_inner()) = RuntimeState {
+                team_mode: true,
+                source: if settings.enabled { TokenSource::TeamIam } else { TokenSource::None },
+                settings,
+                token: None,
+            };
+            return Ok(());
+        }
+
         let current_token = storage.get_secret(SECRET_NAMESPACE, SECRET_KEY).await?;
         let token = if settings.enabled {
             if request.rotate_token || current_token.is_none() {
@@ -203,6 +335,7 @@ impl WebMcpRuntime {
         storage.save_web_mcp_credentials(&settings, token.as_deref()).await?;
         self.auth.reconfigure(token.clone(), settings.allowed_hosts.clone(), settings.allowed_origins.clone())?;
         *self.state.write().unwrap_or_else(|error| error.into_inner()) = RuntimeState {
+            team_mode: false,
             settings,
             source: if token.is_some() { TokenSource::Managed } else { TokenSource::None },
             token,
@@ -212,7 +345,13 @@ impl WebMcpRuntime {
 
     pub async fn rotate(&self, storage: &Storage) -> Result<(), String> {
         let _guard = self.operation_lock.lock().await;
-        let settings = self.state.read().unwrap_or_else(|error| error.into_inner()).settings.clone();
+        let (team_mode, settings) = {
+            let current = self.state.read().unwrap_or_else(|error| error.into_inner());
+            (current.team_mode, current.settings.clone())
+        };
+        if team_mode {
+            return Err("In Team mode, MCP tokens are managed per user in Team Management.".to_string());
+        }
         if !settings.enabled {
             return Err("DBX Web MCP is not enabled".to_string());
         }
@@ -227,6 +366,58 @@ impl WebMcpRuntime {
         )
         .await
     }
+}
+
+fn build_team_token_resolver(team_runtime: Arc<TeamRuntime>) -> HttpTokenResolver {
+    Arc::new(move |raw_token: &str, headers: &axum::http::HeaderMap| {
+        match team_runtime.iam.resolve_mcp_token(raw_token) {
+            Ok(Some((user, token_info))) => {
+                let principal = Arc::new(Principal {
+                    user_id: user.id,
+                    username: user.username,
+                    display_name: user.display_name,
+                    role: user.role,
+                    session_id: format!("mcp:{}", token_info.id),
+                    client_ip: crate::team::extract_client_ip(headers),
+                    user_agent: crate::team::extract_user_agent(headers),
+                    is_system: false,
+                    mcp_mode: Some(user.effective_mcp_mode),
+                });
+                Ok(Some(principal))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => {
+                log::error!("[team][mcp] failed to resolve MCP token: {err}");
+                Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        }
+    })
+}
+
+fn team_deployment_config() -> Result<Option<TeamDeploymentConfig>, String> {
+    let Some(raw) =
+        env::var("DBX_WEB_MCP_ENABLED").ok().map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty())
+    else {
+        return Ok(None);
+    };
+    let enabled = match raw.as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => return Err(format!("invalid DBX_WEB_MCP_ENABLED value: {raw}")),
+    };
+    Ok(Some(TeamDeploymentConfig {
+        enabled,
+        allowed_hosts: comma_separated_env("DBX_WEB_MCP_ALLOWED_HOSTS"),
+        allowed_origins: comma_separated_env("DBX_WEB_MCP_ALLOWED_ORIGINS"),
+    }))
+}
+
+fn validate_team_settings(settings: &WebMcpSettings) -> Result<(), String> {
+    if settings.enabled && settings.allowed_hosts.is_empty() {
+        return Err("DBX_WEB_MCP_ALLOWED_HOSTS or a Web MCP allowed Host is required".to_string());
+    }
+    HttpAuth::new_with_hosts(None, settings.allowed_hosts.clone(), settings.allowed_origins.clone(), false)?;
+    Ok(())
 }
 
 fn deployment_config() -> Result<Option<DeploymentConfig>, String> {

@@ -1,0 +1,123 @@
+# Default values for dbx-team Helm Chart.
+# Supports two deployment modes:
+# - "cluster" (Default, L2 Enterprise Active-Active HA): Multi-replica Deployment backed by
+#   external PostgreSQL + S3/MinIO object storage + Ingress session affinity.
+# - "standalone" (L1 Single-Active Failover): Single-replica StatefulSet backed by RWO PVCs (SQLite).
+
+mode: cluster
+
+replicaCount: 2
+
+image:
+  repository: ghcr.io/tiath/dbx-team
+  pullPolicy: IfNotPresent
+  tag: "latest"
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+auth:
+  # Existing Kubernetes Secret containing `secret-key`, `admin-password`, `cluster-database-url`,
+  # `s3-access-key-id`, and `s3-secret-access-key`. When empty, a Secret is created from the values below.
+  existingSecret: ""
+  # Required in `cluster` mode: 32+ character high-entropy master passphrase/key shared by all Pods
+  # to encrypt/decrypt AES-256-GCM connection credentials (`dbxenc1...`).
+  secretKey: ""
+  adminUser: "admin"
+  adminPassword: ""
+  sessionTtlHours: 12
+  sessionIdleMinutes: 60
+  cookieSecure: true
+
+audit:
+  # "execution" (auth, SQL/NoSQL statements, exports) or "full" (includes metadata probes)
+  level: "execution"
+
+cluster:
+  # PostgreSQL connection URI (required when mode=cluster), e.g.:
+  # postgres://dbx_team:StrongPass@pg-rw.database.svc.cluster.local:5432/dbx_team?sslmode=prefer
+  databaseUrl: ""
+  maxConnectionsPerPod: 16
+  leaseTtlSecs: 30
+  readinessDrainDelayMs: 3000
+  shutdownTimeoutSecs: 60
+
+s3:
+  enabled: true
+  # Custom endpoint for MinIO / Ceph RGW / RustFS (leave empty for AWS S3)
+  endpoint: "http://minio.minio.svc.cluster.local:9000"
+  region: "us-east-1"
+  bucket: "dbx-team"
+  prefix: "dbx-team"
+  forcePathStyle: true
+  readinessRequired: false
+  accessKeyId: ""
+  secretAccessKey: ""
+
+mcp:
+  # Optional declarative management of `/mcp` Streamable HTTP gateway
+  enabled: ""
+  allowedHosts: ""
+  allowedOrigins: ""
+
+publicBasePath: "/"
+extraEnv: []
+
+service:
+  type: ClusterIP
+  port: 4224
+
+ingress:
+  enabled: true
+  className: "nginx"
+  host: "dbx.example.com"
+  tls: []
+  #  - secretName: dbx-team-tls
+  #    hosts:
+  #      - dbx.example.com
+  # Sticky cookie affinity ensures stateful database transactions, SSE export streams,
+  # PL/SQL debug sessions, and WebSockets stay pinned to their originating Pod.
+  stickyCookieName: "dbx_route"
+  annotations: {}
+  # Dedicated `/mcp` Ingress rule using `Authorization` header consistent hashing so
+  # stateless/sessionful AI MCP clients load-balance across Pods while pinning `dbx_open_session`.
+  mcpConsistentHashIngress: true
+
+pdb:
+  enabled: true
+  minAvailable: 1
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 75
+
+# Used only when `mode: standalone` (SQLite RWO StatefulSet)
+persistence:
+  storageClassName: ""
+  dataSize: 10Gi
+  auditSize: 20Gi
+  backupsSize: 50Gi
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: "2"
+    memory: 2Gi
+
+terminationGracePeriodSeconds: 90
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+
+# Spread active replicas across Kubernetes nodes/zones in `cluster` mode
+topologySpreadConstraints:
+  enabled: true
+  maxSkew: 1
+  topologyKey: kubernetes.io/hostname
+  whenUnsatisfiable: ScheduleAnyway

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+// Modified by Tiath for DBX Team Edition
 import { TOOLBAR_ITEM_GROUPS, isToolbarMenuItem, toolbarGroupOrder, orderToolbarItems } from "@/lib/settings/toolbarCustomization";
 import { computed, defineAsyncComponent, ref, shallowRef, onMounted, onBeforeUnmount, h, nextTick, watch } from "vue";
 import { useI18n } from "vue-i18n";
@@ -35,7 +36,9 @@ import {
   PanelsTopLeft,
   Pencil,
   ChevronsLeft,
+  Shield,
 } from "@lucide/vue";
+import type { TeamRole } from "@/lib/startup/startupAuthentication";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -85,6 +88,7 @@ const props = defineProps<{
   showDriverStore: boolean;
   showPluginCenter: boolean;
   showSettingsPage: boolean;
+  showTeamManagement?: boolean;
   checkingUpdates: boolean;
   updateVersion?: string;
   hasUpdateAvailable: boolean;
@@ -100,11 +104,16 @@ const props = defineProps<{
   hasSqlFileConnections: boolean;
   immediateSyncing: boolean;
   showLogout?: boolean;
+  canManageConnections?: boolean;
+  teamMode?: boolean;
+  teamUserLabel?: string;
+  teamUserRole?: TeamRole;
 }>();
 
 const emit = defineEmits<{
   "expand-sidebar": [];
   "new-connection": [];
+  "open-team-management": [];
   "new-query": [];
   "open-sql-editor-file": [];
   "set-theme-mode": [mode: AppThemeMode];
@@ -146,7 +155,8 @@ const orderedToolbarKeys = computed(() => ({
 }));
 watch(orderedToolbarKeys, resetToolbarMeasurement, { deep: true });
 const webLogoPosition = computed(() => settingsStore.editorSettings.webLogoPosition ?? "left");
-const showToolbarUpdateEntry = computed(() => toolbarItems.value.checkUpdates);
+const canManageAdminModules = computed(() => props.canManageConnections !== false);
+const showToolbarUpdateEntry = computed(() => canManageAdminModules.value && toolbarItems.value.checkUpdates);
 const { isMac, isDesktop, showControls, isMaximized, isFullscreen, isAlwaysOnTop, minimize, toggleMaximize, toggleAlwaysOnTop, close } = useWindowControls();
 const useWindowsToolbarDrag = isDesktop && isWindows();
 const nativeToolbarDragRegion = useWindowsToolbarDrag ? undefined : "";
@@ -221,7 +231,7 @@ const updateTooltip = computed(() => {
 const sidebarExpandTooltip = computed(() => formatShortcutTooltip(t("sidebar.expand"), settingsStore.editorSettings.shortcuts.toggleSidebar));
 const newQueryTooltip = computed(() => formatShortcutTooltip(t("toolbar.newQuery"), settingsStore.editorSettings.shortcuts.newQuery));
 const aiTooltip = computed(() => formatShortcutTooltip("AI", settingsStore.editorSettings.shortcuts.toggleAiPanel));
-const settingsTooltip = computed(() => (props.hasMcpUpdateAvailable ? t("toolbar.mcpUpdateAvailable") : formatShortcutTooltip(t("settings.title"), settingsStore.editorSettings.shortcuts.openSettings)));
+const settingsTooltip = computed(() => (canManageAdminModules.value && props.hasMcpUpdateAvailable ? t("toolbar.mcpUpdateAvailable") : formatShortcutTooltip(t("settings.title"), settingsStore.editorSettings.shortcuts.openSettings)));
 
 const sqlLibrarySaveFeedbackActive = ref(false);
 const SQL_LIBRARY_BOOKMARK_PATH = "M10 2 L10 10 L13 7 L16 10 L16 2";
@@ -388,7 +398,7 @@ const collapsibleRightItemDefs = computed(() => {
     disabled: boolean;
   }
   const items: ItemDef[] = [];
-  if (toolbarItems.value.immediateSync) {
+  if (canManageAdminModules.value && toolbarItems.value.immediateSync) {
     items.push({
       key: "immediateSync",
       label: t("toolbar.immediateSync"),
@@ -724,6 +734,13 @@ watch(measuredTrafficLightInset, resetRightToolbarMeasurement);
 watch(collapsibleRightItemDefs, resetToolbarMeasurement, { flush: "post" });
 watch(toolbarItems, resetToolbarMeasurement, { deep: true, flush: "post" });
 watch(() => [workspaceWindowMenuVisible.value, workspaceWindowCaption.value, props.hasUpdateAvailable, props.showLogout, showAlwaysOnTopButton.value, isAlwaysOnTop.value, props.canNewQuery, props.hasClosedTabs, props.agentDriverUpdateCount], resetToolbarMeasurement, { flush: "post" });
+watch(() => [props.canManageConnections, props.teamMode, props.teamUserLabel], resetToolbarMeasurement, { flush: "post" });
+
+function teamRoleBadgeClass(role?: TeamRole): string {
+  if (role === "admin") return "bg-primary/15 text-primary";
+  if (role === "auditor") return "bg-amber-500/15 text-amber-600 dark:text-amber-400";
+  return "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400";
+}
 watch(
   showRightToolbarLabels,
   (show) => {
@@ -834,7 +851,7 @@ function buildToolbarMenuItems(includeVisiblePrimaryItems: boolean): ToolbarMenu
       disabled: !props.hasConnections,
     });
   }
-  if (includeVisiblePrimaryItems || !toolbarItems.value.driverManager) {
+  if (canManageAdminModules.value && (includeVisiblePrimaryItems || !toolbarItems.value.driverManager)) {
     items.push({
       value: "driver-store",
       label: props.agentDriverUpdateCount > 0 ? `${t("toolbar.driverManager")} (${props.agentDriverUpdateCount})` : t("toolbar.driverManager"),
@@ -843,7 +860,7 @@ function buildToolbarMenuItems(includeVisiblePrimaryItems: boolean): ToolbarMenu
       disabled: false,
     });
   }
-  if (includeVisiblePrimaryItems || !toolbarItems.value.pluginCenter) {
+  if (canManageAdminModules.value && (includeVisiblePrimaryItems || !toolbarItems.value.pluginCenter)) {
     items.push({ value: "plugin-center", label: t("toolbar.pluginCenter"), icon: PlugZap, action: () => emit("open-plugin-center"), disabled: false });
   }
   if (toolbarItems.value.sqlFile) {
@@ -873,7 +890,7 @@ function buildToolbarMenuItems(includeVisiblePrimaryItems: boolean): ToolbarMenu
       disabled: !props.hasConnections,
     });
   }
-  if (toolbarItems.value.databaseBackups !== false) {
+  if (canManageAdminModules.value && toolbarItems.value.databaseBackups !== false) {
     items.push({
       value: "database-backups",
       label: t("databaseBackup.title"),
@@ -882,7 +899,7 @@ function buildToolbarMenuItems(includeVisiblePrimaryItems: boolean): ToolbarMenu
       disabled: false,
     });
   }
-  if (toolbarItems.value.mcpSettings !== false) {
+  if (canManageAdminModules.value && toolbarItems.value.mcpSettings !== false) {
     items.push({
       value: "mcp-settings",
       label: t("settings.openMcpSettings"),
@@ -892,7 +909,7 @@ function buildToolbarMenuItems(includeVisiblePrimaryItems: boolean): ToolbarMenu
     });
   }
 
-  if (toolbarItems.value.newConnection === false) items.push({ value: "new-connection", label: t("toolbar.newConnection"), icon: DatabaseZap, action: () => emit("new-connection"), disabled: false });
+  if (toolbarItems.value.newConnection === false && props.canManageConnections !== false) items.push({ value: "new-connection", label: t("toolbar.newConnection"), icon: DatabaseZap, action: () => emit("new-connection"), disabled: false });
   if (toolbarItems.value.newQuery === false && props.canNewQuery) items.push({ value: "new-query", label: t("toolbar.newQuery"), icon: FilePlus2, action: () => emit("new-query"), disabled: false });
   if (toolbarItems.value.settings === false) items.push({ value: "settings", label: t("settings.title"), icon: Settings, action: () => emit("open-settings"), disabled: false });
   if (toolbarItems.value.logout === false && props.showLogout) items.push({ value: "logout", label: t("auth.logout"), icon: LogOut, action: () => emit("logout"), disabled: false });
@@ -986,15 +1003,18 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
   >
     <a
       v-if="!isDesktop && webLogoPosition === 'left'"
-      href="https://dbxio.com"
+      href="https://github.com/Tiath/dbx-team"
       target="_blank"
       rel="noopener noreferrer"
       class="flex items-center gap-1.5 h-8 px-2 rounded-md hover:bg-muted/60 transition-colors shrink-0 select-none mr-0.5 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-      title="DBX"
+      title="DBX Team"
       data-testid="web-brand-logo"
     >
-      <AppLogo class="h-5 w-5 rounded shrink-0 pointer-events-none" />
-      <span class="font-bold text-xs tracking-tight text-foreground/90 translate-y-px max-[760px]:sr-only">DBX</span>
+      <AppLogo variant="micro" class="h-5 w-5 shrink-0 pointer-events-none" />
+      <span class="inline-flex items-center gap-1.5 translate-y-px max-[760px]:sr-only">
+        <span class="font-bold text-xs tracking-tight text-foreground/95">DBX</span>
+        <span class="rounded-[3px] border border-[#2B4ACB]/75 bg-[#2B4ACB]/8 px-1 py-px text-[9px] font-bold leading-none tracking-[0.1em] text-[#2B4ACB] dark:border-[#22D3EE]/80 dark:bg-[#0F172A] dark:text-[#22D3EE]">TEAM</span>
+      </span>
     </a>
     <Tooltip v-if="showSidebarExpand">
       <TooltipTrigger as-child>
@@ -1005,7 +1025,7 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
       <TooltipContent>{{ sidebarExpandTooltip }}</TooltipContent>
     </Tooltip>
     <template v-for="{ key: toolbarKey, menuAction } in primaryToolbarEntries" :key="toolbarKey">
-      <Button data-toolbar-item="newConnection" v-if="toolbarKey === 'newConnection' && toolbarItems.newConnection !== false" variant="ghost" size="sm" :class="toolbarTextButtonClass" @click="emit('new-connection')">
+      <Button data-toolbar-item="newConnection" v-if="toolbarKey === 'newConnection' && toolbarItems.newConnection !== false && canManageConnections !== false" variant="ghost" size="sm" :class="toolbarTextButtonClass" @click="emit('new-connection')">
         <span class="inline-flex items-center gap-1">
           <DatabaseZap class="h-3.5 w-3.5" />
           <span :ref="setNewConnectionLabelEl" :class="toolbarTextLabelClass">{{ t("toolbar.newConnection") }}</span>
@@ -1024,14 +1044,20 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
         <ArrowLeftRight class="h-3.5 w-3.5" />
         <span :class="toolbarTextLabelClass">{{ t("transfer.dataTransfer") }}</span>
       </Button>
-      <Button data-toolbar-item="driverManager" v-if="toolbarKey === 'driverManager' && !toolbarCollapsed && toolbarItems.driverManager" variant="ghost" size="sm" :class="[toolbarTextButtonClass, { 'bg-accent': showDriverStore }]" @click="emit('open-driver-store')">
+      <Button data-toolbar-item="driverManager" v-if="toolbarKey === 'driverManager' && !toolbarCollapsed && canManageAdminModules && toolbarItems.driverManager" variant="ghost" size="sm" :class="[toolbarTextButtonClass, { 'bg-accent': showDriverStore }]" @click="emit('open-driver-store')">
         <Package class="h-3.5 w-3.5" />
         <span :class="toolbarTextLabelClass">{{ t("toolbar.driverManager") }}</span>
         <!-- 小圆点仅提示"有可更新驱动"，具体数量交给对话框内标签页红点展示，避免工具栏长期挂红数字。 -->
         <span v-if="agentDriverUpdateCount > 0" class="ml-0.5 inline-block h-2 w-2 rounded-full bg-red-500" :aria-label="t('toolbar.updatableDriverCount')" :title="t('toolbar.updatableDriverCount')" />
       </Button>
-      <div data-toolbar-item="pluginCenter" v-if="toolbarKey === 'pluginCenter' && !toolbarCollapsed && (toolbarItems.pluginCenter || showPluginCenterShortcuts)" :ref="setPluginCenterGroup" class="flex shrink-0 items-center rounded-md" :class="{ 'bg-accent': showPluginCenter }">
-        <Button v-if="toolbarItems.pluginCenter" variant="ghost" size="sm" :class="[toolbarTextButtonClass, { 'rounded-r-none': showPluginCenterShortcuts }]" @click="emit('open-plugin-center')">
+      <div
+        data-toolbar-item="pluginCenter"
+        v-if="toolbarKey === 'pluginCenter' && !toolbarCollapsed && ((canManageAdminModules && toolbarItems.pluginCenter) || showPluginCenterShortcuts)"
+        :ref="setPluginCenterGroup"
+        class="flex shrink-0 items-center rounded-md"
+        :class="{ 'bg-accent': showPluginCenter }"
+      >
+        <Button v-if="canManageAdminModules && toolbarItems.pluginCenter" variant="ghost" size="sm" :class="[toolbarTextButtonClass, { 'rounded-r-none': showPluginCenterShortcuts }]" @click="emit('open-plugin-center')">
           <PlugZap class="h-3.5 w-3.5" />
           <span :class="toolbarTextLabelClass">{{ t("toolbar.pluginCenter") }}</span>
         </Button>
@@ -1132,7 +1158,7 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
             <TooltipContent>{{ updateTooltip }}</TooltipContent>
           </Tooltip>
         </template>
-        <Tooltip v-if="toolbarKey === 'immediateSync' && toolbarItems.immediateSync">
+        <Tooltip v-if="toolbarKey === 'immediateSync' && canManageAdminModules && toolbarItems.immediateSync">
           <TooltipTrigger as-child>
             <Button
               data-toolbar-item="immediateSync"
@@ -1315,15 +1341,18 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
 
     <a
       v-if="!isDesktop && webLogoPosition === 'right'"
-      href="https://dbxio.com"
+      href="https://github.com/Tiath/dbx-team"
       target="_blank"
       rel="noopener noreferrer"
       class="flex items-center gap-1.5 h-8 px-2 rounded-md hover:bg-muted/60 transition-colors shrink-0 select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-      title="DBX"
+      title="DBX Team"
       data-testid="web-brand-logo"
     >
-      <AppLogo class="h-5 w-5 rounded shrink-0 pointer-events-none" />
-      <span class="font-bold text-xs tracking-tight text-foreground/90 translate-y-px max-[760px]:sr-only">DBX</span>
+      <AppLogo variant="micro" class="h-5 w-5 shrink-0 pointer-events-none" />
+      <span class="inline-flex items-center gap-1.5 translate-y-px max-[760px]:sr-only">
+        <span class="font-bold text-xs tracking-tight text-foreground/95">DBX</span>
+        <span class="rounded-[3px] border border-[#2B4ACB]/75 bg-[#2B4ACB]/8 px-1 py-px text-[9px] font-bold leading-none tracking-[0.1em] text-[#2B4ACB] dark:border-[#22D3EE]/80 dark:bg-[#0F172A] dark:text-[#22D3EE]">TEAM</span>
+      </span>
     </a>
 
     <template v-for="toolbarKey in orderedToolbarKeys.controls" :key="toolbarKey"
@@ -1341,7 +1370,7 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
           >
             <Settings class="toolbar-action-icon h-4 w-4" :class="{ 'toolbar-action-icon--active': showSettingsPage }" />
             <span v-if="showSettingsPage" class="toolbar-panel-status" aria-hidden="true" />
-            <span v-if="hasMcpUpdateAvailable" class="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-red-500 ring-2 ring-background" :aria-label="t('toolbar.mcpUpdateAvailable')" :title="t('toolbar.mcpUpdateAvailable')" />
+            <span v-if="canManageAdminModules && hasMcpUpdateAvailable" class="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-red-500 ring-2 ring-background" :aria-label="t('toolbar.mcpUpdateAvailable')" :title="t('toolbar.mcpUpdateAvailable')" />
           </Button>
         </TooltipTrigger>
         <TooltipContent>{{ settingsTooltip }}</TooltipContent>
@@ -1355,6 +1384,13 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
         <TooltipContent>{{ t("auth.logout") }}</TooltipContent>
       </Tooltip></template
     >
+
+    <Button v-if="teamMode" data-toolbar-item="teamManagement" variant="ghost" size="sm" class="toolbar-action-button relative h-7 shrink-0 px-2 text-xs gap-1.5" :class="{ 'toolbar-action-button--active bg-accent': showTeamManagement }" @click="emit('open-team-management')">
+      <Shield class="toolbar-action-icon h-3.5 w-3.5 text-primary shrink-0" :class="{ 'toolbar-action-icon--active': showTeamManagement }" />
+      <span class="max-w-[120px] truncate font-medium">{{ teamUserLabel || "Team" }}</span>
+      <span v-if="teamUserRole" class="rounded px-1.5 py-0.5 text-[10px] uppercase font-semibold" :class="teamRoleBadgeClass(teamUserRole)">{{ teamUserRole }}</span>
+      <span v-if="showTeamManagement" class="toolbar-panel-status" aria-hidden="true" />
+    </Button>
 
     <WindowControls v-if="showControls" :is-maximized="isMaximized" @minimize="minimize" @toggle-maximize="toggleMaximize" @close="close" />
     <RecentClosedTabsDialog v-if="showRecentClosedTabs" v-model:open="showRecentClosedTabs" />

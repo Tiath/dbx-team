@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 mod auth;
 mod captcha;
 mod credentials;
@@ -7,6 +8,7 @@ mod routes;
 mod sse;
 mod ssh_prompt;
 mod state;
+mod team;
 mod web_mcp;
 
 use std::collections::{HashMap, HashSet};
@@ -191,7 +193,13 @@ async fn migration_gate(
     let allowed = suffix.is_some_and(|path| {
         matches!(
             path,
-            "migration/status" | "migration/start" | "migration/retry" | "migration/cleanup-backups" | "ping"
+            "migration/status"
+                | "migration/start"
+                | "migration/retry"
+                | "migration/cleanup-backups"
+                | "ping"
+                | "healthz"
+                | "readyz"
         ) || path.starts_with("auth/")
     });
     if !allowed && !state.migration_ready.load(Ordering::Acquire) {
@@ -341,19 +349,61 @@ fn help_requested(args: &[String]) -> bool {
 #[folder = "../../dist"]
 struct EmbeddedStaticAssets;
 
-/// Serves an embedded static asset, falling back to `index.html` so that
-/// client-side (SPA) routes resolve like they do with the disk-based ServeDir.
 #[cfg(feature = "embed-static")]
-async fn serve_embedded_asset(uri: Uri) -> axum::response::Response {
+fn client_accepts_gzip(headers: &axum::http::HeaderMap) -> bool {
+    headers.get(axum::http::header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|enc| {
+        enc.split(',').any(|part| {
+            let mut tokens = part.trim().split(';');
+            let Some(coding) = tokens.next().map(str::trim) else {
+                return false;
+            };
+            if !coding.eq_ignore_ascii_case("gzip") && coding != "*" {
+                return false;
+            }
+            !tokens.any(|param| {
+                let p = param.trim();
+                p.strip_prefix("q=")
+                    .or_else(|| p.strip_prefix("Q="))
+                    .is_some_and(|q| q.trim().parse::<f32>().ok() == Some(0.0))
+            })
+        })
+    })
+}
+
+/// Serves an embedded static asset (supporting pre-compressed `.gz` entries),
+/// falling back to `index.html` so that client-side (SPA) routes resolve like
+/// they do with the disk-based ServeDir.
+#[cfg(feature = "embed-static")]
+async fn serve_embedded_asset(headers: axum::http::HeaderMap, uri: Uri) -> axum::response::Response {
     use axum::http::header;
 
     let path = uri.path().trim_start_matches('/');
-    if let Some(asset) = EmbeddedStaticAssets::get(path) {
+    let resolved = if !path.is_empty() {
+        if let Some(asset) = EmbeddedStaticAssets::get(path) {
+            Some((asset.data.into_owned(), false, false))
+        } else if let Some(gz_asset) = EmbeddedStaticAssets::get(&format!("{path}.gz")) {
+            if client_accepts_gzip(&headers) {
+                Some((gz_asset.data.into_owned(), true, true))
+            } else {
+                dbx_core::team::gunzip_bytes(gz_asset.data.as_ref()).ok().map(|raw| (raw, false, true))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((body_bytes, is_gzip, vary_encoding)) = resolved {
         let content_type = mime_guess::from_path(path).first_or_octet_stream();
-        let mut response = axum::response::Response::builder()
-            .header(header::CONTENT_TYPE, content_type.as_ref())
-            .body(axum::body::Body::from(asset.data.into_owned()))
-            .expect("valid embedded asset response");
+        let mut builder = axum::response::Response::builder().header(header::CONTENT_TYPE, content_type.as_ref());
+        if is_gzip {
+            builder = builder.header(header::CONTENT_ENCODING, "gzip");
+        }
+        if vary_encoding {
+            builder = builder.header(header::VARY, "Accept-Encoding");
+        }
+        let mut response = builder.body(axum::body::Body::from(body_bytes)).expect("valid embedded asset response");
         // Vite emits content-hashed, immutable files under assets/. The HTML
         // entry point must always revalidate so binary upgrades take effect;
         // other files (favicon, fonts) keep browser heuristic caching, which
@@ -548,7 +598,7 @@ fn add_mq_routes(router: Router<Arc<WebState>>) -> Router<Arc<WebState>> {
     router
 }
 
-fn main() -> ExitCode {
+pub fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if help_requested(&args) {
         print!("{HELP_TEXT}");
@@ -588,10 +638,22 @@ async fn serve() -> Result<(), String> {
 
     let app_state = {
         let db_path = data_dir.join("dbx.db");
+        let cluster_env_enabled = std::env::var_os("DBX_CLUSTER_DATABASE_URL").is_some()
+            || std::env::var_os("DBX_CLUSTER_DATABASE_URL_FILE").is_some()
+            || std::env::var_os("DBX_PG_URL").is_some()
+            || std::env::var_os("DBX_PG_URL_FILE").is_some();
+        let allow_ephemeral_key = std::env::var("DBX_CLUSTER_ALLOW_EPHEMERAL_SECRET_KEY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let secret_policy = if cluster_env_enabled && !allow_ephemeral_key {
+            SecretKeyPolicy::ExternalOnly
+        } else {
+            SecretKeyPolicy::ManagedDataDir
+        };
         let storage = Storage::open_unmigrated(&db_path)
             .await
             .expect("Failed to open storage")
-            .with_secret_key_policy(SecretKeyPolicy::ManagedDataDir);
+            .with_secret_key_policy(secret_policy);
 
         // Initialize core dialect registry and load external plugin dialects
         register_core_dialects();
@@ -624,10 +686,24 @@ async fn serve() -> Result<(), String> {
 
     app_state.set_honor_fixed_ssh_local_ports(true);
 
-    // Password hash: env var takes priority, then database
-    let password_disabled = std::env::var("DBX_DISABLE_PASSWORD")
-        .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false);
+    let team_mode = team::team_mode_from_env();
+    if team_mode {
+        let team_runtime = team::initialize_team_runtime(&data_dir)
+            .await
+            .map_err(|e| format!("Failed to initialize team mode: {e}"))?;
+        app_state.set_team_runtime(team_runtime);
+        log::info!("Team multi-user management and unified execution audit gateway enabled");
+    }
+
+    // Password hash: env var takes priority, then database.
+    // Team mode strictly forbids passwordless bypass.
+    let password_disabled = if team_mode {
+        false
+    } else {
+        std::env::var("DBX_DISABLE_PASSWORD")
+            .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false)
+    };
     let password_viewer_enabled =
         password_viewer_enabled_from_env(std::env::var("DBX_DISABLE_PASSWORD_VIEWER").ok().as_deref());
 
@@ -657,7 +733,13 @@ async fn serve() -> Result<(), String> {
     let demo_mode = demo::demo_mode_from_env();
 
     let migration_ready = storage_migration_ready(&app_state).await;
-    let web_mcp = Arc::new(if migration_ready {
+    let web_mcp = Arc::new(if let Some(team) = app_state.team_runtime().cloned() {
+        if migration_ready {
+            WebMcpRuntime::load_team(&app_state.storage, team).await.map_err(web_mcp_startup_error)?
+        } else {
+            WebMcpRuntime::disabled_team(team)
+        }
+    } else if migration_ready {
         WebMcpRuntime::load(&app_state.storage, !password_disabled && password_hash.is_some())
             .await
             .map_err(web_mcp_startup_error)?
@@ -692,6 +774,12 @@ async fn serve() -> Result<(), String> {
         web_mcp,
     });
 
+    team::cluster_web::bootstrap_cluster_state(&web_state)
+        .await
+        .map_err(|e| format!("Failed to bootstrap cluster state: {e}"))?;
+    let cluster_stop = tokio_util::sync::CancellationToken::new();
+    team::cluster_web::start_cluster_subscriber(web_state.clone(), cluster_stop.clone());
+
     ssh_prompt::install_web_ssh_prompt_bridge(web_state.ssh_prompts.clone());
     routes::sql_file::start_sql_file_cleanup(&web_state);
     routes::connection::start_connection_idle_sweeper(&web_state);
@@ -706,6 +794,8 @@ async fn serve() -> Result<(), String> {
 
     // API routes
     let api = Router::new()
+        .route("/healthz", get(team::cluster_web::healthz))
+        .route("/readyz", get(team::cluster_web::readyz))
         .route("/migration/status", get(routes::migration::status))
         .route("/migration/start", post(routes::migration::start))
         .route("/migration/retry", post(routes::migration::retry))
@@ -1676,8 +1766,9 @@ async fn serve() -> Result<(), String> {
         api.route("/query/build-duckdb-attach-database-sql", post(routes::query::build_duckdb_attach_database_sql));
 
     let server_shutdown = tokio_util::sync::CancellationToken::new();
-    let api = add_mq_routes(api);
-    let api = if !password_disabled
+    let api = team::add_team_routes(add_mq_routes(api));
+    let api = if !team_mode
+        && !password_disabled
         && !demo_mode
         && std::env::var("DBX_KYLIN_DESKTOP").as_deref() == Ok("1")
         && std::env::var("DBX_BIND_ADDR").as_deref() == Ok("127.0.0.1")
@@ -1688,6 +1779,7 @@ async fn serve() -> Result<(), String> {
         api
     };
     let api = api
+        .layer(middleware::from_fn_with_state(web_state.clone(), team::cluster_web::cluster_storage_sync_middleware))
         .layer(middleware::from_fn_with_state(web_state.clone(), migration_gate))
         .layer(middleware::from_fn_with_state(web_state.clone(), demo::demo_mode_gate))
         .layer(middleware::from_fn_with_state(web_state.clone(), auth::auth_middleware))
@@ -1695,6 +1787,8 @@ async fn serve() -> Result<(), String> {
 
     // Build app
     let mut app = Router::new()
+        .route("/healthz", get(team::cluster_web::healthz).with_state(web_state.clone()))
+        .route("/readyz", get(team::cluster_web::readyz).with_state(web_state.clone()))
         .nest("/api", api)
         .layer(DefaultBodyLimit::max(web_body_limit_bytes()))
         .layer(CompressionLayer::new().compress_when(web_compression_predicate()))
@@ -1703,12 +1797,26 @@ async fn serve() -> Result<(), String> {
     let mcp_router = web_mcp_router(&web_state).map_err(web_mcp_startup_error)?;
     app = app.merge(
         mcp_router
+            .layer(middleware::from_fn_with_state(
+                web_state.clone(),
+                team::cluster_web::cluster_storage_sync_middleware,
+            ))
             .layer(middleware::from_fn_with_state(web_state.clone(), web_mcp_demo_gate))
             .layer(middleware::from_fn_with_state(web_state.clone(), migration_gate)),
     );
     tracing::info!("DBX Web MCP endpoint is available at /mcp when enabled");
 
-    let static_dir = std::env::var_os("DBX_STATIC_DIR").map(std::path::PathBuf::from);
+    let static_dir = std::env::var_os("DBX_STATIC_DIR").map(std::path::PathBuf::from).filter(|dir| {
+        #[cfg(feature = "embed-static")]
+        {
+            dir.join("index.html").is_file()
+        }
+        #[cfg(not(feature = "embed-static"))]
+        {
+            let _ = dir;
+            true
+        }
+    });
     // DBX_STATIC_DIR always wins (frontend development); otherwise serve the
     // assets embedded into the binary when the embed-static feature is enabled.
     let static_source = {
@@ -1769,7 +1877,23 @@ async fn serve() -> Result<(), String> {
 
     let listener = tokio::net::TcpListener::bind(addr).await.expect("Failed to bind address");
     let shutdown_state = web_state.app.clone();
+    let drain_web_state = web_state.clone();
+    let cluster_for_shutdown = web_state.team_cluster();
+    let default_shutdown_secs: u64 = if team_mode { 30 } else { 5 };
+    let shutdown_timeout_secs: u64 = std::env::var("DBX_SHUTDOWN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| (1..=300).contains(&s))
+        .unwrap_or(default_shutdown_secs);
+    let default_drain_delay_ms: u64 = if cluster_for_shutdown.is_some() { 2000 } else { 0 };
+    let drain_delay_ms: u64 = std::env::var("DBX_READINESS_DRAIN_DELAY_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms <= 30_000)
+        .unwrap_or(default_drain_delay_ms);
+
     let server_shutdown_trigger = server_shutdown.clone();
+    let cluster_stop_trigger = cluster_stop.clone();
     tokio::spawn(async move {
         #[cfg(unix)]
         {
@@ -1809,7 +1933,15 @@ async fn serve() -> Result<(), String> {
                 tracing::info!("Shutdown signal received (Ctrl+C)");
             }
         }
+        team::cluster_web::mark_server_draining(&drain_web_state);
+        if drain_delay_ms > 0 {
+            tracing::info!(
+                "Readiness probe switched to 503 draining; waiting {drain_delay_ms}ms for endpoint propagation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(drain_delay_ms)).await;
+        }
         backup_stop.cancel();
+        cluster_stop_trigger.cancel();
         server_shutdown_trigger.cancel();
     });
 
@@ -1818,7 +1950,7 @@ async fn serve() -> Result<(), String> {
         shutdown_wait.cancelled().await;
     });
 
-    // If graceful shutdown of HTTP connections takes longer than 5 seconds, abort to ensure prompt termination on Ctrl+C.
+    // Drain in-flight HTTP/SQL requests within `shutdown_timeout_secs`.
     // Non-zero exit codes keep systemd's Restart=on-failure meaningful: a serve error or an
     // undrained backup worker must not look like a clean stop.
     let mut exit_code = 0i32;
@@ -1831,14 +1963,18 @@ async fn serve() -> Result<(), String> {
         }
         _ = async {
             server_shutdown.cancelled().await;
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(shutdown_timeout_secs)).await;
         } => {
-            tracing::warn!("Graceful HTTP shutdown timed out after 5s; proceeding with teardown");
+            tracing::warn!("Graceful HTTP shutdown timed out after {shutdown_timeout_secs}s; proceeding with teardown");
         }
     }
-    if tokio::time::timeout(std::time::Duration::from_secs(5), backup_worker).await.is_err() {
-        tracing::warn!("Scheduled backup worker did not drain within 5s; exiting with failure status");
+    if tokio::time::timeout(std::time::Duration::from_secs(shutdown_timeout_secs.min(15)), backup_worker).await.is_err()
+    {
+        tracing::warn!("Scheduled backup worker did not drain within timeout; exiting with failure status");
         exit_code = 1;
+    }
+    if let Some(cluster) = cluster_for_shutdown {
+        let _ = cluster.unregister_pod().await;
     }
     shutdown_state.shutdown(std::time::Duration::from_secs(3)).await;
     std::process::exit(exit_code);

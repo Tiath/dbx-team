@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 use crate::connection::{AppState, PoolKind};
 use crate::db::agent_driver::AgentCapability;
 use crate::db::mongo_driver::{
@@ -108,17 +109,32 @@ pub async fn ensure_collection_exists_for_query(
 }
 
 pub async fn mongo_create_database_core(state: &AppState, connection_id: &str, database: &str) -> Result<(), String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => mongo_driver::create_database(client, database).await,
-        PoolKind::Agent(client) => {
-            let database = mongo_driver::validate_create_database_name(database)?;
-            let command = mongodb::bson::doc! { "create": mongo_driver::CREATE_DATABASE_PLACEHOLDER_COLLECTION };
-            agent_run_command_document(client, database, command, "create database").await.map(|_| ())
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Ddl, "MONGO:CREATE_DB"),
+        &format!("use {database}; db.createCollection('_init')"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => mongo_driver::create_database(client, database).await,
+            PoolKind::Agent(client) => {
+                let database = mongo_driver::validate_create_database_name(database)?;
+                let command = mongodb::bson::doc! { "create": mongo_driver::CREATE_DATABASE_PLACEHOLDER_COLLECTION };
+                agent_run_command_document(client, database, command, "create database").await.map(|_| ())
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (None, None));
+    res
 }
 
 pub async fn mongo_create_collection_core(
@@ -127,39 +143,70 @@ pub async fn mongo_create_collection_core(
     database: &str,
     collection: &str,
 ) -> Result<(), String> {
-    mongo_driver::validate_mongo_namespace_name(database, "Database")?;
-    mongo_driver::validate_mongo_namespace_name(collection, "Collection")?;
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => mongo_driver::create_collection(client, database, collection).await,
-        PoolKind::Agent(client) => {
-            let command = mongodb::bson::doc! { "create": collection };
-            agent_run_command_document(client, database, command, "create collection").await.map(|_| ())
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Ddl, "MONGO:CREATE_COLLECTION"),
+        &format!("db.createCollection('{collection}')"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        mongo_driver::validate_mongo_namespace_name(database, "Database")?;
+        mongo_driver::validate_mongo_namespace_name(collection, "Collection")?;
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => mongo_driver::create_collection(client, database, collection).await,
+            PoolKind::Agent(client) => {
+                let command = mongodb::bson::doc! { "create": collection };
+                agent_run_command_document(client, database, command, "create collection").await.map(|_| ())
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (None, None));
+    res
 }
 
 pub async fn mongo_drop_database_core(state: &AppState, connection_id: &str, database: &str) -> Result<(), String> {
-    mongo_driver::validate_mongo_namespace_name(database, "Database")?;
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => mongo_driver::drop_database(client, database).await,
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            if !client.supports_capability(AgentCapability::MongoDropDatabase) {
-                return Err(
-                    "MongoDB Legacy Agent does not support drop database; upgrade or reinstall the MongoDB Legacy driver"
-                        .to_string(),
-                );
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Ddl, "MONGO:DROP_DB"),
+        "db.dropDatabase()",
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        mongo_driver::validate_mongo_namespace_name(database, "Database")?;
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => mongo_driver::drop_database(client, database).await,
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                if !client.supports_capability(AgentCapability::MongoDropDatabase) {
+                    return Err(
+                        "MongoDB Legacy Agent does not support drop database; upgrade or reinstall the MongoDB Legacy driver"
+                            .to_string(),
+                    );
+                }
+                let _: serde_json::Value =
+                    client.mongo_drop_database(serde_json::json!({ "database": database })).await?;
+                Ok(())
             }
-            let _: serde_json::Value = client.mongo_drop_database(serde_json::json!({ "database": database })).await?;
-            Ok(())
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (None, None));
+    res
 }
 
 pub async fn mongo_drop_collection_core(
@@ -168,24 +215,39 @@ pub async fn mongo_drop_collection_core(
     database: &str,
     collection: &str,
 ) -> Result<(), String> {
-    mongo_driver::validate_mongo_namespace_name(database, "Database")?;
-    mongo_driver::validate_mongo_namespace_name(collection, "Collection")?;
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => mongo_driver::drop_collection(client, database, collection).await,
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            let _: serde_json::Value = client
-                .mongo_drop_collection(serde_json::json!({
-                    "database": database,
-                    "collection": collection,
-                }))
-                .await?;
-            Ok(())
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Ddl, "MONGO:DROP_COLLECTION"),
+        &format!("db.{collection}.drop()"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        mongo_driver::validate_mongo_namespace_name(database, "Database")?;
+        mongo_driver::validate_mongo_namespace_name(collection, "Collection")?;
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => mongo_driver::drop_collection(client, database, collection).await,
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                let _: serde_json::Value = client
+                    .mongo_drop_collection(serde_json::json!({
+                        "database": database,
+                        "collection": collection,
+                    }))
+                    .await?;
+                Ok(())
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (None, None));
+    res
 }
 
 pub async fn mongo_rename_collection_core(
@@ -195,29 +257,44 @@ pub async fn mongo_rename_collection_core(
     collection: &str,
     new_name: &str,
 ) -> Result<(), String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => mongo_driver::rename_collection(client, database, collection, new_name).await,
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            if !client.supports_capability(AgentCapability::MongoRenameCollection) {
-                return Err(
-                    "MongoDB Legacy Agent does not support renameCollection; upgrade or reinstall the MongoDB Legacy driver"
-                        .to_string(),
-                );
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Ddl, "MONGO:RENAME_COLLECTION"),
+        &format!("db.{collection}.renameCollection('{new_name}')"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => mongo_driver::rename_collection(client, database, collection, new_name).await,
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                if !client.supports_capability(AgentCapability::MongoRenameCollection) {
+                    return Err(
+                        "MongoDB Legacy Agent does not support renameCollection; upgrade or reinstall the MongoDB Legacy driver"
+                            .to_string(),
+                    );
+                }
+                let _: serde_json::Value = client
+                    .mongo_rename_collection(serde_json::json!({
+                        "database": database,
+                        "collection": collection,
+                        "new_name": new_name,
+                    }))
+                    .await?;
+                Ok(())
             }
-            let _: serde_json::Value = client
-                .mongo_rename_collection(serde_json::json!({
-                    "database": database,
-                    "collection": collection,
-                    "new_name": new_name,
-                }))
-                .await?;
-            Ok(())
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (None, None));
+    res
 }
 
 pub async fn mongo_clone_collection_core(
@@ -227,31 +304,46 @@ pub async fn mongo_clone_collection_core(
     source_collection: &str,
     target_collection: &str,
 ) -> Result<MongoCloneCollectionResult, String> {
-    mongo_driver::validate_clone_collection_names(database, source_collection, target_collection)?;
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::clone_collection(client, database, source_collection, target_collection).await
-        }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            if !client.supports_capability(AgentCapability::MongoCloneCollection) {
-                return Err(
-                    "MongoDB Legacy Agent does not support clone collection; upgrade or reinstall the MongoDB Legacy driver"
-                        .to_string(),
-                );
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Ddl, "MONGO:CLONE_COLLECTION"),
+        &format!("db.{source_collection}.cloneTo('{target_collection}')"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        mongo_driver::validate_clone_collection_names(database, source_collection, target_collection)?;
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::clone_collection(client, database, source_collection, target_collection).await
             }
-            client
-                .mongo_clone_collection(serde_json::json!({
-                    "database": database,
-                    "source_collection": source_collection,
-                    "target_collection": target_collection,
-                }))
-                .await
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                if !client.supports_capability(AgentCapability::MongoCloneCollection) {
+                    return Err(
+                        "MongoDB Legacy Agent does not support clone collection; upgrade or reinstall the MongoDB Legacy driver"
+                            .to_string(),
+                    );
+                }
+                client
+                    .mongo_clone_collection(serde_json::json!({
+                        "database": database,
+                        "source_collection": source_collection,
+                        "target_collection": target_collection,
+                    }))
+                    .await
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (None, None));
+    res
 }
 
 pub async fn mongo_server_version_core(
@@ -303,13 +395,60 @@ pub async fn mongo_run_command_core(
     database: &str,
     command_json: &str,
 ) -> Result<MongoDocumentResult, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    mongo_run_command_with_existing_pool(&pool, database, command_json).await
+    let ticket = crate::team::team_begin_mongo_run_command(state, connection_id, database, command_json).await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        mongo_run_command_with_existing_pool(&pool, database, command_json).await
+    }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |r| (None, Some(r.documents.len() as u64)));
+    res
 }
 
 pub async fn mongo_show_databases_core(state: &AppState, connection_id: &str) -> Result<MongoDocumentResult, String> {
-    mongo_run_command_core(state, connection_id, MONGO_SHOW_DATABASES_DATABASE, MONGO_SHOW_DATABASES_COMMAND_JSON).await
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        None,
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "MONGO:SHOW_DBS"),
+        "show dbs",
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        let mut doc_res = mongo_run_command_with_existing_pool(
+            &pool,
+            MONGO_SHOW_DATABASES_DATABASE,
+            MONGO_SHOW_DATABASES_COMMAND_JSON,
+        )
+        .await?;
+        if let (Some(team), Some(principal)) = (state.team_runtime(), crate::team::current_principal()) {
+            if !principal.is_system && principal.role != crate::team::TeamRole::Admin {
+                let base_id = crate::team::base_connection_id(connection_id);
+                let access = team.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+                if !access.all_databases {
+                    for doc in &mut doc_res.documents {
+                        if let Some(arr) = doc.get_mut("databases").and_then(serde_json::Value::as_array_mut) {
+                            arr.retain(|entry| {
+                                entry
+                                    .get("name")
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_some_and(|n| access.allows_listed_database(n))
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(doc_res)
+    }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |r| (None, Some(r.documents.len() as u64)));
+    res
 }
 
 pub async fn mongo_collection_stats_core(
@@ -319,6 +458,16 @@ pub async fn mongo_collection_stats_core(
     collection: &str,
     scale: Option<serde_json::Number>,
 ) -> Result<MongoCollectionStatsResult, String> {
+    let _ = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "MONGO:COLL_STATS"),
+        &format!("db.{collection}.stats()"),
+        "mongo",
+        "system_metadata",
+    )
+    .await?;
     ensure_document_pool(state, connection_id).await?;
     let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
     match &pool {
@@ -381,40 +530,55 @@ async fn mongo_find_documents_without_total_core(
     sort: Option<&str>,
     collation: Option<&str>,
 ) -> Result<MongoDocumentResult, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    let result = match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::find_documents_without_total(
-                client, database, collection, skip, limit, filter, projection, sort, collation,
-            )
-            .await
-        }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            let mut params = serde_json::json!({
-                "database": database,
-                "collection": collection,
-                "skip": skip,
-                "limit": limit,
-                "filter": filter,
-                "sort": sort,
-            });
-            if let Some(projection) = projection {
-                params["projection"] = serde_json::json!(projection);
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "MONGO:FIND"),
+        &format!("db.{collection}.find({}).skip({skip}).limit({limit})", filter.unwrap_or("{}")),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        let result = match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::find_documents_without_total(
+                    client, database, collection, skip, limit, filter, projection, sort, collation,
+                )
+                .await
             }
-            if let Some(collation) = collation {
-                params["collation"] = serde_json::json!(collation);
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                let mut params = serde_json::json!({
+                    "database": database,
+                    "collection": collection,
+                    "skip": skip,
+                    "limit": limit,
+                    "filter": filter,
+                    "sort": sort,
+                });
+                if let Some(projection) = projection {
+                    params["projection"] = serde_json::json!(projection);
+                }
+                if let Some(collation) = collation {
+                    params["collation"] = serde_json::json!(collation);
+                }
+                client.mongo_find_documents(params).await
             }
-            client.mongo_find_documents(params).await
-        }
-        _ => Err("Not a MongoDB connection".to_string()),
-    }?;
+            _ => Err("Not a MongoDB connection".to_string()),
+        }?;
 
-    if result.documents.is_empty() {
-        ensure_collection_exists_for_query(state, connection_id, database, collection).await?;
+        if result.documents.is_empty() {
+            ensure_collection_exists_for_query(state, connection_id, database, collection).await?;
+        }
+        Ok(result)
     }
-    Ok(result)
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |r| (None, Some(r.documents.len() as u64)));
+    res
 }
 
 pub async fn mongo_find_one_core(
@@ -426,31 +590,46 @@ pub async fn mongo_find_one_core(
     projection: Option<&str>,
     options: Option<&str>,
 ) -> Result<MongoDocumentResult, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    let result = match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::find_one(client, database, collection, filter, projection, options).await
-        }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            client
-                .mongo_find_one(serde_json::json!({
-                    "database": database,
-                    "collection": collection,
-                    "filter": filter,
-                    "projection": projection,
-                    "options": options,
-                }))
-                .await
-        }
-        _ => Err("Not a MongoDB connection".to_string()),
-    }?;
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "MONGO:FIND_ONE"),
+        &format!("db.{collection}.findOne({})", filter.unwrap_or("{}")),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        let result = match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::find_one(client, database, collection, filter, projection, options).await
+            }
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                client
+                    .mongo_find_one(serde_json::json!({
+                        "database": database,
+                        "collection": collection,
+                        "filter": filter,
+                        "projection": projection,
+                        "options": options,
+                    }))
+                    .await
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
+        }?;
 
-    if result.documents.is_empty() {
-        ensure_collection_exists_for_query(state, connection_id, database, collection).await?;
+        if result.documents.is_empty() {
+            ensure_collection_exists_for_query(state, connection_id, database, collection).await?;
+        }
+        Ok(result)
     }
-    Ok(result)
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |r| (None, Some(r.documents.len() as u64)));
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -467,33 +646,48 @@ pub async fn mongo_explain_find_core(
     collation: Option<&str>,
     verbosity: &str,
 ) -> Result<serde_json::Value, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::explain_find(
-                client, database, collection, skip, limit, filter, projection, sort, collation, verbosity,
-            )
-            .await
-        }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            client
-                .mongo_explain_find(serde_json::json!({
-                    "database": database,
-                    "collection": collection,
-                    "skip": skip,
-                    "limit": limit,
-                    "filter": filter,
-                    "projection": projection,
-                    "sort": sort,
-                    "collation": collation,
-                    "verbosity": verbosity,
-                }))
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "MONGO:EXPLAIN"),
+        &format!("db.{collection}.explain('{verbosity}').find({})", filter.unwrap_or("{}")),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::explain_find(
+                    client, database, collection, skip, limit, filter, projection, sort, collation, verbosity,
+                )
                 .await
+            }
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                client
+                    .mongo_explain_find(serde_json::json!({
+                        "database": database,
+                        "collection": collection,
+                        "skip": skip,
+                        "limit": limit,
+                        "filter": filter,
+                        "projection": projection,
+                        "sort": sort,
+                        "collation": collation,
+                        "verbosity": verbosity,
+                    }))
+                    .await
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (None, Some(1)));
+    res
 }
 
 pub async fn mongo_count_documents_core(
@@ -504,45 +698,60 @@ pub async fn mongo_count_documents_core(
     filter: Option<&str>,
     mode: Option<&str>,
 ) -> Result<u64, String> {
-    let accurate = mode != Some("legacy");
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    let total = match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::count_documents(client, database, collection, filter, accurate).await
-        }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            let params = serde_json::json!({
-                "database": database,
-                "collection": collection,
-                "filter": filter,
-                "accurate": accurate,
-            });
-            match client.mongo_count_documents(params.clone()).await {
-                Ok(total) => Ok(total),
-                Err(error) if is_unknown_agent_method_error(&error, "count_documents") => {
-                    let result: MongoDocumentResult = client
-                        .mongo_find_documents(serde_json::json!({
-                            "database": database,
-                            "collection": collection,
-                            "skip": 0,
-                            "limit": 1,
-                            "filter": filter,
-                        }))
-                        .await?;
-                    Ok(result.total)
-                }
-                Err(error) => Err(error),
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "MONGO:COUNT"),
+        &format!("db.{collection}.countDocuments({})", filter.unwrap_or("{}")),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        let accurate = mode != Some("legacy");
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        let total = match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::count_documents(client, database, collection, filter, accurate).await
             }
-        }
-        _ => Err("Not a MongoDB connection".to_string()),
-    }?;
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                let params = serde_json::json!({
+                    "database": database,
+                    "collection": collection,
+                    "filter": filter,
+                    "accurate": accurate,
+                });
+                match client.mongo_count_documents(params.clone()).await {
+                    Ok(total) => Ok(total),
+                    Err(error) if is_unknown_agent_method_error(&error, "count_documents") => {
+                        let result: MongoDocumentResult = client
+                            .mongo_find_documents(serde_json::json!({
+                                "database": database,
+                                "collection": collection,
+                                "skip": 0,
+                                "limit": 1,
+                                "filter": filter,
+                            }))
+                            .await?;
+                        Ok(result.total)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
+        }?;
 
-    if total == 0 {
-        ensure_collection_exists_for_query(state, connection_id, database, collection).await?;
+        if total == 0 {
+            ensure_collection_exists_for_query(state, connection_id, database, collection).await?;
+        }
+        Ok(total)
     }
-    Ok(total)
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (None, Some(1)));
+    res
 }
 
 /// Read MongoDB documents as relaxed Extended JSON for MongoDB transfer paths.
@@ -558,43 +767,58 @@ pub async fn mongo_find_documents_extended_json_core(
     projection: Option<&str>,
     sort: Option<&str>,
 ) -> Result<MongoDocumentResult, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    let result = match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::find_documents_extended_json(
-                client, database, collection, skip, limit, filter, projection, sort, None,
-            )
-            .await
-        }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            let mut params = serde_json::json!({
-                "database": database,
-                "collection": collection,
-                "skip": skip,
-                "limit": limit,
-                "filter": filter,
-                "sort": sort,
-            });
-            if let Some(projection) = projection {
-                params["projection"] = serde_json::json!(projection);
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "MONGO:FIND"),
+        &format!("db.{collection}.find({}).skip({skip}).limit({limit})", filter.unwrap_or("{}")),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        let result = match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::find_documents_extended_json(
+                    client, database, collection, skip, limit, filter, projection, sort, None,
+                )
+                .await
             }
-            match client.mongo_find_documents_extended_json(params.clone()).await {
-                Ok(result) => Ok(result),
-                Err(error) if is_unknown_agent_method_error(&error, "find_documents_extended_json") => {
-                    client.mongo_find_documents(params).await
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                let mut params = serde_json::json!({
+                    "database": database,
+                    "collection": collection,
+                    "skip": skip,
+                    "limit": limit,
+                    "filter": filter,
+                    "sort": sort,
+                });
+                if let Some(projection) = projection {
+                    params["projection"] = serde_json::json!(projection);
                 }
-                Err(error) => Err(error),
+                match client.mongo_find_documents_extended_json(params.clone()).await {
+                    Ok(result) => Ok(result),
+                    Err(error) if is_unknown_agent_method_error(&error, "find_documents_extended_json") => {
+                        client.mongo_find_documents(params).await
+                    }
+                    Err(error) => Err(error),
+                }
             }
-        }
-        _ => Err("Not a MongoDB connection".to_string()),
-    }?;
+            _ => Err("Not a MongoDB connection".to_string()),
+        }?;
 
-    if result.documents.is_empty() {
-        ensure_collection_exists_for_query(state, connection_id, database, collection).await?;
+        if result.documents.is_empty() {
+            ensure_collection_exists_for_query(state, connection_id, database, collection).await?;
+        }
+        Ok(result)
     }
-    Ok(result)
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |r| (None, Some(r.documents.len() as u64)));
+    res
 }
 
 pub(crate) fn is_unknown_agent_method_error(error: &str, method: &str) -> bool {
@@ -618,37 +842,45 @@ pub async fn mongo_aggregate_documents_core(
     max_rows: Option<usize>,
     options_json: Option<&str>,
 ) -> Result<MongoDocumentResult, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    let result = match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::aggregate_documents(client, database, collection, pipeline_json, max_rows, options_json).await
-        }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            let params = serde_json::json!({
-                "database": database,
-                "collection": collection,
-                "pipeline": pipeline_json,
-                "limit": max_rows.unwrap_or(100),
-                "options": options_json,
-            });
-            match client.mongo_aggregate_documents(params).await {
-                Ok(result) => Ok(result),
-                Err(error) if is_unknown_agent_method_error(&error, "aggregate_documents") => Err(
-                    "MongoDB Legacy Agent does not support aggregate; upgrade or reinstall the MongoDB Legacy driver"
-                        .to_string(),
-                ),
-                Err(error) => Err(error),
+    let ticket =
+        crate::team::team_begin_mongo_aggregate(state, connection_id, database, collection, pipeline_json).await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        let result = match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::aggregate_documents(client, database, collection, pipeline_json, max_rows, options_json)
+                    .await
             }
-        }
-        _ => Err("Not a MongoDB connection".to_string()),
-    }?;
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                let params = serde_json::json!({
+                    "database": database,
+                    "collection": collection,
+                    "pipeline": pipeline_json,
+                    "limit": max_rows.unwrap_or(100),
+                    "options": options_json,
+                });
+                match client.mongo_aggregate_documents(params).await {
+                    Ok(result) => Ok(result),
+                    Err(error) if is_unknown_agent_method_error(&error, "aggregate_documents") => Err(
+                        "MongoDB Legacy Agent does not support aggregate; upgrade or reinstall the MongoDB Legacy driver"
+                            .to_string(),
+                    ),
+                    Err(error) => Err(error),
+                }
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
+        }?;
 
-    if result.documents.is_empty() {
-        ensure_collection_exists_for_query(state, connection_id, database, collection).await?;
+        if result.documents.is_empty() {
+            ensure_collection_exists_for_query(state, connection_id, database, collection).await?;
+        }
+        Ok(result)
     }
-    Ok(result)
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |r| (None, Some(r.documents.len() as u64)));
+    res
 }
 
 pub async fn mongo_distinct_core(
@@ -659,22 +891,37 @@ pub async fn mongo_distinct_core(
     field: &str,
     filter: Option<&str>,
 ) -> Result<MongoDocumentResult, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    let result = match &pool {
-        PoolKind::MongoDb(client) => mongo_driver::distinct(client, database, collection, field, filter).await,
-        PoolKind::Agent(client) => {
-            let command = mongo_driver::distinct_command(collection, field, filter)?;
-            let response = agent_run_command_document(client, database, command, "distinct").await?;
-            mongo_driver::distinct_response_result(response)
-        }
-        _ => Err("Not a MongoDB connection".to_string()),
-    }?;
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "MONGO:DISTINCT"),
+        &format!("db.{collection}.distinct('{field}', {})", filter.unwrap_or("{}")),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        let result = match &pool {
+            PoolKind::MongoDb(client) => mongo_driver::distinct(client, database, collection, field, filter).await,
+            PoolKind::Agent(client) => {
+                let command = mongo_driver::distinct_command(collection, field, filter)?;
+                let response = agent_run_command_document(client, database, command, "distinct").await?;
+                mongo_driver::distinct_response_result(response)
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
+        }?;
 
-    if result.documents.is_empty() {
-        ensure_collection_exists_for_query(state, connection_id, database, collection).await?;
+        if result.documents.is_empty() {
+            ensure_collection_exists_for_query(state, connection_id, database, collection).await?;
+        }
+        Ok(result)
     }
-    Ok(result)
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |r| (None, Some(r.documents.len() as u64)));
+    res
 }
 
 /// Read every index of a collection with its full MongoDB option set.
@@ -722,36 +969,49 @@ pub async fn mongo_create_index_core(
     keys_json: &str,
     options_json: Option<&str>,
 ) -> Result<String, String> {
-    // The Legacy Agent receives the original JSON, so validate the shared
-    // createIndexes contract before selecting a driver implementation.
-    mongo_driver::validate_mongo_namespace_name(database, "Database")?;
-    mongo_driver::validate_mongo_namespace_name(collection, "Collection")?;
-    mongo_driver::validate_create_index_request(keys_json, options_json)?;
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::create_index(client, database, collection, keys_json, options_json).await
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Ddl, "MONGO:CREATE_INDEX"),
+        &format!("db.{collection}.createIndex({keys_json})"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        mongo_driver::validate_mongo_namespace_name(database, "Database")?;
+        mongo_driver::validate_mongo_namespace_name(collection, "Collection")?;
+        mongo_driver::validate_create_index_request(keys_json, options_json)?;
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::create_index(client, database, collection, keys_json, options_json).await
+            }
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                let result: serde_json::Value = client
+                    .mongo_create_index(serde_json::json!({
+                        "database": database,
+                        "collection": collection,
+                        "keys_json": keys_json,
+                        "options_json": options_json,
+                    }))
+                    .await?;
+                result
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| "MongoDB legacy agent returned no created index name".to_string())
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            let result: serde_json::Value = client
-                .mongo_create_index(serde_json::json!({
-                    "database": database,
-                    "collection": collection,
-                    "keys_json": keys_json,
-                    "options_json": options_json,
-                }))
-                .await?;
-            result
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .filter(|name| !name.is_empty())
-                .map(str::to_string)
-                .ok_or_else(|| "MongoDB legacy agent returned no created index name".to_string())
-        }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn mongo_create_user_core(
@@ -761,28 +1021,43 @@ pub async fn mongo_create_user_core(
     user_json: &str,
     write_concern_json: Option<&str>,
 ) -> Result<u64, String> {
-    mongo_driver::validate_mongo_namespace_name(database, "Database")?;
-    mongo_driver::validate_create_user_request(user_json, write_concern_json)?;
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::create_user(client, database, user_json, write_concern_json).await?;
-            Ok(1)
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Admin, "MONGO:CREATE_USER"),
+        &format!("db.createUser({user_json})"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        mongo_driver::validate_mongo_namespace_name(database, "Database")?;
+        mongo_driver::validate_create_user_request(user_json, write_concern_json)?;
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::create_user(client, database, user_json, write_concern_json).await?;
+                Ok(1)
+            }
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                let result: serde_json::Value = client
+                    .mongo_create_user(serde_json::json!({
+                        "database": database,
+                        "user_json": user_json,
+                        "write_concern_json": write_concern_json,
+                    }))
+                    .await?;
+                Ok(result.get("affected_rows").and_then(serde_json::Value::as_u64).unwrap_or(1))
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            let result: serde_json::Value = client
-                .mongo_create_user(serde_json::json!({
-                    "database": database,
-                    "user_json": user_json,
-                    "write_concern_json": write_concern_json,
-                }))
-                .await?;
-            Ok(result.get("affected_rows").and_then(serde_json::Value::as_u64).unwrap_or(1))
-        }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |n| (Some(*n), None));
+    res
 }
 
 pub async fn mongo_drop_indexes_core(
@@ -836,28 +1111,41 @@ async fn mongo_drop_indexes_once_core(
     indexes_json: Option<&str>,
     single: bool,
 ) -> Result<MongoDropIndexesResult, String> {
-    // Apply the same argument and default-index protection before dispatching
-    // to Native MongoDB or the Legacy Agent.
-    mongo_driver::validate_drop_indexes_request(indexes_json, single)?;
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::drop_indexes(client, database, collection, indexes_json, single).await
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Ddl, "MONGO:DROP_INDEX"),
+        &format!("db.{collection}.dropIndexes({})", indexes_json.unwrap_or("\"*\"")),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        mongo_driver::validate_drop_indexes_request(indexes_json, single)?;
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::drop_indexes(client, database, collection, indexes_json, single).await
+            }
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                client
+                    .mongo_drop_indexes(serde_json::json!({
+                        "database": database,
+                        "collection": collection,
+                        "indexes_json": indexes_json,
+                        "single": single,
+                    }))
+                    .await
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            client
-                .mongo_drop_indexes(serde_json::json!({
-                    "database": database,
-                    "collection": collection,
-                    "indexes_json": indexes_json,
-                    "single": single,
-                }))
-                .await
-        }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |r| (Some(r.affected_rows), None));
+    res
 }
 
 pub async fn mongo_insert_document_core(
@@ -877,71 +1165,80 @@ pub async fn mongo_insert_documents_core(
     collection: &str,
     docs_json: &str,
 ) -> Result<u64, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => mongo_driver::insert_documents(client, database, collection, docs_json).await,
-        PoolKind::Agent(client) => {
-            let documents: serde_json::Value =
-                serde_json::from_str(docs_json).map_err(|error| format!("Invalid JSON: {error}"))?;
-            // A single-document insert()/insertOne() rides the per-document RPC
-            // the legacy agent already serves for grid row inserts (#11656);
-            // only bulk arrays need the MongoInsertDocuments capability.
-            if let Some(document) = documents.as_object() {
-                let doc_json = serde_json::to_string(document).map_err(|error| format!("Invalid JSON: {error}"))?;
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:INSERT_MANY"),
+        &format!("db.{collection}.insertMany({docs_json})"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => mongo_driver::insert_documents(client, database, collection, docs_json).await,
+            PoolKind::Agent(client) => {
+                let documents: serde_json::Value =
+                    serde_json::from_str(docs_json).map_err(|error| format!("Invalid JSON: {error}"))?;
+                if let Some(document) = documents.as_object() {
+                    let doc_json = serde_json::to_string(document).map_err(|error| format!("Invalid JSON: {error}"))?;
+                    let mut client = client.lock().await;
+                    let result: serde_json::Value = client
+                        .mongo_insert_document(serde_json::json!({
+                            "database": database,
+                            "collection": collection,
+                            "doc_json": doc_json,
+                        }))
+                        .await?;
+                    result
+                        .get("inserted_id")
+                        .ok_or_else(|| "MongoDB Legacy Agent returned no inserted id".to_string())?;
+                    return Ok(1);
+                }
+                let documents = documents.as_array().ok_or_else(|| {
+                    "MongoDB legacy agent does not support bulk insertMany/insertOne writes; insertMany requires an array"
+                        .to_string()
+                })?;
+                if documents.iter().any(|document| !document.is_object()) {
+                    return Err("Each MongoDB insertMany document must be an object".to_string());
+                }
+                if documents.is_empty() {
+                    return Ok(0);
+                }
                 let mut client = client.lock().await;
+                if !client.supports_capability(AgentCapability::MongoInsertDocuments) {
+                    return Err(
+                        "MongoDB Legacy Agent does not support insertMany; upgrade or reinstall the MongoDB Legacy driver"
+                            .to_string(),
+                    );
+                }
                 let result: serde_json::Value = client
-                    .mongo_insert_document(serde_json::json!({
+                    .mongo_insert_documents(serde_json::json!({
                         "database": database,
                         "collection": collection,
-                        "doc_json": doc_json,
+                        "docs_json": docs_json,
                     }))
                     .await?;
-                // The single-document RPC fails the whole call on rejection and
-                // reports the resolved _id on success (see the agent's
-                // insertDocument handler).
-                result.get("inserted_id").ok_or_else(|| "MongoDB Legacy Agent returned no inserted id".to_string())?;
-                return Ok(1);
+                let outcome = mongo_driver::agent_insert_outcome(&result)?;
+                if let Some(first) = outcome.errors.first() {
+                    return Err(format!(
+                        "MongoDB Legacy Agent rejected {} of {} documents: {}",
+                        outcome.errors.len(),
+                        documents.len(),
+                        first.message
+                    ));
+                }
+                Ok(outcome.inserted)
             }
-            let documents = documents.as_array().ok_or_else(|| {
-                "MongoDB legacy agent does not support bulk insertMany/insertOne writes; insertMany requires an array"
-                    .to_string()
-            })?;
-            if documents.iter().any(|document| !document.is_object()) {
-                return Err("Each MongoDB insertMany document must be an object".to_string());
-            }
-            if documents.is_empty() {
-                return Ok(0);
-            }
-            let mut client = client.lock().await;
-            if !client.supports_capability(AgentCapability::MongoInsertDocuments) {
-                return Err(
-                    "MongoDB Legacy Agent does not support insertMany; upgrade or reinstall the MongoDB Legacy driver"
-                        .to_string(),
-                );
-            }
-            let result: serde_json::Value = client
-                .mongo_insert_documents(serde_json::json!({
-                    "database": database,
-                    "collection": collection,
-                    "docs_json": docs_json,
-                }))
-                .await?;
-            let outcome = mongo_driver::agent_insert_outcome(&result)?;
-            // The agent reports a partly applied batch as a success, so a rejected document has to
-            // fail the call here exactly like the native driver's insert_many does.
-            if let Some(first) = outcome.errors.first() {
-                return Err(format!(
-                    "MongoDB Legacy Agent rejected {} of {} documents: {}",
-                    outcome.errors.len(),
-                    documents.len(),
-                    first.message
-                ));
-            }
-            Ok(outcome.inserted)
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |n| (Some(*n), None));
+    res
 }
 
 pub async fn mongo_insert_documents_extended_json_core(
@@ -951,15 +1248,32 @@ pub async fn mongo_insert_documents_extended_json_core(
     collection: &str,
     docs_json: &str,
 ) -> Result<u64, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::insert_documents_extended_json(client, database, collection, docs_json).await
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:INSERT_MANY"),
+        &format!("db.{collection}.insertMany(len={})", docs_json.len()),
+        "mongo_import",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::insert_documents_extended_json(client, database, collection, docs_json).await
+            }
+            PoolKind::Agent(_) => {
+                Err("MongoDB legacy agent does not support bulk insertMany/insertOne writes".to_string())
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        PoolKind::Agent(_) => Err("MongoDB legacy agent does not support bulk insertMany/insertOne writes".to_string()),
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |n| (Some(*n), None));
+    res
 }
 
 pub async fn mongo_update_document_core(
@@ -984,29 +1298,53 @@ pub async fn mongo_update_documents_core(
     many: bool,
     options_json: Option<&str>,
 ) -> Result<u64, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::update_documents(client, database, collection, filter_json, update_json, many, options_json)
+    let op_name = if many { "updateMany" } else { "updateOne" };
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:UPDATE"),
+        &format!("db.{collection}.{op_name}({filter_json}, {update_json})"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::update_documents(
+                    client,
+                    database,
+                    collection,
+                    filter_json,
+                    update_json,
+                    many,
+                    options_json,
+                )
                 .await
+            }
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                let result: serde_json::Value = client
+                    .mongo_update_documents(serde_json::json!({
+                        "database": database,
+                        "collection": collection,
+                        "filter_json": filter_json,
+                        "update_json": update_json,
+                        "many": many,
+                        "options_json": options_json,
+                    }))
+                    .await?;
+                Ok(result.get("modified_count").and_then(|v| v.as_u64()).unwrap_or(0))
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            let result: serde_json::Value = client
-                .mongo_update_documents(serde_json::json!({
-                    "database": database,
-                    "collection": collection,
-                    "filter_json": filter_json,
-                    "update_json": update_json,
-                    "many": many,
-                    "options_json": options_json,
-                }))
-                .await?;
-            Ok(result.get("modified_count").and_then(|v| v.as_u64()).unwrap_or(0))
-        }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |n| (Some(*n), None));
+    res
 }
 
 pub async fn mongo_replace_document_core(
@@ -1018,34 +1356,56 @@ pub async fn mongo_replace_document_core(
     replacement_json: &str,
     options_json: Option<&str>,
 ) -> Result<u64, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::replace_document(client, database, collection, filter_json, replacement_json, options_json)
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:REPLACE_ONE"),
+        &format!("db.{collection}.replaceOne({filter_json}, {replacement_json})"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::replace_document(
+                    client,
+                    database,
+                    collection,
+                    filter_json,
+                    replacement_json,
+                    options_json,
+                )
                 .await
-        }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            if !client.supports_capability(AgentCapability::MongoReplaceDocument) {
-                return Err(
-                    "MongoDB Legacy Agent does not support replaceOne; upgrade or reinstall the MongoDB Legacy driver"
-                        .to_string(),
-                );
             }
-            let result: serde_json::Value = client
-                .mongo_replace_document(serde_json::json!({
-                    "database": database,
-                    "collection": collection,
-                    "filter_json": filter_json,
-                    "replacement_json": replacement_json,
-                    "options_json": options_json,
-                }))
-                .await?;
-            Ok(result.get("modified_count").and_then(|v| v.as_u64()).unwrap_or(0))
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                if !client.supports_capability(AgentCapability::MongoReplaceDocument) {
+                    return Err(
+                        "MongoDB Legacy Agent does not support replaceOne; upgrade or reinstall the MongoDB Legacy driver"
+                            .to_string(),
+                    );
+                }
+                let result: serde_json::Value = client
+                    .mongo_replace_document(serde_json::json!({
+                        "database": database,
+                        "collection": collection,
+                        "filter_json": filter_json,
+                        "replacement_json": replacement_json,
+                        "options_json": options_json,
+                    }))
+                    .await?;
+                Ok(result.get("modified_count").and_then(|v| v.as_u64()).unwrap_or(0))
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |n| (Some(*n), None));
+    res
 }
 
 pub async fn mongo_bulk_write_core(
@@ -1056,31 +1416,48 @@ pub async fn mongo_bulk_write_core(
     operations_json: &str,
     options_json: Option<&str>,
 ) -> Result<mongo_driver::MongoBulkWriteResult, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::bulk_write(client, database, collection, operations_json, options_json).await
-        }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            if !client.supports_capability(AgentCapability::MongoBulkWrite) {
-                return Err(
-                    "MongoDB Legacy Agent does not support bulkWrite; upgrade or reinstall the MongoDB Legacy driver"
-                        .to_string(),
-                );
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:BULK_WRITE"),
+        &format!("db.{collection}.bulkWrite({operations_json})"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::bulk_write(client, database, collection, operations_json, options_json).await
             }
-            client
-                .mongo_bulk_write(serde_json::json!({
-                    "database": database,
-                    "collection": collection,
-                    "operations_json": operations_json,
-                    "options_json": options_json,
-                }))
-                .await
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                if !client.supports_capability(AgentCapability::MongoBulkWrite) {
+                    return Err(
+                        "MongoDB Legacy Agent does not support bulkWrite; upgrade or reinstall the MongoDB Legacy driver"
+                            .to_string(),
+                    );
+                }
+                client
+                    .mongo_bulk_write(serde_json::json!({
+                        "database": database,
+                        "collection": collection,
+                        "operations_json": operations_json,
+                        "options_json": options_json,
+                    }))
+                    .await
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |r| {
+        (Some(r.inserted_count + r.modified_count + r.deleted_count + r.upserted_count), None)
+    });
+    res
 }
 
 /// One row of counts, the way the shell prints a `BulkWriteResult`.
@@ -1119,26 +1496,42 @@ pub async fn mongo_delete_documents_core(
     filter_json: &str,
     many: bool,
 ) -> Result<u64, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::delete_documents(client, database, collection, filter_json, many).await
+    let op_name = if many { "deleteMany" } else { "deleteOne" };
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:DELETE"),
+        &format!("db.{collection}.{op_name}({filter_json})"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::delete_documents(client, database, collection, filter_json, many).await
+            }
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                let result: serde_json::Value = client
+                    .mongo_delete_documents(serde_json::json!({
+                        "database": database,
+                        "collection": collection,
+                        "filter_json": filter_json,
+                        "many": many,
+                    }))
+                    .await?;
+                Ok(result.get("deleted_count").and_then(|v| v.as_u64()).unwrap_or(0))
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            let result: serde_json::Value = client
-                .mongo_delete_documents(serde_json::json!({
-                    "database": database,
-                    "collection": collection,
-                    "filter_json": filter_json,
-                    "many": many,
-                }))
-                .await?;
-            Ok(result.get("deleted_count").and_then(|v| v.as_u64()).unwrap_or(0))
-        }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |n| (Some(*n), None));
+    res
 }
 
 pub async fn mongo_find_one_and_update_core(
@@ -1150,21 +1543,36 @@ pub async fn mongo_find_one_and_update_core(
     update_json: &str,
     options_json: Option<&str>,
 ) -> Result<MongoDocumentResult, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::find_one_and_update(client, database, collection, filter_json, update_json, options_json)
-                .await
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:FIND_ONE_AND_UPDATE"),
+        &format!("db.{collection}.findOneAndUpdate({filter_json}, {update_json})"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::find_one_and_update(client, database, collection, filter_json, update_json, options_json)
+                    .await
+            }
+            PoolKind::Agent(client) => {
+                let command =
+                    mongo_driver::find_one_and_update_command(collection, filter_json, update_json, options_json)?;
+                let response = agent_run_command_document(client, database, command, "findOneAndUpdate").await?;
+                mongo_driver::find_and_modify_response_result(&response)
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        PoolKind::Agent(client) => {
-            let command =
-                mongo_driver::find_one_and_update_command(collection, filter_json, update_json, options_json)?;
-            let response = agent_run_command_document(client, database, command, "findOneAndUpdate").await?;
-            mongo_driver::find_and_modify_response_result(&response)
-        }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |r| (Some(1), Some(r.documents.len() as u64)));
+    res
 }
 
 pub async fn mongo_find_one_and_replace_core(
@@ -1176,28 +1584,47 @@ pub async fn mongo_find_one_and_replace_core(
     replacement_json: &str,
     options_json: Option<&str>,
 ) -> Result<MongoDocumentResult, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::find_one_and_replace(
-                client,
-                database,
-                collection,
-                filter_json,
-                replacement_json,
-                options_json,
-            )
-            .await
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:FIND_ONE_AND_REPLACE"),
+        &format!("db.{collection}.findOneAndReplace({filter_json}, {replacement_json})"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::find_one_and_replace(
+                    client,
+                    database,
+                    collection,
+                    filter_json,
+                    replacement_json,
+                    options_json,
+                )
+                .await
+            }
+            PoolKind::Agent(client) => {
+                let command = mongo_driver::find_one_and_replace_command(
+                    collection,
+                    filter_json,
+                    replacement_json,
+                    options_json,
+                )?;
+                let response = agent_run_command_document(client, database, command, "findOneAndReplace").await?;
+                mongo_driver::find_and_modify_response_result(&response)
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        PoolKind::Agent(client) => {
-            let command =
-                mongo_driver::find_one_and_replace_command(collection, filter_json, replacement_json, options_json)?;
-            let response = agent_run_command_document(client, database, command, "findOneAndReplace").await?;
-            mongo_driver::find_and_modify_response_result(&response)
-        }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |r| (Some(1), Some(r.documents.len() as u64)));
+    res
 }
 
 pub async fn mongo_find_one_and_delete_core(
@@ -1208,19 +1635,34 @@ pub async fn mongo_find_one_and_delete_core(
     filter_json: &str,
     options_json: Option<&str>,
 ) -> Result<MongoDocumentResult, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::find_one_and_delete(client, database, collection, filter_json, options_json).await
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:FIND_ONE_AND_DELETE"),
+        &format!("db.{collection}.findOneAndDelete({filter_json})"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::find_one_and_delete(client, database, collection, filter_json, options_json).await
+            }
+            PoolKind::Agent(client) => {
+                let command = mongo_driver::find_one_and_delete_command(collection, filter_json, options_json)?;
+                let response = agent_run_command_document(client, database, command, "findOneAndDelete").await?;
+                mongo_driver::find_and_modify_response_result(&response)
+            }
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        PoolKind::Agent(client) => {
-            let command = mongo_driver::find_one_and_delete_command(collection, filter_json, options_json)?;
-            let response = agent_run_command_document(client, database, command, "findOneAndDelete").await?;
-            mongo_driver::find_and_modify_response_result(&response)
-        }
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |r| (Some(1), Some(r.documents.len() as u64)));
+    res
 }
 
 pub async fn execute_mongo_command_core(
@@ -1245,8 +1687,24 @@ pub async fn execute_mongo_command_core(
             mongo_show_databases_query_result(result.documents, max_rows)
         }
         MongoCommand::ShowCollections => {
-            let collections = mongo_list_collections_core(state, connection_id, database).await?;
-            Ok(mongo_show_collections_query_result(collections, max_rows))
+            let ticket = crate::team::team_begin_mongo(
+                state,
+                connection_id,
+                Some(database),
+                crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "MONGO:SHOW_COLLECTIONS"),
+                "show collections",
+                "mongo",
+                "user",
+            )
+            .await?;
+            let res = crate::team::with_system_principal(
+                "mongo_show_collections",
+                mongo_list_collections_core(state, connection_id, database),
+            )
+            .await
+            .map(|collections| mongo_show_collections_query_result(collections, max_rows));
+            crate::team::team_finish_result(state, ticket, &res, false, |r| (None, Some(r.rows.len() as u64)));
+            res
         }
         MongoCommand::RunCommand { command_json } => {
             let result = mongo_run_command_core(state, connection_id, database, command_json).await?;

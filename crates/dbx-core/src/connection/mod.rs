@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 pub mod connection_secrets;
 pub mod driver_runtime;
 pub mod jdbc;
@@ -681,6 +682,7 @@ pub struct AppState {
     connection_idle_closed: tokio::sync::broadcast::Sender<ConnectionIdleClosedEvent>,
     mongo_oidc_browser_opener: std::sync::RwLock<Option<MongoOidcBrowserOpener>>,
     salesforce_browser_opener: std::sync::RwLock<Option<SfBrowserOpener>>,
+    team_runtime: std::sync::OnceLock<Arc<crate::team::TeamRuntime>>,
     #[cfg(feature = "mq-admin")]
     pub mq_registry: crate::mq::MqAdminRegistry,
 }
@@ -2413,9 +2415,18 @@ impl AppState {
             connection_idle_closed: tokio::sync::broadcast::Sender::new(64),
             mongo_oidc_browser_opener: std::sync::RwLock::new(None),
             salesforce_browser_opener: std::sync::RwLock::new(None),
+            team_runtime: std::sync::OnceLock::new(),
             #[cfg(feature = "mq-admin")]
             mq_registry: crate::mq::MqAdminRegistry::new(),
         }
+    }
+
+    pub fn set_team_runtime(&self, runtime: Arc<crate::team::TeamRuntime>) {
+        let _ = self.team_runtime.set(runtime);
+    }
+
+    pub fn team_runtime(&self) -> Option<&Arc<crate::team::TeamRuntime>> {
+        self.team_runtime.get()
     }
 
     pub fn set_mongo_oidc_browser_opener(&self, opener: MongoOidcBrowserOpener) {
@@ -3973,6 +3984,9 @@ impl AppState {
             let configs = self.configs.read().await;
             configs.get(connection_id).ok_or("Connection config not found")?.clone()
         };
+        if let Some(team) = self.team_runtime() {
+            team.check_connection_pool_access(connection_id, Some(&config), database)?;
+        }
         let observation_started = Instant::now();
         self.validate_connection_runtime_options(&config)?;
         let validate_existing_pool = should_validate_existing_pool_before_reuse(config.db_type);

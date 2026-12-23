@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -38,7 +39,11 @@ pub struct BackupService {
 impl BackupService {
     /// Web callers must supply a server-owned root, never one from the request.
     pub fn new(state: Arc<AppState>, data_dir: &Path, root: Option<PathBuf>) -> Self {
-        Self { state, store: BackupStore::new(data_dir), root }
+        let store = match state.team_runtime().and_then(|t| t.cluster.as_ref()) {
+            Some(cluster) => BackupStore::with_cluster_pg(data_dir, cluster.pg.clone()),
+            None => BackupStore::new(data_dir),
+        };
+        Self { state, store, root }
     }
 
     pub fn start(&self, stop: CancellationToken) -> tokio::task::JoinHandle<()> {
@@ -48,7 +53,10 @@ impl BackupService {
     /// Draining finishes the active job before releasing leadership; stopping cancels it.
     pub fn start_with_drain(&self, stop: CancellationToken, drain: CancellationToken) -> tokio::task::JoinHandle<()> {
         let service = self.clone();
-        tokio::spawn(async move { service.serve(stop, drain).await })
+        tokio::spawn(crate::team::with_system_principal(
+            "scheduled_backup",
+            async move { service.serve(stop, drain).await },
+        ))
     }
 
     pub async fn command(&self, command: BackupCommand) -> Result<Value, String> {
@@ -205,7 +213,25 @@ impl BackupService {
         let run =
             snapshot.runs.iter().find(|r| r.id == id && r.status == "success").ok_or("Completed backup not found")?;
         let file = run.files.get(index).ok_or("Backup file not found")?;
-        self.checked_file(run, Path::new(&file.file_path)).await
+        let local_candidate = Path::new(&file.file_path);
+        if local_candidate.is_file() {
+            return self.checked_file(run, local_candidate).await;
+        }
+        // In L2 cluster mode, materialize the archived backup file from S3/MinIO onto this Pod's
+        // local backup root on demand when a peer Pod originally produced the run.
+        if let (Some(object_store), Some(root)) =
+            (self.state.team_runtime().and_then(|t| t.object_store.as_ref()), self.root.as_ref())
+        {
+            let root_resolved = root.canonicalize().map_err(|e| format!("Server backup root is unavailable: {e}"))?;
+            let fname = s3_safe_backup_filename(&file.file_path)?;
+            let cache_path = root_resolved.join("cluster-cache").join(&run.id).join(index.to_string()).join(&fname);
+            let rel_key = s3_backup_relative_key(&run.id, index, &file.file_path);
+            let full_key = object_store.scoped_key(&rel_key);
+            if cache_path.is_file() || object_store.download_to_file(&full_key, &cache_path).await? {
+                return cache_path.canonicalize().map_err(|e| e.to_string());
+            }
+        }
+        self.checked_file(run, local_candidate).await
     }
 
     async fn checked_file(&self, run: &BackupRun, path: &Path) -> Result<PathBuf, String> {
@@ -232,9 +258,16 @@ impl BackupService {
         let mut retained = Vec::new();
         let mut errors = Vec::new();
         let mut emptied = Vec::new();
-        for file in &run.files {
+        let object_store = self.state.team_runtime().and_then(|t| t.object_store.clone());
+        for (idx, file) in run.files.iter().enumerate() {
             if others.iter().any(|r| r.id != run.id && r.files.iter().any(|f| f.file_path == file.file_path)) {
                 continue;
+            }
+            if file.owned {
+                if let Some(ref store) = object_store {
+                    let rel_key = s3_backup_relative_key(&run.id, idx, &file.file_path);
+                    let _ = store.delete_relative(&rel_key).await;
+                }
             }
             let path = Path::new(&file.file_path);
             match std::fs::symlink_metadata(path) {
@@ -312,4 +345,26 @@ async fn remove_empty_directories(mut directory: &Path, root: &Path) {
         let Some(parent) = directory.parent() else { break };
         directory = parent;
     }
+}
+
+pub(crate) fn s3_backup_relative_key(run_id: &str, index: usize, file_path: &str) -> String {
+    let fname = Path::new(file_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("backup-{index}.sql"));
+    format!("backups/{run_id}/{index}/{fname}")
+}
+
+fn s3_safe_backup_filename(file_path: &str) -> Result<String, String> {
+    let fname = Path::new(file_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Invalid backup filename".to_string())?;
+    let lower = fname.to_ascii_lowercase();
+    if !lower.ends_with(".sql") && !lower.ends_with(".sql.gz") && !lower.ends_with(".nb3") {
+        return Err("Not a SQL backup file".into());
+    }
+    Ok(fname)
 }

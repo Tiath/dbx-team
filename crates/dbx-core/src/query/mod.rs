@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 pub mod batch_progress;
 pub use dbx_drivers::query_messages;
 pub mod document_ops;
@@ -883,6 +884,7 @@ fn error_from_query_result(result: &db::QueryResult) -> Option<crate::backend_er
 /// Uses config_for_pool_key to correctly resolve configs when pool_key includes
 /// a database suffix (e.g., "prod:app" → config stored under "prod").
 pub async fn check_read_only_for_connection(state: &AppState, pool_key: &str, sql: &str) -> Result<(), String> {
+    crate::team::team_check_sql_permission_only(state, pool_key, sql).await?;
     if mysql_data_charset_policy::enabled_for_connection(state, pool_key).await? {
         return mysql_data_charset_policy::check_sql(sql, pool_key);
     }
@@ -906,6 +908,9 @@ pub async fn check_read_only_for_connection_multi(
     pool_key: &str,
     statements: &[impl AsRef<str>],
 ) -> Result<(), String> {
+    for sql in statements {
+        crate::team::team_check_sql_permission_only(state, pool_key, sql.as_ref()).await?;
+    }
     if mysql_data_charset_policy::enabled_for_connection(state, pool_key).await? {
         for sql in statements {
             mysql_data_charset_policy::check_sql(sql.as_ref(), pool_key)?;
@@ -1606,27 +1611,31 @@ pub fn spawn_detached_statement<K: Send + 'static>(
     messages: Option<query_messages::QueryMessagesCallback>,
 ) -> tokio::sync::oneshot::Receiver<Result<db::QueryResult, QueryExecutionError>> {
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        // Keep the running-task registration alive until the server call really
-        // finishes, so the user can still cancel it after the deadline passes.
-        let _keep_alive = keep_alive;
-        // The message sink is task-local, so the scope has to be entered inside
-        // the detached task rather than around the caller's wait.
-        let result = query_messages::with_query_messages(
-            messages,
-            execute_sql_statement_with_options_typed(
-                &state,
-                &connection_id,
-                &database,
-                &sql,
-                schema.as_deref(),
-                cancel_token,
-                options,
-            ),
-        )
-        .await;
-        let _ = result_tx.send(result);
-    });
+    let credential_owner = crate::session_credentials::current_credential_owner();
+    tokio::spawn(crate::team::inherit_current_principal(crate::session_credentials::with_credential_owner(
+        credential_owner,
+        async move {
+            // Keep the running-task registration alive until the server call really
+            // finishes, so the user can still cancel it after the deadline passes.
+            let _keep_alive = keep_alive;
+            // The message sink is task-local, so the scope has to be entered inside
+            // the detached task rather than around the caller's wait.
+            let result = query_messages::with_query_messages(
+                messages,
+                execute_sql_statement_with_options_typed(
+                    &state,
+                    &connection_id,
+                    &database,
+                    &sql,
+                    schema.as_deref(),
+                    cancel_token,
+                    options,
+                ),
+            )
+            .await;
+            let _ = result_tx.send(result);
+        },
+    )));
     result_rx
 }
 
@@ -3497,6 +3506,18 @@ pub(crate) async fn execute_sql_statement_with_options_typed_with_outcome(
     // plugin actually observes queries.
     let observe = state.host_observations.is_enabled(KIND_QUERY_STARTED);
     let observation_execution_id = options.execution_id.clone();
+    let team_ticket = crate::team::team_begin_sql(
+        state,
+        connection_id,
+        database,
+        schema,
+        sql,
+        "sql",
+        "user",
+        observation_execution_id.as_deref(),
+    )
+    .await
+    .map_err(QueryExecutionError::from)?;
     if observe {
         publish_query_started(
             state,
@@ -3511,7 +3532,7 @@ pub(crate) async fn execute_sql_statement_with_options_typed_with_outcome(
     // The token is consumed by the inner call; keep a clone so a cancelled
     // statement can be reported as such instead of as a generic error.
     let cancel_token_for_observation = cancel_token.clone();
-    let result = execute_sql_statement_with_options_typed_inner(
+    let result = crate::team::with_sql_audit_active(execute_sql_statement_with_options_typed_inner(
         state,
         connection_id,
         database,
@@ -3520,8 +3541,11 @@ pub(crate) async fn execute_sql_statement_with_options_typed_with_outcome(
         cancel_token,
         options,
         &mut transaction,
-    )
+    ))
     .await;
+    crate::team::team_finish_result(state, team_ticket, &result, is_canceled(&cancel_token_for_observation), |qr| {
+        (Some(qr.affected_rows), Some(qr.rows.len() as u64))
+    });
     if observe {
         publish_query_finished(
             state,
@@ -4850,77 +4874,141 @@ async fn execute_multi_core_with_options_for_client_and_progress_typed_inner(
     // batch terminal is published here for every exit path.
     let cancel_token_for_observation = cancel_token.clone();
     let outcome: Result<Vec<ExecuteMultiResult>, QueryExecutionError> = if let Some((pool, mode)) = mysql_pool {
-        // Read-only check for MySQL batch path
-        match check_read_only_for_connection_multi(state, &pool_key, &statements).await {
-            Err(error) => Err(error.into()),
-            Ok(()) => {
-                let mysql_dialect = connection_mysql_query_dialect(state, connection_id).await;
-                let mysql_catalog_dialect = connection_mysql_catalog_dialect(state, connection_id).await;
-                let first = execute_multi_mysql(
-                    state,
-                    &pool_key,
-                    db_type,
-                    &pool,
-                    mode,
-                    mysql_dialect,
-                    mysql_catalog_dialect,
-                    database,
-                    &statements,
-                    cancel_token.clone(),
-                    options.clone(),
-                    progress.as_ref(),
-                )
-                .await;
-                match first {
-                    Ok(results)
-                        if should_retry_mysql_batch_after_connection_error(
-                            db_type,
-                            &statements,
-                            &results,
-                            is_canceled(&cancel_token),
-                        ) =>
-                    {
-                        // The batch path used to surface a stale-connection error
-                        // directly while the single-statement path reconnected and
-                        // replayed ordinary reads. A proxy or server idle timeout
-                        // drops the socket between the checkout PING and the query,
-                        // which is indistinguishable here (#15668). Replay this
-                        // read-only batch once on a fresh pool. Progress is not
-                        // re-reported: the first attempt already published its
-                        // terminal.
-                        let pool_database = query_pool_database(database, options.catalog.as_deref());
-                        let reconnected = state
-                            .reconnect_pool_for_session(
-                                connection_id,
-                                pool_database,
-                                options.client_session_id.as_deref(),
+        let batch_tickets = match crate::team::team_begin_sql_batch(
+            state,
+            connection_id,
+            database,
+            schema,
+            &statements,
+            "sql_batch",
+            options.execution_id.as_deref(),
+        )
+        .await
+        {
+            Ok(tickets) => Ok(tickets),
+            Err(err) => Err(QueryExecutionError::from(err)),
+        };
+        match batch_tickets {
+            Err(err) => Err(err),
+            Ok(team_tickets) => {
+                // Read-only check for MySQL batch path
+                let batch_outcome: Result<Vec<ExecuteMultiResult>, QueryExecutionError> =
+                    match check_read_only_for_connection_multi(state, &pool_key, &statements).await {
+                        Err(error) => Err(error.into()),
+                        Ok(()) => {
+                            let mysql_dialect = connection_mysql_query_dialect(state, connection_id).await;
+                            let mysql_catalog_dialect = connection_mysql_catalog_dialect(state, connection_id).await;
+                            let first = execute_multi_mysql(
+                                state,
+                                &pool_key,
+                                db_type,
+                                &pool,
+                                mode,
+                                mysql_dialect,
+                                mysql_catalog_dialect,
+                                database,
+                                &statements,
+                                cancel_token.clone(),
+                                options.clone(),
+                                progress.as_ref(),
                             )
                             .await;
-                        match reconnected {
-                            Ok(new_key) => match state.pool_handle(&new_key).await {
-                                Some(PoolKind::Mysql(new_pool, new_mode)) => execute_multi_mysql(
-                                    state,
-                                    &new_key,
-                                    db_type,
-                                    &new_pool,
-                                    new_mode,
-                                    mysql_dialect,
-                                    mysql_catalog_dialect,
-                                    database,
-                                    &statements,
-                                    cancel_token,
-                                    options,
-                                    None,
-                                )
-                                .await
-                                .map_err(Into::into),
-                                _ => Ok(results),
-                            },
-                            Err(_) => Ok(results),
+                            match first {
+                                Ok(results)
+                                    if should_retry_mysql_batch_after_connection_error(
+                                        db_type,
+                                        &statements,
+                                        &results,
+                                        is_canceled(&cancel_token),
+                                    ) =>
+                                {
+                                    let pool_database = query_pool_database(database, options.catalog.as_deref());
+                                    let reconnected = state
+                                        .reconnect_pool_for_session(
+                                            connection_id,
+                                            pool_database,
+                                            options.client_session_id.as_deref(),
+                                        )
+                                        .await;
+                                    match reconnected {
+                                        Ok(new_key) => match state.pool_handle(&new_key).await {
+                                            Some(PoolKind::Mysql(new_pool, new_mode)) => execute_multi_mysql(
+                                                state,
+                                                &new_key,
+                                                db_type,
+                                                &new_pool,
+                                                new_mode,
+                                                mysql_dialect,
+                                                mysql_catalog_dialect,
+                                                database,
+                                                &statements,
+                                                cancel_token,
+                                                options,
+                                                None,
+                                            )
+                                            .await
+                                            .map_err(Into::into),
+                                            _ => Ok(results),
+                                        },
+                                        Err(_) => Ok(results),
+                                    }
+                                }
+                                other => other.map_err(Into::into),
+                            }
                         }
+                    };
+                if let Some(team) = state.team_runtime() {
+                    let cancelled = is_canceled(&cancel_token_for_observation);
+                    for (idx, ticket) in team_tickets.into_iter().enumerate() {
+                        let Some(ticket) = ticket else { continue };
+                        let finish = match &batch_outcome {
+                            Ok(items) => {
+                                let matched =
+                                    items.iter().find(|it| it.statement_index == Some(idx)).or_else(|| items.get(idx));
+                                match matched {
+                                    Some(it) if it.execution_error => crate::team::AuditFinishInput {
+                                        status: if cancelled {
+                                            crate::team::AuditStatus::Cancelled
+                                        } else {
+                                            crate::team::AuditStatus::Error
+                                        },
+                                        error_message: it.error.as_ref().map(crate::team::backend_error_audit_text),
+                                        affected_rows: None,
+                                        returned_rows: None,
+                                        duration_ms_override: None,
+                                    },
+                                    Some(it) => crate::team::AuditFinishInput {
+                                        status: crate::team::AuditStatus::Ok,
+                                        error_message: None,
+                                        affected_rows: Some(it.result.affected_rows),
+                                        returned_rows: Some(it.result.rows.len() as u64),
+                                        duration_ms_override: None,
+                                    },
+                                    None => crate::team::AuditFinishInput {
+                                        status: crate::team::AuditStatus::Cancelled,
+                                        error_message: Some("Not reached in batch execution".to_string()),
+                                        affected_rows: None,
+                                        returned_rows: None,
+                                        duration_ms_override: Some(0),
+                                    },
+                                }
+                            }
+                            Err(err) => crate::team::AuditFinishInput {
+                                status: if cancelled {
+                                    crate::team::AuditStatus::Cancelled
+                                } else {
+                                    crate::team::AuditStatus::Error
+                                },
+                                error_message: Some(err.to_string()),
+                                affected_rows: None,
+                                returned_rows: None,
+                                duration_ms_override: None,
+                            },
+                        };
+                        team.finish_ticket(Some(ticket), finish);
                     }
-                    other => other.map_err(Into::into),
                 }
+                batch_outcome
             }
         }
     } else {
@@ -6155,8 +6243,25 @@ pub async fn execute_statements(
     schema: Option<&str>,
     timeout_secs: Option<u64>,
 ) -> Result<db::QueryResult, String> {
+    let team_tickets =
+        crate::team::team_begin_sql_batch(state, connection_id, database, schema, statements, "statements", None)
+            .await?;
     let db_type = connection_database_type(state, connection_id).await;
-    let result = execute_statements_inner(state, connection_id, database, statements, schema, timeout_secs).await;
+    let result = crate::team::with_sql_audit_active(execute_statements_inner(
+        state,
+        connection_id,
+        database,
+        statements,
+        schema,
+        timeout_secs,
+    ))
+    .await;
+    crate::team::team_finish_batch_tickets(
+        state,
+        team_tickets,
+        result.as_ref().map(|qr| (Some(qr.affected_rows), Some(qr.rows.len() as u64))),
+        false,
+    );
     crate::object_cache::invalidate_for_statements(&state.storage, connection_id, statements, db_type).await;
     result
 }
@@ -6836,87 +6941,96 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
     catalog: Option<&str>,
     timeout_secs: Option<u64>,
 ) -> Result<db::QueryResult, QueryExecutionError> {
-    let db_type = connection_database_type(state, connection_id).await;
+    let team_tickets =
+        crate::team::team_begin_sql_batch(state, connection_id, database, schema, statements, "transaction", None)
+            .await
+            .map_err(QueryExecutionError::from)?;
+    let tx_outcome = crate::team::with_sql_audit_active(async {
+        let db_type = connection_database_type(state, connection_id).await;
 
-    // Read-only check: intercept all transaction paths before dispatching
-    check_read_only_for_connection_multi(state, pool_key, statements).await?;
+        // Read-only check: intercept all transaction paths before dispatching
+        check_read_only_for_connection_multi(state, pool_key, statements).await?;
 
-    let start = std::time::Instant::now();
-    let mysql_catalog_dialect = connection_mysql_catalog_dialect(state, connection_id).await;
-    let mut operation_budget = configured_operation_budget_for_pool_key(state, pool_key).await;
-    apply_query_timeout_override(&mut operation_budget, timeout_secs);
-    // These statements share one transaction outcome. A read deadline in a
-    // mixed transaction must not roll back writes that already completed.
-    let statement_db_type = connection_statement_split_database_type(state, connection_id).await.or(db_type);
-    if statements.iter().any(|sql| statement_outlives_read_timeout_budget(sql, statement_db_type)) {
-        operation_budget.query_timeout = None;
-    }
-
-    // This is the single capability model for explicit batch transactions.
-    // Do not add a backend here unless its execution path keeps every statement
-    // on one transaction-capable connection and can roll back on failure.
-    // Agent drivers are delegated because their transaction RPC has the same
-    // contract and rejects drivers that cannot provide it.
-    // Clone the pool handle within the lock, then drop it before any async work.
-    let path = { state.pool_handle(pool_key).await.as_ref().map(batch_transaction_path) };
-
-    let result = match path {
-        Some(BatchTransactionPath::Pg(pool)) => {
-            let cancel_context = state.get_postgres_cancel_context(pool_key).await;
-            exec_tx_pg_inner(pool, db_type, statements, schema, start, operation_budget.clone(), cancel_context).await
+        let start = std::time::Instant::now();
+        let mysql_catalog_dialect = connection_mysql_catalog_dialect(state, connection_id).await;
+        let mut operation_budget = configured_operation_budget_for_pool_key(state, pool_key).await;
+        apply_query_timeout_override(&mut operation_budget, timeout_secs);
+        // These statements share one transaction outcome. A read deadline in a
+        // mixed transaction must not roll back writes that already completed.
+        let statement_db_type = connection_statement_split_database_type(state, connection_id).await.or(db_type);
+        if statements.iter().any(|sql| statement_outlives_read_timeout_budget(sql, statement_db_type)) {
+            operation_budget.query_timeout = None;
         }
-        Some(BatchTransactionPath::Mysql(pool)) => exec_tx_mysql_inner(
-            state,
-            pool_key,
-            pool,
-            statements,
-            start,
-            operation_budget.clone(),
-            mysql_catalog_dialect,
-            catalog,
-            database,
-        )
-        .await
-        .map_err(Into::into),
-        Some(BatchTransactionPath::Sqlite(pool)) => {
-            exec_tx_sqlite_inner(pool, statements, start, &operation_budget).await.map_err(Into::into)
-        }
-        Some(BatchTransactionPath::Agent(client)) => {
-            let result = exec_tx_agent_inner(
-                client.clone(),
-                db_type,
-                Some(database),
-                statements,
-                schema,
-                start,
-                &operation_budget,
-            )
-            .await;
-            if let Err(error) = result.as_ref() {
-                discard_agent_pool_after_typed_error(state, pool_key, &client, error, RecoveryScope::UserOperation)
-                    .await;
+
+        let path = { state.pool_handle(pool_key).await.as_ref().map(batch_transaction_path) };
+
+        let result = match path {
+            Some(BatchTransactionPath::Pg(pool)) => {
+                let cancel_context = state.get_postgres_cancel_context(pool_key).await;
+                exec_tx_pg_inner(pool, db_type, statements, schema, start, operation_budget.clone(), cancel_context)
+                    .await
             }
-            return result.map_err(QueryExecutionError::Agent);
-        }
-        Some(BatchTransactionPath::Explicit) => {
-            let mysql_dialect = connection_mysql_query_dialect(state, connection_id).await;
-            exec_tx_explicit_inner(state, pool_key, mysql_dialect, Some(database), statements, schema, start)
-                .await
-                .map_err(Into::into)
-        }
-        Some(BatchTransactionPath::Unsupported) => Err(
-            "The active backend cannot provide a rollbackable transaction for a batch; run without use_transaction."
-                .to_string()
-                .into(),
-        ),
-        None => Err("Connection not found for transaction".to_string().into()),
-    };
+            Some(BatchTransactionPath::Mysql(pool)) => exec_tx_mysql_inner(
+                state,
+                pool_key,
+                pool,
+                statements,
+                start,
+                operation_budget.clone(),
+                mysql_catalog_dialect,
+                catalog,
+                database,
+            )
+            .await
+            .map_err(Into::into),
+            Some(BatchTransactionPath::Sqlite(pool)) => {
+                exec_tx_sqlite_inner(pool, statements, start, &operation_budget).await.map_err(Into::into)
+            }
+            Some(BatchTransactionPath::Agent(client)) => {
+                let result = exec_tx_agent_inner(
+                    client.clone(),
+                    db_type,
+                    Some(database),
+                    statements,
+                    schema,
+                    start,
+                    &operation_budget,
+                )
+                .await;
+                if let Err(error) = result.as_ref() {
+                    discard_agent_pool_after_typed_error(state, pool_key, &client, error, RecoveryScope::UserOperation)
+                        .await;
+                }
+                return result.map_err(QueryExecutionError::Agent);
+            }
+            Some(BatchTransactionPath::Explicit) => {
+                let mysql_dialect = connection_mysql_query_dialect(state, connection_id).await;
+                exec_tx_explicit_inner(state, pool_key, mysql_dialect, Some(database), statements, schema, start)
+                    .await
+                    .map_err(Into::into)
+            }
+            Some(BatchTransactionPath::Unsupported) => Err(
+                "The active backend cannot provide a rollbackable transaction for a batch; run without use_transaction."
+                    .to_string()
+                    .into(),
+            ),
+            None => Err("Connection not found for transaction".to_string().into()),
+        };
 
-    if let Err(err) = result.as_ref() {
-        discard_pool_after_error(state, pool_key, db_type, &err.to_string()).await;
-    }
+        if let Err(err) = result.as_ref() {
+            discard_pool_after_error(state, pool_key, db_type, &err.to_string()).await;
+        }
 
-    result
+        result
+    })
+    .await;
+    crate::team::team_finish_batch_tickets(
+        state,
+        team_tickets,
+        tx_outcome.as_ref().map(|qr| (Some(qr.affected_rows), Some(qr.rows.len() as u64))),
+        false,
+    );
+    tx_outcome
 }
 
 /// Whether an opt-in explicit batch transaction (`use_transaction`) must be
@@ -7518,7 +7632,11 @@ pub async fn begin_manual_transaction(
     schema: Option<&str>,
     catalog: Option<&str>,
 ) -> Result<String, String> {
-    begin_transaction_session(state, connection_id, database, schema, catalog, false).await
+    let txn_id = begin_transaction_session(state, connection_id, database, schema, catalog, false).await?;
+    if let Some(team) = state.team_runtime() {
+        team.claim_handle("txn", &txn_id);
+    }
+    Ok(txn_id)
 }
 
 /// Start a read-only, repeatable snapshot for a database backup.
@@ -8099,6 +8217,83 @@ pub struct ManualTransactionExecutionOptions {
 }
 
 pub async fn execute_in_manual_transaction_with_options(
+    state: &AppState,
+    txn_session_id: &str,
+    sql: &str,
+    database: &str,
+    schema: Option<&str>,
+    options: ManualTransactionExecutionOptions,
+) -> Result<Vec<ExecuteMultiResult>, String> {
+    if let Some(team) = state.team_runtime() {
+        team.verify_handle_owner("txn", txn_session_id)?;
+    }
+    let txn_conn_id = {
+        let sessions = state.transaction_sessions.read().await;
+        sessions.get(txn_session_id).map(|s| s.connection_id.clone())
+    };
+    let team_ticket = match txn_conn_id.as_deref() {
+        Some(cid) => {
+            crate::team::team_begin_sql(
+                state,
+                cid,
+                database,
+                schema,
+                sql,
+                "manual_txn",
+                "user",
+                options.execution_id.as_deref(),
+            )
+            .await?
+        }
+        None => None,
+    };
+    let outcome = crate::team::with_sql_audit_active(execute_in_manual_transaction_with_options_inner(
+        state,
+        txn_session_id,
+        sql,
+        database,
+        schema,
+        options,
+    ))
+    .await;
+    if let (Some(team), Some(ticket)) = (state.team_runtime(), team_ticket) {
+        let finish = match &outcome {
+            Ok(items) => {
+                let first_err = items.iter().find(|it| it.execution_error);
+                if let Some(err_item) = first_err {
+                    crate::team::AuditFinishInput {
+                        status: crate::team::AuditStatus::Error,
+                        error_message: err_item.error.as_ref().map(crate::team::backend_error_audit_text),
+                        affected_rows: None,
+                        returned_rows: None,
+                        duration_ms_override: None,
+                    }
+                } else {
+                    let affected: u64 = items.iter().map(|it| it.result.affected_rows).sum();
+                    let returned: u64 = items.iter().map(|it| it.result.rows.len() as u64).sum();
+                    crate::team::AuditFinishInput {
+                        status: crate::team::AuditStatus::Ok,
+                        error_message: None,
+                        affected_rows: Some(affected),
+                        returned_rows: Some(returned),
+                        duration_ms_override: None,
+                    }
+                }
+            }
+            Err(err) => crate::team::AuditFinishInput {
+                status: crate::team::AuditStatus::Error,
+                error_message: Some(err.clone()),
+                affected_rows: None,
+                returned_rows: None,
+                duration_ms_override: None,
+            },
+        };
+        team.finish_ticket(Some(ticket), finish);
+    }
+    outcome
+}
+
+async fn execute_in_manual_transaction_with_options_inner(
     state: &AppState,
     txn_session_id: &str,
     sql: &str,
@@ -9077,13 +9272,23 @@ async fn execute_manual_txn_mysql_statement(
 
 /// Commit an existing manual transaction session.
 pub async fn commit_manual_transaction(state: &AppState, txn_session_id: &str) -> Result<db::QueryResult, String> {
+    if let Some(team) = state.team_runtime() {
+        team.verify_handle_owner("txn", txn_session_id)?;
+    }
     if sqlserver_manual_transaction::is_session_id(txn_session_id) {
-        return sqlserver_manual_transaction::finish(state, txn_session_id, true).await;
+        let res = sqlserver_manual_transaction::finish(state, txn_session_id, true).await;
+        if let Some(team) = state.team_runtime() {
+            team.release_handle("txn", txn_session_id);
+        }
+        return res;
     }
     let session = {
         let mut sessions = state.transaction_sessions.write().await;
         sessions.remove(txn_session_id).ok_or("Transaction session not found")?
     };
+    if let Some(team) = state.team_runtime() {
+        team.release_handle("txn", txn_session_id);
+    }
 
     let mut conn = session.connection.lock().await;
     match &mut *conn {
@@ -9140,13 +9345,23 @@ pub async fn commit_manual_transaction(state: &AppState, txn_session_id: &str) -
 
 /// Rollback an existing manual transaction session.
 pub async fn rollback_manual_transaction(state: &AppState, txn_session_id: &str) -> Result<db::QueryResult, String> {
+    if let Some(team) = state.team_runtime() {
+        team.verify_handle_owner("txn", txn_session_id)?;
+    }
     if sqlserver_manual_transaction::is_session_id(txn_session_id) {
-        return sqlserver_manual_transaction::finish(state, txn_session_id, false).await;
+        let res = sqlserver_manual_transaction::finish(state, txn_session_id, false).await;
+        if let Some(team) = state.team_runtime() {
+            team.release_handle("txn", txn_session_id);
+        }
+        return res;
     }
     let session = {
         let mut sessions = state.transaction_sessions.write().await;
         sessions.remove(txn_session_id).ok_or("Transaction session not found")?
     };
+    if let Some(team) = state.team_runtime() {
+        team.release_handle("txn", txn_session_id);
+    }
 
     let mut conn = session.connection.lock().await;
     rollback_manual_txn_connection(&mut conn).await?;

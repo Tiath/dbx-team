@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
@@ -156,8 +157,12 @@ pub async fn start_transfer(
 
     let app = state.app.clone();
     let state_clone = state.clone();
+    if let Some(team) = state.app.team_runtime() {
+        team.claim_handle("transfer", &transfer_id);
+    }
+    let credential_owner = dbx_core::session_credentials::current_credential_owner();
 
-    tokio::spawn(async move {
+    let task = async move {
         if matches!(req.content, transfer::TransferContent::StructureOnly)
             && (matches!(source_db_type, dbx_core::models::connection::DatabaseType::MongoDb)
                 || matches!(target_db_type, dbx_core::models::connection::DatabaseType::MongoDb))
@@ -232,7 +237,11 @@ pub async fn start_transfer(
         .await;
         send_transfer_progress(&progress_channel, &terminal);
         finish_transfer_channel(&state_clone, &task_transfer_id, &progress_channel).await;
-    });
+    };
+    tokio::spawn(dbx_core::team::inherit_current_principal(dbx_core::session_credentials::with_credential_owner(
+        credential_owner,
+        task,
+    )));
 
     Ok(Json(serde_json::json!({ "transferId": transfer_id })))
 }
@@ -287,9 +296,14 @@ pub async fn transfer_progress(
 }
 
 pub async fn cancel_transfer(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     Json(req): Json<CancelTransferRequest>,
 ) -> Json<serde_json::Value> {
+    if let Some(team) = state.app.team_runtime() {
+        if team.verify_handle_owner("transfer", &req.transfer_id).is_err() {
+            return Json(serde_json::json!({ "cancelled": false }));
+        }
+    }
     transfer::set_cancelled(&req.transfer_id).await;
     Json(serde_json::json!({ "cancelled": true }))
 }

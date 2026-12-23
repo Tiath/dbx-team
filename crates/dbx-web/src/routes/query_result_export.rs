@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -39,6 +40,18 @@ pub async fn start_query_result_export(
     Json(body): Json<StartQueryResultExportRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let QueryResultExportInvocation { request: mut req, source_client_session_id } = body.request;
+    if let Some(team) = state.app.team_runtime() {
+        let cfg = dbx_core::team::lookup_connection_config(&state.app, &req.connection_id).await;
+        team.authorize_and_record_export(
+            &req.connection_id,
+            cfg.as_ref(),
+            Some(&req.database),
+            "EXPORT:QUERY_RESULT",
+            &format!("EXPORT QUERY RESULT format={} sql={}", req.format, req.sql),
+        )
+        .map_err(AppError::forbidden)?;
+        team.claim_handle("export", &req.export_id);
+    }
     dbx_core::query::mysql_data_charset_policy::check_export(&state.app, &req.connection_id, &req.format)
         .await
         .map_err(AppError::from)?;
@@ -89,6 +102,9 @@ pub async fn start_query_result_export(
             )
         });
         let cancel_token = registered_query.as_ref().map(|query| query.token());
+        let defer_s3_complete = state_clone.has_cluster_object_store();
+        let deferred_complete: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+        let deferred_complete_cb = deferred_complete.clone();
         let result = query_result_export::export_query_result_with_cleanup(
             &app,
             &req,
@@ -98,7 +114,13 @@ pub async fn start_query_result_export(
                     cancelled_progress.store(true, Ordering::SeqCst);
                 }
                 if let Ok(json) = serde_json::to_string(&progress) {
-                    let _ = tx.send(json);
+                    if defer_s3_complete && matches!(progress.status, ExportStatus::Done) {
+                        if let Ok(mut slot) = deferred_complete_cb.lock() {
+                            *slot = Some(json);
+                        }
+                    } else {
+                        let _ = tx.send(json);
+                    }
                 }
             },
             false,
@@ -110,7 +132,7 @@ pub async fn start_query_result_export(
 
         if let Err(e) = result {
             let _ = tokio::fs::remove_file(&req.file_path).await;
-            state_clone.export_files.write().await.remove(&req.export_id);
+            state_clone.remove_export_file(&req.export_id).await;
             let progress = TableExportProgress {
                 export_id: req.export_id.clone(),
                 table_name: String::new(),
@@ -124,7 +146,12 @@ pub async fn start_query_result_export(
             }
         } else if cancelled.load(Ordering::SeqCst) {
             let _ = tokio::fs::remove_file(&req.file_path).await;
-            state_clone.export_files.write().await.remove(&req.export_id);
+            state_clone.remove_export_file(&req.export_id).await;
+        } else {
+            state_clone.publish_existing_export_file(&req.export_id).await;
+            if let Some(json) = deferred_complete.lock().ok().and_then(|mut s| s.take()) {
+                let _ = tx.send(json);
+            }
         }
 
         dbx_core::database_export::clear_export_cancelled(&req.export_id).await;
@@ -151,10 +178,17 @@ pub async fn cancel_query_result_export(
     State(state): State<Arc<WebState>>,
     Json(req): Json<CancelQueryResultExportRequest>,
 ) -> Json<serde_json::Value> {
-    dbx_core::database_export::set_export_cancelled(&req.export_id).await;
-    if let Some(execution_id) = req.execution_id.filter(|id| !id.trim().is_empty()) {
-        state.app.running_queries.cancel(&execution_id);
+    if let Some(team) = state.app.team_runtime() {
+        if team.verify_handle_owner("export", &req.export_id).is_err() {
+            return Json(serde_json::json!({ "cancelled": false }));
+        }
     }
+    dbx_core::database_export::set_export_cancelled(&req.export_id).await;
+    let exec_opt = req.execution_id.filter(|id| !id.trim().is_empty());
+    if let Some(ref execution_id) = exec_opt {
+        state.app.running_queries.cancel(execution_id);
+    }
+    crate::team::cluster_web::broadcast_export_cancel(&state, &req.export_id, exec_opt.as_deref()).await;
     Json(serde_json::json!({ "cancelled": true }))
 }
 
@@ -162,28 +196,27 @@ pub async fn query_result_export_download(
     State(state): State<Arc<WebState>>,
     Path(export_id): Path<String>,
 ) -> Result<Response, AppError> {
-    let export_file = state
-        .export_files
-        .write()
-        .await
-        .remove(&export_id)
-        .ok_or_else(|| AppError::from("Export file not found".to_string()))?;
+    if let Some(team) = state.app.team_runtime() {
+        team.verify_handle_owner("export", &export_id).map_err(AppError::forbidden)?;
+    }
+    let (download_filename, format, data) =
+        state.take_export_file_bytes(&export_id, "Export file not found").await.map_err(AppError::from)?;
+    if let Some(team) = state.app.team_runtime() {
+        team.release_handle("export", &export_id);
+    }
 
-    let data = tokio::fs::read(&export_file.file_path).await.map_err(|e| AppError::from(e.to_string()))?;
-    let _ = tokio::fs::remove_file(&export_file.file_path).await;
-
-    let content_type = match export_file.format.as_str() {
+    let content_type = match format.as_str() {
         "csv" => "text/csv; charset=utf-8",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "json" => "application/json; charset=utf-8",
         "txt" => "text/plain; charset=utf-8",
-        format => return Err(AppError::from(format!("Unknown format: {format}"))),
+        other => return Err(AppError::from(format!("Unknown format: {other}"))),
     };
 
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_DISPOSITION, attachment_content_disposition(&export_file.download_filename))
+        .header(header::CONTENT_DISPOSITION, attachment_content_disposition(&download_filename))
         .body(Body::from(data))
         .map_err(|e| AppError::from(e.to_string()))
 }

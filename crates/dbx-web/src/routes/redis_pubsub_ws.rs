@@ -1,3 +1,4 @@
+// Modified by Tiath for DBX Team Edition
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket};
@@ -49,15 +50,19 @@ pub async fn ws_handler(
     }
     let connection_id = params.connection_id;
     let owner = dbx_core::session_credentials::current_credential_owner();
+    let principal = dbx_core::team::current_principal();
     Ok(ws.on_upgrade(move |socket| async move {
-        if params.monitor {
-            dbx_core::session_credentials::with_credential_owner(
-                owner,
-                handle_monitor_socket(socket, state, connection_id),
-            )
-            .await;
+        let fut = dbx_core::session_credentials::with_credential_owner(owner, async move {
+            if params.monitor {
+                handle_monitor_socket(socket, state, connection_id).await;
+            } else {
+                handle_pubsub_socket(socket, state, connection_id).await;
+            }
+        });
+        if let Some(principal) = principal {
+            dbx_core::team::with_principal(principal, fut).await;
         } else {
-            handle_pubsub_socket(socket, state, connection_id).await;
+            fut.await;
         }
     }))
 }

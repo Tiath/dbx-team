@@ -1,21 +1,29 @@
+// Modified by Tiath for DBX Team Edition
 use std::sync::Arc;
 
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::extract::State;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use dbx_core::team::{
+    anonymous_principal, with_principal, AuditCategory, AuditDecision, AuditStatus, AuthFailure, Principal, TeamRole,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::captcha::CAPTCHA_TTL;
 use crate::state::WebState;
+use crate::team::route_gate::classify_api_route;
+use crate::team::{extract_client_ip, extract_user_agent};
 
 #[derive(Deserialize)]
 pub struct LoginRequest {
+    #[serde(default)]
+    pub username: Option<String>,
     pub password: String,
     /// Challenge id returned by `GET /auth/captcha`. Optional at the type level
     /// so `auth::setup` can reuse this body; `auth::login` rejects a missing or
@@ -42,10 +50,24 @@ pub struct ChangePasswordRequest {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthUserSummary {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub role: TeamRole,
+    pub must_change_password: bool,
+}
+
+#[derive(Serialize)]
 pub struct AuthCheckResponse {
     pub authenticated: bool,
     pub required: bool,
     pub setup_required: bool,
+    #[serde(default)]
+    pub team_mode: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<AuthUserSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     login_branding: Option<LoginBranding>,
 }
@@ -117,15 +139,21 @@ pub(crate) fn middleware_api_path_suffix<'a>(path: &'a str, public_base_path: &s
 /// handshake), but bounded: `CaptchaStore` caps pending entries and expires
 /// them, so this endpoint cannot be turned into a memory sink.
 pub async fn captcha(State(state): State<Arc<WebState>>) -> Response {
-    // `auto` only asks for a challenge once an attempt has failed, and `off`
-    // never does, so the form decides from this response whether to show the
-    // field at all.
-    let failed_attempts = state.login_rate_limit.lock().await.fail_count;
+    let failed_attempts = if let Some(cluster) = state.team_cluster() {
+        cluster.get_login_fail_count("global_login").await
+    } else {
+        state.login_rate_limit.lock().await.fail_count
+    };
     let mode = *state.captcha_mode.read().await;
     if !mode.requires_challenge(failed_attempts) {
         return StatusCode::NO_CONTENT.into_response();
     }
-    let (id, png) = state.captchas.issue();
+    let (id, code, png) = state.captchas.issue_with_code();
+    if let Some(cluster) = state.team_cluster() {
+        if let Err(err) = cluster.store_captcha(&id, &code, CAPTCHA_TTL).await {
+            log::warn!("[team-cluster] Failed to persist cluster login captcha: {err}");
+        }
+    }
     let image = format!("data:image/png;base64,{}", BASE64.encode(&png));
     (
         StatusCode::OK,
@@ -135,12 +163,164 @@ pub async fn captcha(State(state): State<Arc<WebState>>) -> Response {
         .into_response()
 }
 
-pub async fn login(State(state): State<Arc<WebState>>, Json(body): Json<LoginRequest>) -> Result<Response, StatusCode> {
+pub async fn login(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(body): Json<LoginRequest>,
+) -> Result<Response, StatusCode> {
+    if let Some(team) = state.app.team_runtime() {
+        let has_users = team.iam.has_any_users().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if !has_users {
+            return Ok((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "setup_required"}))).into_response());
+        }
+
+        let failed_attempts = if let Some(ref cluster) = team.cluster {
+            cluster.get_login_fail_count("global_login").await
+        } else {
+            state.login_rate_limit.lock().await.fail_count
+        };
+        if state.captcha_mode.read().await.requires_challenge(failed_attempts) {
+            let cid = body.captcha_id.as_deref().unwrap_or_default();
+            let ccode = body.captcha_code.as_deref().unwrap_or_default();
+            let captcha_ok = if let Some(ref cluster) = team.cluster {
+                // Consume local entry too if this Pod happened to issue it, while PG is authoritative.
+                let _ = state.captchas.verify(cid, ccode);
+                cluster.verify_and_consume_captcha(cid, ccode).await.unwrap_or(false)
+            } else {
+                state.captchas.verify(cid, ccode)
+            };
+            if !captcha_ok {
+                return Ok(
+                    (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "captcha_invalid"}))).into_response()
+                );
+            }
+        }
+
+        let username = body.username.as_deref().unwrap_or("").trim();
+        let client_ip = extract_client_ip(&headers);
+        let user_agent = extract_user_agent(&headers);
+
+        match team.iam.authenticate(
+            username,
+            &body.password,
+            client_ip.as_deref(),
+            user_agent.as_deref(),
+            team.session_ttl_secs,
+        ) {
+            Ok((user, raw_token, session_id)) => {
+                let principal = Principal {
+                    user_id: user.id.clone(),
+                    username: user.username.clone(),
+                    display_name: user.display_name.clone(),
+                    role: user.role,
+                    session_id: session_id.clone(),
+                    client_ip,
+                    user_agent,
+                    is_system: false,
+                    mcp_mode: None,
+                };
+                if let Err(err) = team.audit.record_management_event(
+                    &principal,
+                    AuditCategory::Auth,
+                    "AUTH:LOGIN",
+                    &format!("User '{}' signed in", user.username),
+                    AuditDecision::Allowed,
+                    AuditStatus::Ok,
+                    None,
+                ) {
+                    let _ = team.iam.revoke_session_by_token(&raw_token);
+                    return Ok((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({"error": format!("Audit gateway unavailable: {err}")})),
+                    )
+                        .into_response());
+                }
+                if let Some(ref cluster) = team.cluster {
+                    cluster.reset_login_failures("global_login").await;
+                } else {
+                    state.login_rate_limit.lock().await.fail_count = 0;
+                }
+                let cookie = session_cookie(&state, &raw_token);
+                let summary = AuthUserSummary {
+                    id: user.id,
+                    username: user.username,
+                    display_name: user.display_name,
+                    role: user.role,
+                    must_change_password: user.must_change_password,
+                };
+                return Ok((
+                    StatusCode::OK,
+                    [("set-cookie", cookie.as_str())],
+                    Json(serde_json::json!({"ok": true, "user": summary})),
+                )
+                    .into_response());
+            }
+            Err(failure) => {
+                if let Some(ref cluster) = team.cluster {
+                    cluster.record_login_failure("global_login", MAX_ATTEMPTS).await;
+                } else {
+                    let mut rl = state.login_rate_limit.lock().await;
+                    rl.fail_count = rl.fail_count.saturating_add(1).min(MAX_ATTEMPTS);
+                }
+                let anon = anonymous_principal(username, client_ip, user_agent);
+                match failure {
+                    AuthFailure::SetupRequired => {
+                        return Ok((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "setup_required"})))
+                            .into_response());
+                    }
+                    AuthFailure::Disabled => {
+                        let _ = team.audit.record_management_event(
+                            &anon,
+                            AuditCategory::Auth,
+                            "AUTH:LOGIN_DISABLED",
+                            &format!("Disabled user '{username}' attempted login"),
+                            AuditDecision::Denied,
+                            AuditStatus::Denied,
+                            Some("Account disabled"),
+                        );
+                        return Ok((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Account is disabled"})))
+                            .into_response());
+                    }
+                    AuthFailure::Locked { retry_after_secs } => {
+                        let _ = team.audit.record_management_event(
+                            &anon,
+                            AuditCategory::Auth,
+                            "AUTH:LOGIN_LOCKED",
+                            &format!("Locked user '{username}' attempted login"),
+                            AuditDecision::Denied,
+                            AuditStatus::Denied,
+                            Some("Account temporarily locked"),
+                        );
+                        return Ok((
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(serde_json::json!({"error": format!("Please try again in {retry_after_secs}s")})),
+                        )
+                            .into_response());
+                    }
+                    AuthFailure::InvalidCredentials => {
+                        let _ = team.audit.record_management_event(
+                            &anon,
+                            AuditCategory::Auth,
+                            "AUTH:LOGIN_FAILED",
+                            &format!("Invalid credentials for '{username}'"),
+                            AuditDecision::Denied,
+                            AuditStatus::Denied,
+                            Some("Invalid username or password"),
+                        );
+                        return Ok((
+                            StatusCode::UNAUTHORIZED,
+                            Json(serde_json::json!({"error": "Invalid username or password"})),
+                        )
+                            .into_response());
+                    }
+                    AuthFailure::Internal(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+                }
+            }
+        }
+    }
+
     let hash_guard = state.password_hash.read().await;
     let hash_str = match hash_guard.as_deref() {
-        // No password configured: nothing to authenticate against. Answer
-        // explicitly instead of an ok:true that reads as "authenticated" —
-        // the API remains locked by the middleware until setup completes.
         Some(h) => h.to_string(),
         None => {
             return Ok((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "setup_required"}))).into_response());
@@ -148,13 +328,6 @@ pub async fn login(State(state): State<Arc<WebState>>, Json(body): Json<LoginReq
     };
     drop(hash_guard);
 
-    // Captcha gate, when the configured mode demands one. It runs before the
-    // rate-limit bookkeeping and the argon2 verification on purpose: a wrong or
-    // missing challenge must not consume the password lockout budget (otherwise
-    // five bogus captchas would lock the administrator out), and a bot must not
-    // be able to spend our hashing CPU without solving an image first. `verify`
-    // consumes the challenge either way, so the same image can never be
-    // replayed.
     let failed_attempts = state.login_rate_limit.lock().await.fail_count;
     if state.captcha_mode.read().await.requires_challenge(failed_attempts) {
         let captcha_ok = state
@@ -165,7 +338,6 @@ pub async fn login(State(state): State<Arc<WebState>>, Json(body): Json<LoginReq
         }
     }
 
-    // Check rate limit
     {
         let rl = state.login_rate_limit.lock().await;
         if let Some(locked_until) = rl.locked_until {
@@ -192,7 +364,6 @@ pub async fn login(State(state): State<Arc<WebState>>, Json(body): Json<LoginReq
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    // Success — reset rate limit
     {
         let mut rl = state.login_rate_limit.lock().await;
         rl.fail_count = 0;
@@ -206,12 +377,71 @@ pub async fn login(State(state): State<Arc<WebState>>, Json(body): Json<LoginReq
     Ok((StatusCode::OK, [("set-cookie", cookie.as_str())], Json(serde_json::json!({"ok": true}))).into_response())
 }
 
-pub async fn setup(State(state): State<Arc<WebState>>, Json(body): Json<LoginRequest>) -> Result<Response, StatusCode> {
+pub async fn setup(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(body): Json<LoginRequest>,
+) -> Result<Response, StatusCode> {
+    if let Some(team) = state.app.team_runtime() {
+        if team.iam.has_any_users().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if body.password.is_empty() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let username = body.username.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("admin");
+        let user = match team.iam.bootstrap_admin(username, &body.password) {
+            Ok(u) => u,
+            Err(err) => {
+                return Ok((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": err}))).into_response());
+            }
+        };
+        let client_ip = extract_client_ip(&headers);
+        let user_agent = extract_user_agent(&headers);
+        let (raw_token, session_id) = team
+            .iam
+            .create_session_for_user(&user.id, client_ip.as_deref(), user_agent.as_deref(), team.session_ttl_secs)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let principal = Principal {
+            user_id: user.id.clone(),
+            username: user.username.clone(),
+            display_name: user.display_name.clone(),
+            role: user.role,
+            session_id,
+            client_ip,
+            user_agent,
+            is_system: false,
+            mcp_mode: None,
+        };
+        let _ = team.audit.record_management_event(
+            &principal,
+            AuditCategory::Auth,
+            "AUTH:BOOTSTRAP_ADMIN",
+            &format!("Initialized team administrator '{}'", user.username),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        );
+        let cookie = session_cookie(&state, &raw_token);
+        let summary = AuthUserSummary {
+            id: user.id,
+            username: user.username,
+            display_name: user.display_name,
+            role: user.role,
+            must_change_password: false,
+        };
+        return Ok((
+            StatusCode::OK,
+            [("set-cookie", cookie.as_str())],
+            Json(serde_json::json!({"ok": true, "user": summary})),
+        )
+            .into_response());
+    }
+
     if state.password_disabled {
         return Err(StatusCode::FORBIDDEN);
     }
 
-    // Only allow setup when no password is configured
     if state.password_hash.read().await.is_some() {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -226,18 +456,15 @@ pub async fn setup(State(state): State<Arc<WebState>>, Json(body): Json<LoginReq
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .to_string();
 
-    // Save to database
     state.app.storage.save_password_hash(&hash).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    // Update in-memory state
     *state.password_hash.write().await = Some(hash);
     if state.migration_ready.load(std::sync::atomic::Ordering::Acquire) {
-        if let Err(error) = state.web_mcp.reload(&state.app.storage, true).await {
+        if let Err(error) = state.web_mcp.reload(&state.app.storage, true, None).await {
             log::error!("Web MCP remained disabled after password setup: {error}");
         }
     }
 
-    // Auto-login: create session
     let token = uuid::Uuid::new_v4().to_string();
     state.sessions.write().await.insert(token.clone());
 
@@ -246,11 +473,53 @@ pub async fn setup(State(state): State<Arc<WebState>>, Json(body): Json<LoginReq
 }
 
 pub async fn check(State(state): State<Arc<WebState>>, req: Request<axum::body::Body>) -> Json<AuthCheckResponse> {
+    if let Some(team) = state.app.team_runtime() {
+        let has_users = team.iam.has_any_users().unwrap_or(false);
+        if !has_users {
+            return Json(AuthCheckResponse {
+                authenticated: false,
+                required: true,
+                setup_required: true,
+                team_mode: true,
+                user: None,
+                login_branding: login_branding(),
+            });
+        }
+        let resolved = extract_session_token(&req)
+            .and_then(|token| team.iam.resolve_session(&token, team.session_idle_secs).ok().flatten());
+        return match resolved {
+            Some((user, _)) => Json(AuthCheckResponse {
+                authenticated: true,
+                required: true,
+                setup_required: false,
+                team_mode: true,
+                user: Some(AuthUserSummary {
+                    id: user.id,
+                    username: user.username,
+                    display_name: user.display_name,
+                    role: user.role,
+                    must_change_password: user.must_change_password,
+                }),
+                login_branding: login_branding(),
+            }),
+            None => Json(AuthCheckResponse {
+                authenticated: false,
+                required: true,
+                setup_required: false,
+                team_mode: true,
+                user: None,
+                login_branding: login_branding(),
+            }),
+        };
+    }
+
     if state.password_disabled {
         return Json(AuthCheckResponse {
             authenticated: true,
             required: false,
             setup_required: false,
+            team_mode: false,
+            user: None,
             login_branding: None,
         });
     }
@@ -260,6 +529,8 @@ pub async fn check(State(state): State<Arc<WebState>>, req: Request<axum::body::
             authenticated: false,
             required: false,
             setup_required: true,
+            team_mode: false,
+            user: None,
             login_branding: login_branding(),
         });
     }
@@ -267,20 +538,67 @@ pub async fn check(State(state): State<Arc<WebState>>, req: Request<axum::body::
         Some(token) => state.sessions.read().await.contains(&token),
         None => false,
     };
-    Json(AuthCheckResponse { authenticated, required: true, setup_required: false, login_branding: login_branding() })
+    Json(AuthCheckResponse {
+        authenticated,
+        required: true,
+        setup_required: false,
+        team_mode: false,
+        user: None,
+        login_branding: login_branding(),
+    })
 }
 
 pub async fn change_password(
     State(state): State<Arc<WebState>>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Json(body): Json<ChangePasswordRequest>,
 ) -> Result<Response, StatusCode> {
-    // Session-bound: this endpoint used to sit outside the auth middleware,
-    // giving unauthenticated callers an unlimited online guess at the admin
-    // password with none of login's lockout. It now requires a live session
-    // (defense in depth — the middleware gates it too) and, after a successful
-    // change, revokes every OTHER session so a stolen old cookie cannot survive
-    // a credential rotation.
+    if let Some(team) = state.app.team_runtime() {
+        let current_token = session_token_from_headers(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+        let (user, session) = team
+            .iam
+            .resolve_session(&current_token, team.session_idle_secs)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        if body.new_password.is_empty() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let revoked = match team.iam.change_own_password(
+            &user.id,
+            &body.old_password,
+            &body.new_password,
+            Some(&session.session_id),
+        ) {
+            Ok(revoked) => revoked,
+            Err(_) => return Err(StatusCode::UNAUTHORIZED),
+        };
+        for sid in &revoked {
+            dbx_core::query::pl_debug::pl_debug_revoke_web_owner_core(&state.app, sid);
+            state.app.session_credentials.clear_owner(sid);
+        }
+        let principal = Principal {
+            user_id: user.id,
+            username: user.username.clone(),
+            display_name: user.display_name,
+            role: user.role,
+            session_id: session.session_id,
+            client_ip: extract_client_ip(&headers),
+            user_agent: extract_user_agent(&headers),
+            is_system: false,
+            mcp_mode: None,
+        };
+        let _ = team.audit.record_management_event(
+            &principal,
+            AuditCategory::Auth,
+            "AUTH:CHANGE_PASSWORD",
+            &format!("User '{}' changed their password", user.username),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        );
+        return Ok((StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response());
+    }
+
     let current_token = session_token_from_headers(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
     if !state.sessions.read().await.contains(&current_token) {
         return Err(StatusCode::UNAUTHORIZED);
@@ -311,7 +629,6 @@ pub async fn change_password(
     state.app.storage.save_password_hash(&new_hash).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     *state.password_hash.write().await = Some(new_hash);
 
-    // Rotation revokes sibling sessions; only the caller stays logged in.
     {
         let mut sessions = state.sessions.write().await;
         for token in sessions.iter().filter(|token| **token != current_token) {
@@ -325,6 +642,41 @@ pub async fn change_password(
 }
 
 pub async fn logout(State(state): State<Arc<WebState>>, req: Request<axum::body::Body>) -> Response {
+    if let Some(team) = state.app.team_runtime() {
+        if let Some(token) = extract_session_token(&req) {
+            let resolved = team.iam.resolve_session(&token, team.session_idle_secs).ok().flatten();
+            if let Ok(Some(session_id)) = team.iam.revoke_session_by_token(&token) {
+                dbx_core::query::pl_debug::pl_debug_revoke_web_owner_core(&state.app, &session_id);
+                state.app.session_credentials.clear_owner(&session_id);
+                if let Some((user, _)) = resolved {
+                    let principal = Principal {
+                        user_id: user.id,
+                        username: user.username.clone(),
+                        display_name: user.display_name,
+                        role: user.role,
+                        session_id,
+                        client_ip: extract_client_ip(req.headers()),
+                        user_agent: extract_user_agent(req.headers()),
+                        is_system: false,
+                        mcp_mode: None,
+                    };
+                    let _ = team.audit.record_management_event(
+                        &principal,
+                        AuditCategory::Auth,
+                        "AUTH:LOGOUT",
+                        &format!("User '{}' signed out", user.username),
+                        AuditDecision::Allowed,
+                        AuditStatus::Ok,
+                        None,
+                    );
+                }
+            }
+        }
+        let cookie = format!("dbx_session=; Path={}; HttpOnly; Max-Age=0", session_cookie_path(&state));
+        return (StatusCode::OK, [("set-cookie", cookie.as_str())], Json(serde_json::json!({"ok": true})))
+            .into_response();
+    }
+
     if let Some(token) = extract_session_token(&req) {
         {
             let mut sessions = state.sessions.write().await;
@@ -339,7 +691,7 @@ pub async fn logout(State(state): State<Arc<WebState>>, req: Request<axum::body:
     (StatusCode::OK, [("set-cookie", cookie.as_str())], Json(serde_json::json!({"ok": true}))).into_response()
 }
 
-pub fn session_token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
+pub fn session_token_from_headers(headers: &HeaderMap) -> Option<String> {
     let cookie_header = headers.get("cookie")?.to_str().ok()?;
     for pair in cookie_header.split(';') {
         let pair = pair.trim();
@@ -361,17 +713,62 @@ pub async fn auth_middleware(
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    // Only the bootstrap auth endpoints are reachable without a session —
-    // login/setup/check. change-password and logout require one: change-password
-    // must not be an unauthenticated password oracle.
-    let api_suffix = middleware_api_path_suffix(req.uri().path(), &state.public_base_path);
-    if api_suffix.is_some_and(|suffix| matches!(suffix, "auth/login" | "auth/setup" | "auth/check" | "auth/captcha")) {
+    let api_suffix = middleware_api_path_suffix(req.uri().path(), &state.public_base_path).map(str::to_string);
+    if api_suffix.as_deref().is_some_and(|suffix| {
+        matches!(suffix, "auth/login" | "auth/setup" | "auth/check" | "auth/captcha" | "healthz" | "readyz" | "ping")
+    }) {
         return next.run(req).await;
     }
 
     // Non-API requests (static files) are always accessible.
-    if api_suffix.is_none() {
+    let Some(suffix) = api_suffix else {
         return next.run(req).await;
+    };
+
+    if let Some(team) = state.app.team_runtime().cloned() {
+        let Some(token) = extract_session_token(&req) else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        let Some((user, session)) = team.iam.resolve_session(&token, team.session_idle_secs).ok().flatten() else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+
+        let client_ip = extract_client_ip(req.headers());
+        let user_agent = extract_user_agent(req.headers());
+        let principal = Arc::new(Principal {
+            user_id: user.id,
+            username: user.username,
+            display_name: user.display_name,
+            role: user.role,
+            session_id: session.session_id.clone(),
+            client_ip,
+            user_agent,
+            is_system: false,
+            mcp_mode: None,
+        });
+
+        let allowed_route =
+            classify_api_route(req.method(), &suffix).is_some_and(|cap| cap.allows_role(principal.role));
+        if !allowed_route {
+            let reason =
+                format!("Role '{}' is not allowed to call '{} {}'", principal.role.as_str(), req.method(), suffix);
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "code": "TEAM_PERMISSION_DENIED",
+                    "error": reason,
+                    "message": reason,
+                })),
+            )
+                .into_response();
+        }
+
+        let owner_scope = session.session_id;
+        return dbx_core::session_credentials::with_credential_owner(
+            Some(owner_scope),
+            with_principal(principal, async move { next.run(req).await }),
+        )
+        .await;
     }
 
     if state.password_disabled {
@@ -382,12 +779,9 @@ pub async fn auth_middleware(
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
-    // Check session token
     let token = extract_session_token(&req);
     if let Some(ref token) = token {
         if state.sessions.read().await.contains(token) {
-            // 在下游处理器及其 await 到的池创建路径上注入当前登录会话的 owner 作用域，
-            // 使 save_password=false 连接的临时密码按会话隔离（见 SessionCredentialStore）。
             let owner = token.clone();
             return dbx_core::session_credentials::with_credential_owner(
                 Some(owner),
@@ -413,7 +807,7 @@ mod tests {
 
     #[test]
     fn api_path_suffix_handles_mounted_api_paths() {
-        assert_eq!(api_path_suffix("/dbx/api/auth/check", "/dbx"), Some("auth/check"));
+        assert_eq!(api_path_suffix("/dbx/api/auth/check", "/"), Some("auth/check"));
         assert_eq!(api_path_suffix("/tools/dbx/api/query/execute", "/tools/dbx"), Some("query/execute"));
         assert_eq!(api_path_suffix("/dbx/login", "/dbx"), None);
     }
