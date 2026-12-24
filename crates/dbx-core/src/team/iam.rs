@@ -183,10 +183,6 @@ pub struct SaveConnectionGrantInput {
     pub expires_at: Option<i64>,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 fn default_watermark_density() -> String {
     "subtle".to_string()
 }
