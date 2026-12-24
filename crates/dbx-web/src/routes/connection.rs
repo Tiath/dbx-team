@@ -49,6 +49,14 @@ struct SessionCredentialWrites {
 }
 
 fn connection_credential_owner(state: &WebState, headers: &HeaderMap) -> String {
+    if state.is_team_mode() {
+        if let Some(owner) = dbx_core::session_credentials::current_credential_owner() {
+            return owner;
+        }
+        if let Some(principal) = dbx_core::team::current_principal() {
+            return principal.session_id.clone();
+        }
+    }
     if state.password_disabled {
         String::new()
     } else {

@@ -216,6 +216,7 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
         || path.starts_with("query/large-value/prepare-download")
         || path.starts_with("mongo/dump")
         || path.starts_with("mongo/export")
+        || path == "document-store/download-gridfs-file"
     {
         return Some(RouteCapability::ExportMember);
     }
@@ -237,6 +238,8 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
             | "connection/prewarm"
             | "connection/identifier-quote"
             | "connection/session-credential-status"
+            | "connection/forget-session-credential"
+            | "connection/replace-nacos-session-credential"
             | "connection/session-credential/forget"
             | "connection/session-credential/nacos"
     ) || path.starts_with("query/")
@@ -246,6 +249,7 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
         || path.starts_with("data-compare/")
         || path.starts_with("redis/")
         || path.starts_with("mongo/")
+        || path.starts_with("document-store/")
         || path.starts_with("document/")
         || path.starts_with("import/")
         || path.starts_with("table-import/")
@@ -365,5 +369,163 @@ mod tests {
             assert!(cap.allows_role(TeamRole::Member));
             assert!(!cap.allows_role(TeamRole::Auditor));
         }
+
+        for path in [
+            "document-store/list-databases",
+            "document-store/list-collections",
+            "document-store/find-documents",
+            "document-store/count-documents",
+            "document-store/dynamodb-describe-table",
+            "document-store/elasticsearch-count-documents",
+            "document-store/elasticsearch/index-metadata",
+            "document-store/elasticsearch/documents/delete-all",
+            "document-store/insert-document",
+            "document-store/update-document",
+            "document-store/delete-document",
+            "document-store/meilisearch/search",
+            "connection/forget-session-credential",
+            "connection/replace-nacos-session-credential",
+        ] {
+            let cap = classify_api_route(&Method::POST, path).expect(path);
+            assert_eq!(cap, RouteCapability::DatabaseMember, "POST {path}");
+            assert!(cap.allows_role(TeamRole::Admin));
+            assert!(cap.allows_role(TeamRole::Member));
+            assert!(!cap.allows_role(TeamRole::Auditor));
+        }
+
+        let gridfs_dl = classify_api_route(&Method::POST, "document-store/download-gridfs-file").unwrap();
+        assert_eq!(gridfs_dl, RouteCapability::ExportMember);
+        assert!(gridfs_dl.allows_role(TeamRole::Admin));
+        assert!(gridfs_dl.allows_role(TeamRole::Member));
+        assert!(!gridfs_dl.allows_role(TeamRole::Auditor));
+    }
+
+    fn sample_path_from_route_pattern(raw_path: &str) -> String {
+        let mut out = String::new();
+        let mut chars = raw_path.trim_matches('/').chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '{' {
+                let is_wildcard = chars.peek() == Some(&'*');
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        break;
+                    }
+                }
+                out.push_str(if is_wildcard { "sub/path" } else { "sample-id" });
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn extract_mounted_routes(source: &str) -> Vec<(Method, String)> {
+        let test_mod_pos = source.find("#[cfg(test)]\nmod tests").or_else(|| source.find("#[cfg(test)]\r\nmod tests"));
+        let prod_src = test_mod_pos.map_or(source, |idx| &source[..idx]);
+        let needle = ".route(";
+        let mut results = Vec::new();
+        let mut search_from = 0;
+        while let Some(rel) = prod_src[search_from..].find(needle) {
+            let args_start = search_from + rel + needle.len();
+            let rest = prod_src[args_start..].trim_start();
+            search_from = args_start;
+            let Some(after_quote) = rest.strip_prefix('"') else {
+                continue;
+            };
+            let Some(end_quote) = after_quote.find('"') else {
+                continue;
+            };
+            let raw_path = &after_quote[..end_quote];
+            let after_path = &after_quote[end_quote + 1..];
+            let Some(comma_idx) = after_path.find(',') else {
+                continue;
+            };
+            let handler_start = &after_path[comma_idx + 1..];
+            let mut depth: i32 = 1;
+            let mut in_str = false;
+            let mut escape = false;
+            let mut end_idx = handler_start.len();
+            for (idx, ch) in handler_start.char_indices() {
+                if in_str {
+                    if escape {
+                        escape = false;
+                    } else if ch == '\\' {
+                        escape = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => in_str = true,
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = idx;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !raw_path.starts_with('/') {
+                continue;
+            }
+            let handler_expr = &handler_start[..end_idx];
+            let mut found_any = false;
+            for (kw, method) in [
+                ("get(", Method::GET),
+                ("post(", Method::POST),
+                ("put(", Method::PUT),
+                ("delete(", Method::DELETE),
+                ("patch(", Method::PATCH),
+            ] {
+                let mut start = 0;
+                while let Some(pos) = handler_expr[start..].find(kw) {
+                    let abs = start + pos;
+                    let prev_ok = abs == 0
+                        || (!handler_expr.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                            && handler_expr.as_bytes()[abs - 1] != b'_');
+                    if prev_ok {
+                        results.push((method.clone(), raw_path.to_string()));
+                        found_any = true;
+                        break;
+                    }
+                    start = abs + kw.len();
+                }
+            }
+            if !found_any {
+                results.push((Method::GET, raw_path.to_string()));
+            }
+        }
+        results
+    }
+
+    #[test]
+    fn every_mounted_web_api_route_is_explicitly_classified() {
+        let sources = [
+            ("main.rs", include_str!("../main.rs")),
+            ("routes/pl_debug.rs", include_str!("../routes/pl_debug.rs")),
+            ("team/mod.rs", include_str!("mod.rs")),
+        ];
+        let mut checked = 0usize;
+        let mut unclassified = Vec::new();
+        for (file, src) in sources {
+            for (method, raw_path) in extract_mounted_routes(src) {
+                let sample_path = sample_path_from_route_pattern(&raw_path);
+                checked += 1;
+                if classify_api_route(&method, &sample_path).is_none() {
+                    unclassified.push(format!("[{file}] {method} {raw_path} (tested as '{sample_path}')"));
+                }
+            }
+        }
+        assert!(checked >= 850, "expected to scan all mounted web API routes, only found {checked}");
+        assert!(
+            unclassified.is_empty(),
+            "Found {} mounted web API route(s) missing from classify_api_route (would 403 even for admin):\n{}",
+            unclassified.len(),
+            unclassified.join("\n")
+        );
     }
 }

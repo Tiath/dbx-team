@@ -161,7 +161,8 @@ mod tests {
                 .route("/auth/login", post(crate::auth::login))
                 .route("/auth/logout", post(crate::auth::logout))
                 .route("/connection/save", post(|| async { "saved" }))
-                .route("/query/execute", post(|| async { "executed" })),
+                .route("/query/execute", post(|| async { "executed" }))
+                .route("/document-store/list-collections", post(|| async { "collections" })),
         )
         .layer(middleware::from_fn_with_state(web_state.clone(), crate::auth::auth_middleware))
         .with_state(web_state);
@@ -188,6 +189,15 @@ mod tests {
             .unwrap();
         assert_eq!(setup_resp.status(), StatusCode::OK);
         let admin_cookie = extract_cookie(&setup_resp);
+
+        // Regression (#10): Admin can call /api/document-store/* (Elasticsearch / MongoDB / vector indices)
+        let admin_doc_collections = client
+            .post(format!("http://{addr}/api/document-store/list-collections"))
+            .header(header::COOKIE, &admin_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(admin_doc_collections.status(), StatusCode::OK);
 
         // 3. Admin creates a member and an auditor
         let create_member = client
@@ -398,6 +408,14 @@ mod tests {
             .unwrap();
         assert_eq!(member_save_conn.status(), StatusCode::FORBIDDEN);
 
+        let member_doc_collections = client
+            .post(format!("http://{addr}/api/document-store/list-collections"))
+            .header(header::COOKIE, &member_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member_doc_collections.status(), StatusCode::OK);
+
         let member_verify_audit = client
             .get(format!("http://{addr}/api/team/audit/verify"))
             .header(header::COOKIE, &member_cookie)
@@ -470,6 +488,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(auditor_exec.status(), StatusCode::FORBIDDEN);
+
+        let auditor_doc_collections = client
+            .post(format!("http://{addr}/api/document-store/list-collections"))
+            .header(header::COOKIE, &auditor_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auditor_doc_collections.status(), StatusCode::FORBIDDEN);
 
         let auditor_verify = client
             .get(format!("http://{addr}/api/team/audit/verify"))
