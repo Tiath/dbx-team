@@ -403,7 +403,7 @@ if (isOpen.value) beginDraft();
               <button
                 type="button"
                 :data-date-time-picker-day="calendarDayValue(day)"
-                class="flex h-8 w-full items-center justify-center rounded-md text-xs tabular-nums outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/60"
+                class="flex h-8 w-full items-center justify-center rounded-md text-xs tabular-nums outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-35"
                 :class="[isOutsideVisibleMonth(day) ? 'text-muted-foreground' : 'text-foreground', isSameDay(day, draft) ? 'bg-primary text-primary-foreground hover:bg-primary/90' : 'hover:bg-muted', isSameDay(day, today) && !isSameDay(day, draft) ? 'ring-1 ring-primary/50' : '']"
                 :disabled="disabled || !isCalendarDateSelectable(day)"
                 :tabindex="isSameDay(day, calendarFocus) ? 0 : -1"

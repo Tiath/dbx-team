@@ -3,10 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowRight, Check, CheckCircle2, Clock, Copy, Database, Download, Eye, History, KeyRound, Loader2, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Sparkles, Trash2, UserCheck, Users } from "@lucide/vue";
+import { ArrowRight, CalendarClock, Check, CheckCircle2, ChevronDown, Clock, Copy, Database, Download, Eye, History, KeyRound, Loader2, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Sparkles, Trash2, UserCheck, Users } from "@lucide/vue";
 import DangerConfirmDialog from "@/components/editor/DangerConfirmDialog.vue";
 import DatabaseIcon from "@/components/icons/DatabaseIcon.vue";
 import McpHttpClientConfigPanel from "@/components/settings/McpHttpClientConfigPanel.vue";
+import TeamGrantDeadlinePicker from "@/components/team/TeamGrantDeadlinePicker.vue";
 import TeamScreenWatermark from "@/components/team/TeamScreenWatermark.vue";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -26,6 +27,7 @@ import { copyToClipboard } from "@/lib/common/clipboard";
 import type { McpHttpClientTab } from "@/lib/mcp/mcpConfigTemplates";
 import { defaultTeamWatermarkSettings, type AuthenticatedTeamUser, type TeamRole, type TeamWatermarkSettings, type WatermarkDensity } from "@/lib/startup/startupAuthentication";
 import { buildAuditConnectionOptions, buildAuditEngineOptions, normalizeAuditDbType, resolveAuditEngineLabel, type AuditConnectionOption, type AuditEngineOption } from "@/lib/team/auditFilterOptions";
+import { buildEffectiveConnectionGrantItems, defaultCustomGrantExpirySec, formatGrantDeadlineMinute } from "@/lib/team/grantValidity";
 import {
   adminRevokeMcpToken,
   changeOwnPassword,
@@ -189,7 +191,8 @@ const matrixExtraDbs = ref<string[]>([]);
 const matrixWildcardPerms = ref<PermSet>(emptyPermSet());
 const matrixDbPerms = ref<Record<string, PermSet>>({});
 const matrixDefaultPreset = ref<MatrixValidityPreset>("permanent");
-const matrixCustomExpiresLocal = ref("");
+const matrixCustomExpiresSec = ref<number>(defaultCustomGrantExpirySec(Math.floor(Date.now() / 1000)));
+const matrixCustomPickerOpen = ref(false);
 const matrixWildcardValidity = ref<MatrixRowValidity>({ kind: "preset", preset: "permanent" });
 const matrixDbValidity = ref<Record<string, MatrixRowValidity>>({});
 const matrixTouchedRowKeys = ref<string[]>([]);
@@ -226,10 +229,12 @@ const auditFilterDecision = ref("");
 const auditFilterStatus = ref("");
 const auditFilterKeyword = ref("");
 
-// Profile self password change
+// Profile self password change & effective authorizations filter
 const oldPassword = ref("");
 const newOwnPassword = ref("");
 const confirmOwnPassword = ref("");
+const myGrantsSearchQuery = ref("");
+const refreshingMyGrants = ref(false);
 
 function emptyPermSet(): PermSet {
   return {
@@ -282,18 +287,6 @@ const availableTabs = computed<Array<{ id: TeamTabId; label: string }>>(() => {
 
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
-}
-
-function toDatetimeLocalInputValue(date: Date): string {
-  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
-}
-
-function defaultCustomDatetimeLocal(): string {
-  return toDatetimeLocalInputValue(new Date((nowUnixSec.value + 4 * 3600) * 1000));
-}
-
-function minCustomDatetimeLocal(): string {
-  return toDatetimeLocalInputValue(new Date((nowUnixSec.value + 60) * 1000));
 }
 
 function isGrantExpired(grant: { expiresAt?: number | null }): boolean {
@@ -818,17 +811,31 @@ function markMatrixRowTouched(rowKey: string) {
   }
 }
 
+function ensureValidMatrixCustomExpiresSec(): number {
+  if (!Number.isFinite(matrixCustomExpiresSec.value) || matrixCustomExpiresSec.value <= nowUnixSec.value) {
+    matrixCustomExpiresSec.value = defaultCustomGrantExpirySec(nowUnixSec.value);
+  }
+  return matrixCustomExpiresSec.value;
+}
+
 function defaultValidityForNewRow(): MatrixRowValidity {
-  if (matrixDefaultPreset.value === "custom" && !matrixCustomExpiresLocal.value) {
-    matrixCustomExpiresLocal.value = defaultCustomDatetimeLocal();
+  if (matrixDefaultPreset.value === "custom") {
+    ensureValidMatrixCustomExpiresSec();
   }
   return { kind: "preset", preset: matrixDefaultPreset.value };
 }
 
-function rowValiditySelectValue(val?: MatrixRowValidity): string {
-  if (!val) return "preset:permanent";
-  if (val.kind === "timestamp") return `ts:${val.expiresAt}`;
-  return `preset:${val.preset}`;
+function rowValidityActivePreset(val?: MatrixRowValidity): MatrixValidityPreset | "timestamp" {
+  if (!val) return "permanent";
+  if (val.kind === "timestamp") return "timestamp";
+  return val.preset;
+}
+
+function rowValidityCurrentExpiresAt(val?: MatrixRowValidity): number | null {
+  if (!val) return null;
+  if (val.kind === "timestamp") return val.expiresAt;
+  if (val.preset === "custom") return matrixCustomExpiresSec.value;
+  return null;
 }
 
 function rowValidityDisplayText(val?: MatrixRowValidity): string {
@@ -838,7 +845,8 @@ function rowValidityDisplayText(val?: MatrixRowValidity): string {
   }
   if (val.preset === "permanent") return isZh.value ? "长期有效" : "Permanent";
   if (val.preset === "custom") {
-    return matrixCustomExpiresLocal.value ? `⏱ ${matrixCustomExpiresLocal.value.replace("T", " ")}` : isZh.value ? "⏱ 自定义时间" : "⏱ Custom";
+    const ts = matrixCustomExpiresSec.value;
+    return ts > 0 ? `⏱ ${formatGrantRemaining(ts)} (${formatShortDeadline(ts)})` : isZh.value ? "⏱ 自定义时间" : "⏱ Custom";
   }
   const found = matrixValidityPresetOptions.value.find((opt) => opt.id === val.preset);
   return found ? found.shortLabel : val.preset;
@@ -854,26 +862,7 @@ function getMatrixDbValidity(dbName: string): MatrixRowValidity {
   return matrixDbValidity.value[key] ?? { kind: "preset", preset: "permanent" };
 }
 
-function setMatrixRowValidityFromSelect(target: "wildcard" | string, rawValue: unknown) {
-  const text = String(rawValue ?? "");
-  let next: MatrixRowValidity;
-  if (text.startsWith("ts:")) {
-    const ts = Number(text.slice(3));
-    next = Number.isFinite(ts) && ts > 0 ? { kind: "timestamp", expiresAt: ts } : { kind: "preset", preset: "permanent" };
-  } else if (text === "extend:2h" || text === "extend:24h") {
-    const addSecs = text === "extend:24h" ? 86400 : 7200;
-    const current = target === "wildcard" ? matrixWildcardValidity.value : getMatrixDbValidity(target);
-    const base = current.kind === "timestamp" && current.expiresAt > nowUnixSec.value ? current.expiresAt : nowUnixSec.value;
-    next = { kind: "timestamp", expiresAt: base + addSecs };
-  } else {
-    const presetRaw = text.startsWith("preset:") ? text.slice(7) : text;
-    const preset: MatrixValidityPreset = presetRaw === "1h" || presetRaw === "4h" || presetRaw === "24h" || presetRaw === "7d" || presetRaw === "custom" ? presetRaw : "permanent";
-    if (preset === "custom" && !matrixCustomExpiresLocal.value) {
-      matrixCustomExpiresLocal.value = defaultCustomDatetimeLocal();
-    }
-    next = { kind: "preset", preset };
-  }
-
+function assignMatrixRowValidity(target: "wildcard" | string, next: MatrixRowValidity) {
   if (target === "wildcard") {
     matrixWildcardValidity.value = next;
     markMatrixRowTouched("*");
@@ -888,6 +877,21 @@ function setMatrixRowValidityFromSelect(target: "wildcard" | string, rawValue: u
   matrixDirty.value = true;
 }
 
+function setMatrixRowPreset(target: "wildcard" | string, preset: "permanent" | "1h" | "4h" | "24h" | "7d") {
+  assignMatrixRowValidity(target, { kind: "preset", preset });
+}
+
+function extendMatrixRowValidity(target: "wildcard" | string, addSecs: number) {
+  const current = target === "wildcard" ? matrixWildcardValidity.value : getMatrixDbValidity(target);
+  const currentTs = rowValidityCurrentExpiresAt(current);
+  const base = currentTs && currentTs > nowUnixSec.value ? currentTs : nowUnixSec.value;
+  assignMatrixRowValidity(target, { kind: "timestamp", expiresAt: base + addSecs });
+}
+
+function setMatrixRowCustomTimestamp(target: "wildcard" | string, expiresAt: number) {
+  assignMatrixRowValidity(target, { kind: "timestamp", expiresAt });
+}
+
 const activeMatrixRowCount = computed<number>(() => {
   let count = hasAnyPerm(matrixWildcardPerms.value) ? 1 : 0;
   for (const perms of Object.values(matrixDbPerms.value)) {
@@ -896,24 +900,37 @@ const activeMatrixRowCount = computed<number>(() => {
   return count;
 });
 
-const activeRowsDifferFromDefaultPreset = computed<boolean>(() => {
+function rowMatchesDefaultPreset(v: MatrixRowValidity): boolean {
   const targetPreset = matrixDefaultPreset.value;
-  if (hasAnyPerm(matrixWildcardPerms.value)) {
-    const w = matrixWildcardValidity.value;
-    if (w.kind !== "preset" || w.preset !== targetPreset) return true;
+  if (targetPreset === "custom") {
+    if (v.kind === "preset" && v.preset === "custom") return true;
+    return v.kind === "timestamp" && v.expiresAt === matrixCustomExpiresSec.value;
+  }
+  return v.kind === "preset" && v.preset === targetPreset;
+}
+
+const activeRowsDifferFromDefaultPreset = computed<boolean>(() => {
+  if (hasAnyPerm(matrixWildcardPerms.value) && !rowMatchesDefaultPreset(matrixWildcardValidity.value)) {
+    return true;
   }
   for (const [dbName, perms] of Object.entries(matrixDbPerms.value)) {
     if (!hasAnyPerm(perms)) continue;
     const v = matrixDbValidity.value[dbName] ?? { kind: "preset", preset: "permanent" };
-    if (v.kind !== "preset" || v.preset !== targetPreset) return true;
+    if (!rowMatchesDefaultPreset(v)) return true;
   }
   return false;
 });
 
 function selectMatrixDefaultPreset(preset: MatrixValidityPreset) {
+  const wasCustom = matrixDefaultPreset.value === "custom";
   matrixDefaultPreset.value = preset;
-  if (preset === "custom" && !matrixCustomExpiresLocal.value) {
-    matrixCustomExpiresLocal.value = defaultCustomDatetimeLocal();
+  if (preset === "custom") {
+    ensureValidMatrixCustomExpiresSec();
+    if (!wasCustom) {
+      matrixCustomPickerOpen.value = true;
+    }
+  } else {
+    matrixCustomPickerOpen.value = false;
   }
   // Automatically apply to any rows newly toggled or edited during this unsaved session!
   let updatedAny = false;
@@ -936,8 +953,8 @@ function selectMatrixDefaultPreset(preset: MatrixValidityPreset) {
 
 function applyDefaultPresetToAllActiveMatrixRows() {
   const preset = matrixDefaultPreset.value;
-  if (preset === "custom" && !matrixCustomExpiresLocal.value) {
-    matrixCustomExpiresLocal.value = defaultCustomDatetimeLocal();
+  if (preset === "custom") {
+    ensureValidMatrixCustomExpiresSec();
   }
   if (hasAnyPerm(matrixWildcardPerms.value)) {
     matrixWildcardValidity.value = { kind: "preset", preset };
@@ -953,7 +970,8 @@ function applyDefaultPresetToAllActiveMatrixRows() {
   matrixDirty.value = true;
 }
 
-function onMatrixCustomExpiresChange() {
+function onMatrixCustomExpiresApply(nextUnixSec: number) {
+  matrixCustomExpiresSec.value = nextUnixSec;
   if (hasAnyPerm(matrixWildcardPerms.value) && matrixWildcardValidity.value.kind === "preset" && matrixWildcardValidity.value.preset === "custom") {
     matrixDirty.value = true;
   }
@@ -1055,7 +1073,8 @@ function hydrateMatrixDraft() {
   matrixExtraDbs.value = [];
   matrixTouchedRowKeys.value = [];
   matrixDefaultPreset.value = "permanent";
-  matrixCustomExpiresLocal.value = defaultCustomDatetimeLocal();
+  matrixCustomPickerOpen.value = false;
+  matrixCustomExpiresSec.value = defaultCustomGrantExpirySec(nowUnixSec.value);
   if (!subj || !connId) {
     matrixWildcardPerms.value = emptyPermSet();
     matrixDbPerms.value = {};
@@ -1140,9 +1159,7 @@ function resolveRowValidityToUnixSec(val: MatrixRowValidity, baseNowSec: number)
     case "7d":
       return { ok: true, expiresAt: baseNowSec + 7 * 86400 };
     case "custom": {
-      const raw = matrixCustomExpiresLocal.value.trim();
-      const parsedMs = raw ? new Date(raw).getTime() : Number.NaN;
-      const parsedSec = Math.floor(parsedMs / 1000);
+      const parsedSec = matrixCustomExpiresSec.value;
       if (!Number.isFinite(parsedSec) || parsedSec <= baseNowSec) {
         return {
           ok: false,
@@ -1267,6 +1284,32 @@ async function handleQuickExtendGrant(grant: ConnectionGrant, addSeconds: number
     hydrateMatrixDraft();
     emit("grants-changed");
     notifySuccess(isZh.value ? `授权已顺延至 ${formatTimeSec(nextExpiresAt)}` : `Extended grant until ${formatTimeSec(nextExpiresAt)}`);
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function handleSetGrantCustomExpiry(grant: ConnectionGrant, nextExpiresAt: number) {
+  loading.value = true;
+  clearMessages();
+  try {
+    await upsertConnectionGrant({
+      id: grant.id,
+      connectionId: grant.connectionId,
+      subjectType: grant.subjectType,
+      subjectId: grant.subjectId,
+      allDatabases: grant.allDatabases,
+      databases: grant.databases,
+      perms: grant.perms,
+      expiresAt: nextExpiresAt,
+    });
+    nowUnixSec.value = Math.floor(Date.now() / 1000);
+    await Promise.all([loadAdminData(), loadProfileGrants()]);
+    hydrateMatrixDraft();
+    emit("grants-changed");
+    notifySuccess(isZh.value ? `授权截止时间已更新为 ${formatTimeSec(nextExpiresAt)}` : `Updated grant deadline to ${formatTimeSec(nextExpiresAt)}`);
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -2145,8 +2188,43 @@ async function executeConfirmedDangerAction() {
   }
 }
 
+const ownPasswordValidationMsg = computed<string>(() => {
+  if (newOwnPassword.value && newOwnPassword.value.length < 8) {
+    return isZh.value ? "新密码长度需至少 8 位字符" : "New password must be at least 8 characters";
+  }
+  if (confirmOwnPassword.value && newOwnPassword.value !== confirmOwnPassword.value) {
+    return isZh.value ? "两次输入的新密码不一致" : "New passwords do not match";
+  }
+  return "";
+});
+
+const allEffectiveGrantItems = computed(() => buildEffectiveConnectionGrantItems(myGrants.value, connections.value, allAuditConnectionMap.value, isZh.value, "", engineLabel));
+const filteredEffectiveGrantItems = computed(() => buildEffectiveConnectionGrantItems(myGrants.value, connections.value, allAuditConnectionMap.value, isZh.value, myGrantsSearchQuery.value, engineLabel));
+const totalEffectiveScopeCount = computed<number>(() => allEffectiveGrantItems.value.reduce((sum, item) => sum + item.scopes.length, 0));
+const hasTemporaryMyGrants = computed<boolean>(() => allEffectiveGrantItems.value.some((item) => item.earliestExpiresAt != null || item.scopes.some((s) => s.expiresAt != null)));
+
+async function handleRefreshMyAccess() {
+  if (refreshingMyGrants.value) return;
+  refreshingMyGrants.value = true;
+  clearMessages();
+  try {
+    nowUnixSec.value = Math.floor(Date.now() / 1000);
+    await Promise.all([loadAuditFilterContext(), loadProfileGrants()]);
+    emit("grants-changed");
+    notifySuccess(isZh.value ? "已刷新当前有效授权与 MCP 状态" : "Refreshed effective authorizations");
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    refreshingMyGrants.value = false;
+  }
+}
+
 async function handleChangeOwnPassword() {
   if (!oldPassword.value || !newOwnPassword.value) return;
+  if (newOwnPassword.value.length < 8) {
+    errorMsg.value = isZh.value ? "新密码长度需至少 8 位字符" : "New password must be at least 8 characters";
+    return;
+  }
   if (newOwnPassword.value !== confirmOwnPassword.value) {
     errorMsg.value = isZh.value ? "两次输入的新密码不一致" : "New passwords do not match";
     return;
@@ -2877,13 +2955,15 @@ async function handleChangeOwnPassword() {
                         >
                           {{ opt.label }}
                         </button>
-                        <input
+                        <TeamGrantDeadlinePicker
                           v-if="matrixDefaultPreset === 'custom'"
-                          v-model="matrixCustomExpiresLocal"
-                          type="datetime-local"
-                          :min="minCustomDatetimeLocal()"
-                          class="h-6 rounded border bg-background px-2 font-mono text-[11px] text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                          @change="onMatrixCustomExpiresChange"
+                          v-model="matrixCustomExpiresSec"
+                          v-model:open="matrixCustomPickerOpen"
+                          :now-unix-sec="nowUnixSec"
+                          :is-zh="isZh"
+                          :locale="String(locale)"
+                          :trigger-text="`${formatGrantDeadlineMinute(matrixCustomExpiresSec)} · ${formatGrantRemaining(matrixCustomExpiresSec)}`"
+                          @apply="onMatrixCustomExpiresApply"
                         />
                         <button v-if="activeMatrixRowCount > 0 && activeRowsDifferFromDefaultPreset" type="button" class="ml-auto text-[11px] font-medium text-primary hover:underline cursor-pointer" @click="applyDefaultPresetToAllActiveMatrixRows">
                           {{ isZh ? `应用到本连接全部已开权限 (${activeMatrixRowCount})` : `Apply to all enabled (${activeMatrixRowCount})` }}
@@ -2933,24 +3013,31 @@ async function handleChangeOwnPassword() {
                                 <Switch :model-value="matrixWildcardPerms[col.key]" size="sm" @update:model-value="(val) => setMatrixWildcardCell(col.key, Boolean(val))" />
                               </td>
                               <td class="px-2.5 py-2 text-center whitespace-nowrap">
-                                <Select v-if="hasAnyPerm(matrixWildcardPerms)" :model-value="rowValiditySelectValue(matrixWildcardValidity)" @update:model-value="(val) => setMatrixRowValidityFromSelect('wildcard', val)">
-                                  <SelectTrigger size="sm" :class="`h-6 min-w-[126px] mx-auto px-2 text-[11px] ${isRowValidityTemporary(matrixWildcardValidity) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300' : 'bg-background'} ${teamSelectTriggerClass}`">
-                                    <span class="truncate">{{ rowValidityDisplayText(matrixWildcardValidity) }}</span>
-                                  </SelectTrigger>
-                                  <SelectContent>
-                                    <template v-if="matrixWildcardValidity.kind === 'timestamp'">
-                                      <SelectItem :value="`ts:${matrixWildcardValidity.expiresAt}`" class="text-xs">{{ isZh ? `保持当前截止 (${formatShortDeadline(matrixWildcardValidity.expiresAt)})` : `Keep (${formatShortDeadline(matrixWildcardValidity.expiresAt)})` }}</SelectItem>
-                                      <SelectItem value="extend:2h" class="text-xs">{{ isZh ? "顺延 +2 小时" : "Extend +2 Hours" }}</SelectItem>
-                                      <SelectItem value="extend:24h" class="text-xs">{{ isZh ? "顺延 +24 小时" : "Extend +24 Hours" }}</SelectItem>
-                                    </template>
-                                    <SelectItem value="preset:permanent" class="text-xs">{{ isZh ? "长期有效" : "Permanent" }}</SelectItem>
-                                    <SelectItem value="preset:1h" class="text-xs">{{ isZh ? "限时 1 小时" : "1 Hour" }}</SelectItem>
-                                    <SelectItem value="preset:4h" class="text-xs">{{ isZh ? "限时 4 小时" : "4 Hours" }}</SelectItem>
-                                    <SelectItem value="preset:24h" class="text-xs">{{ isZh ? "限时 24 小时" : "24 Hours" }}</SelectItem>
-                                    <SelectItem value="preset:7d" class="text-xs">{{ isZh ? "限时 7 天" : "7 Days" }}</SelectItem>
-                                    <SelectItem value="preset:custom" class="text-xs">{{ isZh ? "自定义截止时间" : "Custom Deadline" }}</SelectItem>
-                                  </SelectContent>
-                                </Select>
+                                <TeamGrantDeadlinePicker
+                                  v-if="hasAnyPerm(matrixWildcardPerms)"
+                                  :now-unix-sec="nowUnixSec"
+                                  :is-zh="isZh"
+                                  :locale="String(locale)"
+                                  align="center"
+                                  show-preset-bar
+                                  :active-preset="rowValidityActivePreset(matrixWildcardValidity)"
+                                  :current-expires-at="rowValidityCurrentExpiresAt(matrixWildcardValidity)"
+                                  :model-value="rowValidityCurrentExpiresAt(matrixWildcardValidity)"
+                                  @select-preset="(preset) => setMatrixRowPreset('wildcard', preset)"
+                                  @extend="(secs) => extendMatrixRowValidity('wildcard', secs)"
+                                  @apply="(ts) => setMatrixRowCustomTimestamp('wildcard', ts)"
+                                >
+                                  <template #trigger="{ open }">
+                                    <button
+                                      type="button"
+                                      class="inline-flex h-6 min-w-[128px] max-w-[196px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] transition-colors cursor-pointer"
+                                      :class="isRowValidityTemporary(matrixWildcardValidity) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
+                                    >
+                                      <span class="truncate">{{ rowValidityDisplayText(matrixWildcardValidity) }}</span>
+                                      <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
+                                    </button>
+                                  </template>
+                                </TeamGrantDeadlinePicker>
                                 <span v-else class="text-muted-foreground/50">-</span>
                               </td>
                               <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
@@ -2987,26 +3074,31 @@ async function handleChangeOwnPassword() {
                                 <Switch :model-value="getMatrixDbCell(dbName, col.key)" size="sm" @update:model-value="(val) => setMatrixDbCell(dbName, col.key, Boolean(val))" />
                               </td>
                               <td class="px-2.5 py-2 text-center whitespace-nowrap">
-                                <Select v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])" :model-value="rowValiditySelectValue(getMatrixDbValidity(dbName))" @update:model-value="(val) => setMatrixRowValidityFromSelect(dbName, val)">
-                                  <SelectTrigger size="sm" :class="`h-6 min-w-[126px] mx-auto px-2 text-[11px] ${isRowValidityTemporary(getMatrixDbValidity(dbName)) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300' : 'bg-background'} ${teamSelectTriggerClass}`">
-                                    <span class="truncate">{{ rowValidityDisplayText(getMatrixDbValidity(dbName)) }}</span>
-                                  </SelectTrigger>
-                                  <SelectContent>
-                                    <template v-if="getMatrixDbValidity(dbName).kind === 'timestamp'">
-                                      <SelectItem :value="`ts:${(getMatrixDbValidity(dbName) as { kind: 'timestamp'; expiresAt: number }).expiresAt}`" class="text-xs">
-                                        {{ isZh ? `保持当前截止 (${formatShortDeadline((getMatrixDbValidity(dbName) as { kind: "timestamp"; expiresAt: number }).expiresAt)})` : `Keep (${formatShortDeadline((getMatrixDbValidity(dbName) as { kind: "timestamp"; expiresAt: number }).expiresAt)})` }}
-                                      </SelectItem>
-                                      <SelectItem value="extend:2h" class="text-xs">{{ isZh ? "顺延 +2 小时" : "Extend +2 Hours" }}</SelectItem>
-                                      <SelectItem value="extend:24h" class="text-xs">{{ isZh ? "顺延 +24 小时" : "Extend +24 Hours" }}</SelectItem>
-                                    </template>
-                                    <SelectItem value="preset:permanent" class="text-xs">{{ isZh ? "长期有效" : "Permanent" }}</SelectItem>
-                                    <SelectItem value="preset:1h" class="text-xs">{{ isZh ? "限时 1 小时" : "1 Hour" }}</SelectItem>
-                                    <SelectItem value="preset:4h" class="text-xs">{{ isZh ? "限时 4 小时" : "4 Hours" }}</SelectItem>
-                                    <SelectItem value="preset:24h" class="text-xs">{{ isZh ? "限时 24 小时" : "24 Hours" }}</SelectItem>
-                                    <SelectItem value="preset:7d" class="text-xs">{{ isZh ? "限时 7 天" : "7 Days" }}</SelectItem>
-                                    <SelectItem value="preset:custom" class="text-xs">{{ isZh ? "自定义截止时间" : "Custom Deadline" }}</SelectItem>
-                                  </SelectContent>
-                                </Select>
+                                <TeamGrantDeadlinePicker
+                                  v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])"
+                                  :now-unix-sec="nowUnixSec"
+                                  :is-zh="isZh"
+                                  :locale="String(locale)"
+                                  align="center"
+                                  show-preset-bar
+                                  :active-preset="rowValidityActivePreset(getMatrixDbValidity(dbName))"
+                                  :current-expires-at="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
+                                  :model-value="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
+                                  @select-preset="(preset) => setMatrixRowPreset(dbName, preset)"
+                                  @extend="(secs) => extendMatrixRowValidity(dbName, secs)"
+                                  @apply="(ts) => setMatrixRowCustomTimestamp(dbName, ts)"
+                                >
+                                  <template #trigger="{ open }">
+                                    <button
+                                      type="button"
+                                      class="inline-flex h-6 min-w-[128px] max-w-[196px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] transition-colors cursor-pointer"
+                                      :class="isRowValidityTemporary(getMatrixDbValidity(dbName)) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
+                                    >
+                                      <span class="truncate">{{ rowValidityDisplayText(getMatrixDbValidity(dbName)) }}</span>
+                                      <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
+                                    </button>
+                                  </template>
+                                </TeamGrantDeadlinePicker>
                                 <span v-else class="text-muted-foreground/50">-</span>
                               </td>
                               <td class="px-3 py-2 text-right whitespace-nowrap space-x-1">
@@ -3242,13 +3334,15 @@ async function handleChangeOwnPassword() {
                       >
                         {{ opt.label }}
                       </button>
-                      <input
+                      <TeamGrantDeadlinePicker
                         v-if="matrixDefaultPreset === 'custom'"
-                        v-model="matrixCustomExpiresLocal"
-                        type="datetime-local"
-                        :min="minCustomDatetimeLocal()"
-                        class="h-6 rounded border bg-background px-2 font-mono text-[11px] text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                        @change="onMatrixCustomExpiresChange"
+                        v-model="matrixCustomExpiresSec"
+                        v-model:open="matrixCustomPickerOpen"
+                        :now-unix-sec="nowUnixSec"
+                        :is-zh="isZh"
+                        :locale="String(locale)"
+                        :trigger-text="`${formatGrantDeadlineMinute(matrixCustomExpiresSec)} · ${formatGrantRemaining(matrixCustomExpiresSec)}`"
+                        @apply="onMatrixCustomExpiresApply"
                       />
                       <button v-if="activeMatrixRowCount > 0 && activeRowsDifferFromDefaultPreset" type="button" class="ml-auto text-[11px] font-medium text-primary hover:underline cursor-pointer" @click="applyDefaultPresetToAllActiveMatrixRows">
                         {{ isZh ? `应用到本连接全部已开权限 (${activeMatrixRowCount})` : `Apply to all enabled (${activeMatrixRowCount})` }}
@@ -3261,6 +3355,10 @@ async function handleChangeOwnPassword() {
                     <div v-if="matrixExpiredHistoryOnConnCount > 0" class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300 shrink-0">
                       <span>{{ isZh ? `提示：该用户组在当前连接有 ${matrixExpiredHistoryOnConnCount} 条已到期的历史临时授权（已自动失效，未计入下方生效开关）。` : `${matrixExpiredHistoryOnConnCount} expired temporary grant(s) exist on this connection (inactive).` }}</span>
                       <button type="button" class="font-medium underline cursor-pointer shrink-0" @click="jumpToExpiredGrantsOnMatrixConn">{{ isZh ? "去查看 / 一键续期" : "View / Renew" }}</button>
+                    </div>
+
+                    <div v-if="databaseDiscoveryError" class="text-[11px] text-amber-600 dark:text-amber-400 shrink-0">
+                      {{ isZh ? `提示：自动枚举目标连接库列表失败（${databaseDiscoveryError}），您仍可在上方手动输入库名添加授权行。` : `Auto-discovery unavailable (${databaseDiscoveryError}); add database names manually above.` }}
                     </div>
 
                     <div class="flex-1 min-h-0 border rounded-lg overflow-auto">
@@ -3283,24 +3381,31 @@ async function handleChangeOwnPassword() {
                               <Switch :model-value="matrixWildcardPerms[col.key]" size="sm" @update:model-value="(val) => setMatrixWildcardCell(col.key, Boolean(val))" />
                             </td>
                             <td class="px-2.5 py-2 text-center whitespace-nowrap">
-                              <Select v-if="hasAnyPerm(matrixWildcardPerms)" :model-value="rowValiditySelectValue(matrixWildcardValidity)" @update:model-value="(val) => setMatrixRowValidityFromSelect('wildcard', val)">
-                                <SelectTrigger size="sm" :class="`h-6 min-w-[126px] mx-auto px-2 text-[11px] ${isRowValidityTemporary(matrixWildcardValidity) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300' : 'bg-background'} ${teamSelectTriggerClass}`">
-                                  <span class="truncate">{{ rowValidityDisplayText(matrixWildcardValidity) }}</span>
-                                </SelectTrigger>
-                                <SelectContent>
-                                  <template v-if="matrixWildcardValidity.kind === 'timestamp'">
-                                    <SelectItem :value="`ts:${matrixWildcardValidity.expiresAt}`" class="text-xs">{{ isZh ? `保持当前截止 (${formatShortDeadline(matrixWildcardValidity.expiresAt)})` : `Keep (${formatShortDeadline(matrixWildcardValidity.expiresAt)})` }}</SelectItem>
-                                    <SelectItem value="extend:2h" class="text-xs">{{ isZh ? "顺延 +2 小时" : "Extend +2 Hours" }}</SelectItem>
-                                    <SelectItem value="extend:24h" class="text-xs">{{ isZh ? "顺延 +24 小时" : "Extend +24 Hours" }}</SelectItem>
-                                  </template>
-                                  <SelectItem value="preset:permanent" class="text-xs">{{ isZh ? "长期有效" : "Permanent" }}</SelectItem>
-                                  <SelectItem value="preset:1h" class="text-xs">{{ isZh ? "限时 1 小时" : "1 Hour" }}</SelectItem>
-                                  <SelectItem value="preset:4h" class="text-xs">{{ isZh ? "限时 4 小时" : "4 Hours" }}</SelectItem>
-                                  <SelectItem value="preset:24h" class="text-xs">{{ isZh ? "限时 24 小时" : "24 Hours" }}</SelectItem>
-                                  <SelectItem value="preset:7d" class="text-xs">{{ isZh ? "限时 7 天" : "7 Days" }}</SelectItem>
-                                  <SelectItem value="preset:custom" class="text-xs">{{ isZh ? "自定义截止时间" : "Custom Deadline" }}</SelectItem>
-                                </SelectContent>
-                              </Select>
+                              <TeamGrantDeadlinePicker
+                                v-if="hasAnyPerm(matrixWildcardPerms)"
+                                :now-unix-sec="nowUnixSec"
+                                :is-zh="isZh"
+                                :locale="String(locale)"
+                                align="center"
+                                show-preset-bar
+                                :active-preset="rowValidityActivePreset(matrixWildcardValidity)"
+                                :current-expires-at="rowValidityCurrentExpiresAt(matrixWildcardValidity)"
+                                :model-value="rowValidityCurrentExpiresAt(matrixWildcardValidity)"
+                                @select-preset="(preset) => setMatrixRowPreset('wildcard', preset)"
+                                @extend="(secs) => extendMatrixRowValidity('wildcard', secs)"
+                                @apply="(ts) => setMatrixRowCustomTimestamp('wildcard', ts)"
+                              >
+                                <template #trigger="{ open }">
+                                  <button
+                                    type="button"
+                                    class="inline-flex h-6 min-w-[128px] max-w-[196px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] transition-colors cursor-pointer"
+                                    :class="isRowValidityTemporary(matrixWildcardValidity) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
+                                  >
+                                    <span class="truncate">{{ rowValidityDisplayText(matrixWildcardValidity) }}</span>
+                                    <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
+                                  </button>
+                                </template>
+                              </TeamGrantDeadlinePicker>
                               <span v-else class="text-muted-foreground/50">-</span>
                             </td>
                             <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
@@ -3312,7 +3417,13 @@ async function handleChangeOwnPassword() {
                             </td>
                           </tr>
 
-                          <tr v-if="visibleMatrixDatabases.length === 0">
+                          <tr v-if="loadingDatabasesConnId === matrixConnectionId && visibleMatrixDatabases.length === 0">
+                            <td colspan="8" class="px-4 py-8 text-center text-muted-foreground">
+                              <Loader2 class="h-4 w-4 animate-spin inline mr-1.5" />
+                              <span>{{ isZh ? "正在从目标连接读取数据库列表..." : "Discovering databases from connection..." }}</span>
+                            </td>
+                          </tr>
+                          <tr v-else-if="visibleMatrixDatabases.length === 0">
                             <td colspan="8" class="px-4 py-8 text-center text-muted-foreground">
                               {{ isZh ? "暂无具体数据库行，可开启上方「* 全部数据库」或在输入框手动添加库名" : "No specific databases listed." }}
                             </td>
@@ -3324,26 +3435,31 @@ async function handleChangeOwnPassword() {
                               <Switch :model-value="getMatrixDbCell(dbName, col.key)" size="sm" @update:model-value="(val) => setMatrixDbCell(dbName, col.key, Boolean(val))" />
                             </td>
                             <td class="px-2.5 py-2 text-center whitespace-nowrap">
-                              <Select v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])" :model-value="rowValiditySelectValue(getMatrixDbValidity(dbName))" @update:model-value="(val) => setMatrixRowValidityFromSelect(dbName, val)">
-                                <SelectTrigger size="sm" :class="`h-6 min-w-[126px] mx-auto px-2 text-[11px] ${isRowValidityTemporary(getMatrixDbValidity(dbName)) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300' : 'bg-background'} ${teamSelectTriggerClass}`">
-                                  <span class="truncate">{{ rowValidityDisplayText(getMatrixDbValidity(dbName)) }}</span>
-                                </SelectTrigger>
-                                <SelectContent>
-                                  <template v-if="getMatrixDbValidity(dbName).kind === 'timestamp'">
-                                    <SelectItem :value="`ts:${(getMatrixDbValidity(dbName) as { kind: 'timestamp'; expiresAt: number }).expiresAt}`" class="text-xs">
-                                      {{ isZh ? `保持当前截止 (${formatShortDeadline((getMatrixDbValidity(dbName) as { kind: "timestamp"; expiresAt: number }).expiresAt)})` : `Keep (${formatShortDeadline((getMatrixDbValidity(dbName) as { kind: "timestamp"; expiresAt: number }).expiresAt)})` }}
-                                    </SelectItem>
-                                    <SelectItem value="extend:2h" class="text-xs">{{ isZh ? "顺延 +2 小时" : "Extend +2 Hours" }}</SelectItem>
-                                    <SelectItem value="extend:24h" class="text-xs">{{ isZh ? "顺延 +24 小时" : "Extend +24 Hours" }}</SelectItem>
-                                  </template>
-                                  <SelectItem value="preset:permanent" class="text-xs">{{ isZh ? "长期有效" : "Permanent" }}</SelectItem>
-                                  <SelectItem value="preset:1h" class="text-xs">{{ isZh ? "限时 1 小时" : "1 Hour" }}</SelectItem>
-                                  <SelectItem value="preset:4h" class="text-xs">{{ isZh ? "限时 4 小时" : "4 Hours" }}</SelectItem>
-                                  <SelectItem value="preset:24h" class="text-xs">{{ isZh ? "限时 24 小时" : "24 Hours" }}</SelectItem>
-                                  <SelectItem value="preset:7d" class="text-xs">{{ isZh ? "限时 7 天" : "7 Days" }}</SelectItem>
-                                  <SelectItem value="preset:custom" class="text-xs">{{ isZh ? "自定义截止时间" : "Custom Deadline" }}</SelectItem>
-                                </SelectContent>
-                              </Select>
+                              <TeamGrantDeadlinePicker
+                                v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])"
+                                :now-unix-sec="nowUnixSec"
+                                :is-zh="isZh"
+                                :locale="String(locale)"
+                                align="center"
+                                show-preset-bar
+                                :active-preset="rowValidityActivePreset(getMatrixDbValidity(dbName))"
+                                :current-expires-at="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
+                                :model-value="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
+                                @select-preset="(preset) => setMatrixRowPreset(dbName, preset)"
+                                @extend="(secs) => extendMatrixRowValidity(dbName, secs)"
+                                @apply="(ts) => setMatrixRowCustomTimestamp(dbName, ts)"
+                              >
+                                <template #trigger="{ open }">
+                                  <button
+                                    type="button"
+                                    class="inline-flex h-6 min-w-[128px] max-w-[196px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] transition-colors cursor-pointer"
+                                    :class="isRowValidityTemporary(getMatrixDbValidity(dbName)) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
+                                  >
+                                    <span class="truncate">{{ rowValidityDisplayText(getMatrixDbValidity(dbName)) }}</span>
+                                    <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
+                                  </button>
+                                </template>
+                              </TeamGrantDeadlinePicker>
                               <span v-else class="text-muted-foreground/50">-</span>
                             </td>
                             <td class="px-3 py-2 text-right whitespace-nowrap space-x-1">
@@ -3516,6 +3632,14 @@ async function handleChangeOwnPassword() {
                     </td>
                     <td class="px-3.5 py-2.5 text-muted-foreground whitespace-nowrap">{{ formatTimeSec(g.updatedAt) }}</td>
                     <td class="px-3.5 py-2.5 text-right whitespace-nowrap space-x-1">
+                      <TeamGrantDeadlinePicker :now-unix-sec="nowUnixSec" :is-zh="isZh" :locale="String(locale)" align="end" :disabled="loading" :current-expires-at="g.expiresAt" :model-value="g.expiresAt" @apply="(ts) => handleSetGrantCustomExpiry(g, ts)">
+                        <template #trigger>
+                          <Button size="sm" variant="outline" class="h-6 px-1.5 text-[11px]" :disabled="loading" :title="isZh ? '指定自定义截止日期与时间' : 'Set custom expiration date & time'">
+                            <CalendarClock class="h-3 w-3 mr-1 text-primary" />
+                            {{ isZh ? "定时" : "Expiry" }}
+                          </Button>
+                        </template>
+                      </TeamGrantDeadlinePicker>
                       <template v-if="g.expiresAt != null">
                         <LightTooltip :text="isGrantExpired(g) ? (isZh ? '重新激活并授权 2 小时' : 'Re-activate for 2 hours') : isZh ? '在当前截止时间上顺延 2 小时' : 'Extend deadline by 2 hours'">
                           <Button size="sm" variant="outline" class="h-6 px-1.5 text-[11px]" :disabled="loading" @click="handleQuickExtendGrant(g, 7200)">+2h</Button>
@@ -3697,37 +3821,161 @@ async function handleChangeOwnPassword() {
           </div>
 
           <!-- TAB 7: MY ACCESS & PASSWORD (ALL ROLES) -->
-          <div v-else-if="activeTab === 'profile'" class="flex-1 min-h-0 grid grid-cols-12 gap-4 overflow-hidden">
-            <div class="col-span-5 border rounded-lg p-4 space-y-3 bg-muted/10 overflow-auto">
-              <div v-if="currentUser?.mustChangePassword" class="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-300">
+          <div v-else-if="activeTab === 'profile'" class="flex-1 min-h-0 flex flex-col lg:flex-row lg:items-start gap-4 overflow-y-auto lg:overflow-hidden">
+            <!-- Compact Left Account & Password Rail -->
+            <div class="w-full lg:w-64 xl:w-[272px] shrink-0 lg:max-h-full lg:overflow-y-auto rounded-lg border bg-muted/10 p-3.5 space-y-3" :class="currentUser?.mustChangePassword ? 'border-amber-500/45 ring-1 ring-amber-500/20' : ''">
+              <div v-if="currentUser" class="space-y-1.5 border-b pb-3">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="truncate text-xs font-semibold text-foreground">{{ currentUser.displayName || currentUser.username }}</span>
+                  <Badge variant="secondary" class="rounded px-1.5 py-0 text-[10px] font-semibold shrink-0" :class="roleBadgeClass(currentUser.role)">{{ shortRoleBadge(currentUser.role) }}</Badge>
+                </div>
+                <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
+                  <span class="truncate font-mono">@{{ currentUser.username }}</span>
+                  <span v-if="clientIp" class="font-mono">IP: {{ clientIp }}</span>
+                </div>
+              </div>
+
+              <div v-if="currentUser?.mustChangePassword" class="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-300 leading-relaxed">
                 {{ isZh ? "管理员已要求您在本次登录后修改初始密码。" : "Administrator requires you to change your password." }}
               </div>
-              <div class="text-sm font-semibold flex items-center gap-1.5">
-                <KeyRound class="h-4 w-4" />
-                <span>{{ isZh ? "修改我的登录密码" : "Change My Password" }}</span>
+
+              <div class="space-y-2.5">
+                <div class="text-xs font-semibold flex items-center gap-1.5 text-foreground">
+                  <KeyRound class="h-3.5 w-3.5 text-primary shrink-0" />
+                  <span>{{ isZh ? "修改我的登录密码" : "Change My Password" }}</span>
+                </div>
+                <div class="space-y-1">
+                  <Label class="text-xs text-muted-foreground">{{ isZh ? "当前密码" : "Current Password" }}</Label>
+                  <PasswordInput v-model="oldPassword" :placeholder="isZh ? '输入当前密码' : 'Current password'" inputClass="h-8 text-xs bg-background" />
+                </div>
+                <div class="space-y-1">
+                  <Label class="text-xs text-muted-foreground">{{ isZh ? "新密码 (至少 8 位)" : "New Password (min 8 chars)" }}</Label>
+                  <PasswordInput v-model="newOwnPassword" :placeholder="isZh ? '输入新密码' : 'New password'" inputClass="h-8 text-xs bg-background" />
+                </div>
+                <div class="space-y-1">
+                  <Label class="text-xs text-muted-foreground">{{ isZh ? "确认新密码" : "Confirm New Password" }}</Label>
+                  <PasswordInput v-model="confirmOwnPassword" :placeholder="isZh ? '再次输入新密码' : 'Confirm new password'" inputClass="h-8 text-xs bg-background" @keydown.enter.prevent="handleChangeOwnPassword" />
+                </div>
+                <p v-if="ownPasswordValidationMsg" class="text-[11px] text-destructive">{{ ownPasswordValidationMsg }}</p>
+                <Button class="w-full h-8 text-xs" :disabled="loading || !oldPassword || newOwnPassword.length < 8 || newOwnPassword !== confirmOwnPassword" @click="handleChangeOwnPassword">
+                  <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin mr-1.5" />
+                  {{ isZh ? "更新密码" : "Update Password" }}
+                </Button>
               </div>
-              <div class="space-y-1">
-                <Label class="text-xs text-muted-foreground">{{ isZh ? "当前密码" : "Current Password" }}</Label>
-                <PasswordInput v-model="oldPassword" :placeholder="isZh ? '输入当前密码' : 'Current password'" inputClass="h-8 text-xs" />
-              </div>
-              <div class="space-y-1">
-                <Label class="text-xs text-muted-foreground">{{ isZh ? "新密码 (至少 8 位)" : "New Password (min 8 chars)" }}</Label>
-                <PasswordInput v-model="newOwnPassword" :placeholder="isZh ? '输入新密码' : 'New password'" inputClass="h-8 text-xs" />
-              </div>
-              <div class="space-y-1">
-                <Label class="text-xs text-muted-foreground">{{ isZh ? "确认新密码" : "Confirm New Password" }}</Label>
-                <PasswordInput v-model="confirmOwnPassword" :placeholder="isZh ? '再次输入新密码' : 'Confirm new password'" inputClass="h-8 text-xs" />
-              </div>
-              <Button class="w-full h-8 text-xs" :disabled="loading || !oldPassword || !newOwnPassword || !confirmOwnPassword" @click="handleChangeOwnPassword">
-                {{ isZh ? "更新密码" : "Update Password" }}
-              </Button>
             </div>
 
-            <div class="col-span-7 border rounded-lg p-4 overflow-auto flex flex-col gap-4">
-              <!-- Personal MCP Access & Tokens Card -->
-              <div v-if="currentUser?.role !== 'auditor'" class="rounded-lg border bg-muted/10 p-3.5 space-y-3">
+            <!-- Spacious Right Main Pane: Effective DB Authorizations + Personal MCP Access -->
+            <div class="flex-1 min-w-0 lg:h-full lg:min-h-0 flex flex-col gap-3.5 lg:overflow-y-auto">
+              <!-- Card 1: My Effective Database Authorizations -->
+              <div class="rounded-lg border bg-background overflow-hidden shrink-0">
+                <div class="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/20 px-3.5 py-2.5">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <div class="text-sm font-semibold flex items-center gap-1.5">
+                      <UserCheck class="h-4 w-4 text-primary shrink-0" />
+                      <span>{{ isZh ? "我当前的有效数据库授权" : "My Effective Database Authorizations" }}</span>
+                    </div>
+                    <template v-if="currentUser?.role !== 'auditor' && allEffectiveGrantItems.length > 0">
+                      <Badge variant="secondary" class="rounded px-2 py-0.5 text-[11px] font-normal">
+                        {{ isZh ? `${allEffectiveGrantItems.length} 个连接 · ${totalEffectiveScopeCount} 项范围` : `${allEffectiveGrantItems.length} Connections · ${totalEffectiveScopeCount} Scopes` }}
+                      </Badge>
+                      <Badge v-if="currentUser?.role === 'admin'" variant="outline" class="rounded border-primary/35 bg-primary/5 px-2 py-0.5 text-[11px] text-primary">
+                        {{ isZh ? "管理员全局权限" : "Admin Full Access" }}
+                      </Badge>
+                      <Badge v-if="hasTemporaryMyGrants" variant="secondary" class="rounded bg-sky-500/15 text-sky-600 dark:text-sky-400 px-2 py-0.5 text-[11px]">
+                        <Clock class="h-3 w-3 inline mr-1" />
+                        {{ isZh ? "含限时授权" : "Includes Temp Grants" }}
+                      </Badge>
+                    </template>
+                  </div>
+
+                  <div v-if="currentUser?.role !== 'auditor'" class="flex items-center gap-2">
+                    <Input v-if="allEffectiveGrantItems.length > 3" v-model="myGrantsSearchQuery" :placeholder="isZh ? '过滤连接或数据库...' : 'Filter connection or DB...'" class="h-7 w-44 text-xs bg-background" />
+                    <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="refreshingMyGrants || loading" @click="handleRefreshMyAccess">
+                      <RefreshCw class="h-3 w-3 mr-1" :class="{ 'animate-spin': refreshingMyGrants }" />
+                      {{ isZh ? "刷新" : "Refresh" }}
+                    </Button>
+                  </div>
+                </div>
+
+                <div v-if="currentUser?.role === 'auditor'" class="p-4 text-xs text-muted-foreground">
+                  {{ isZh ? "当前账号为独立审计员 (auditor)，仅查看全团队执行审计与校验哈希链，不分配业务库执行权限。" : "Auditor role has read-only access to team audit logs and hash-chain verification." }}
+                </div>
+                <div v-else-if="allEffectiveGrantItems.length === 0" class="p-4 text-xs text-muted-foreground">
+                  {{ isZh ? "当前暂无已分配的数据库连接权限，请联系管理员为您或所在用户组分配权限。" : "No database connections granted yet. Contact your administrator." }}
+                </div>
+                <div v-else-if="filteredEffectiveGrantItems.length === 0" class="p-6 text-center text-xs text-muted-foreground">
+                  {{ isZh ? "未找到匹配的连接或数据库授权范围" : "No matching connection or database scopes" }}
+                </div>
+                <div v-else class="overflow-x-auto">
+                  <table class="w-full min-w-[600px] text-xs">
+                    <thead class="bg-muted/50 border-b text-left text-muted-foreground">
+                      <tr>
+                        <th class="px-3.5 py-2 font-medium whitespace-nowrap w-[27%]">{{ isZh ? "数据库连接" : "Connection" }}</th>
+                        <th class="px-3 py-2 font-medium whitespace-nowrap w-[21%]">{{ isZh ? "授权库范围" : "Database Scope" }}</th>
+                        <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "允许的操作许可" : "Allowed Actions" }}</th>
+                        <th class="px-3.5 py-2 font-medium text-right whitespace-nowrap w-[148px]">{{ isZh ? "授权时效" : "Validity" }}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <template v-for="item in filteredEffectiveGrantItems" :key="item.connectionId">
+                        <tr v-for="(scope, scopeIdx) in item.scopes" :key="`${item.connectionId}-${scope.key}`" class="border-b last:border-b-0 hover:bg-muted/30">
+                          <td v-if="scopeIdx === 0" :rowspan="item.scopes.length" class="px-3.5 py-2.5 align-top" :class="item.scopes.length > 1 ? 'border-r bg-muted/5' : ''">
+                            <div class="flex items-start gap-2 min-w-0">
+                              <span v-if="item.dbType" class="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center overflow-hidden">
+                                <DatabaseIcon :dbType="item.dbType" class="h-4 w-4" />
+                              </span>
+                              <div class="min-w-0 flex-1 space-y-1">
+                                <TruncatedTextTooltip :text="item.connectionName" class="block max-w-[230px] xl:max-w-[300px] font-medium text-foreground" />
+                                <div v-if="item.engineLabel || item.isHistorical" class="flex flex-wrap items-center gap-1">
+                                  <span v-if="item.engineLabel" class="rounded bg-muted px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground whitespace-nowrap">{{ item.engineLabel }}</span>
+                                  <span v-if="item.isHistorical" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] leading-none text-amber-600 dark:text-amber-400 whitespace-nowrap">{{ isZh ? "历史连接" : "Historical" }}</span>
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                          <td class="px-3 py-2.5 align-middle">
+                            <Badge v-if="scope.isWildcard" variant="outline" class="rounded border-primary/30 bg-primary/5 px-2 py-0.5 font-mono text-[11px] font-medium text-foreground whitespace-nowrap"> * {{ isZh ? "全部数据库" : "All Databases" }} </Badge>
+                            <TruncatedTextTooltip v-else :text="scope.database" class="block max-w-[180px] xl:max-w-[240px] font-mono font-medium text-foreground" />
+                          </td>
+                          <td class="px-3 py-2.5 align-middle">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <Badge
+                                v-for="act in scope.actions"
+                                :key="`${scope.key}-${act.key}`"
+                                variant="secondary"
+                                class="rounded px-2 py-0.5 text-[11px] font-medium whitespace-nowrap"
+                                :class="act.tone === 'elevated' ? 'bg-amber-500/12 text-amber-700 dark:text-amber-300' : 'bg-primary/10 text-primary'"
+                              >
+                                <span>{{ act.label }}</span>
+                                <span class="ml-1 font-mono text-[10px] opacity-75">{{ act.code }}</span>
+                              </Badge>
+                            </div>
+                          </td>
+                          <td class="px-3.5 py-2.5 text-right align-middle whitespace-nowrap">
+                            <template v-if="scope.expiresAt != null">
+                              <div class="inline-flex flex-col items-end gap-0.5">
+                                <Badge variant="secondary" class="rounded px-2 py-0.5 text-[11px] font-medium whitespace-nowrap" :class="grantValidityBadgeClass(scope.expiresAt)">
+                                  <Clock class="h-3 w-3 inline mr-1" />
+                                  {{ formatGrantRemaining(scope.expiresAt) }}
+                                </Badge>
+                                <span class="font-mono text-[10px] text-muted-foreground">{{ isZh ? `至 ${formatShortDeadline(scope.expiresAt)}` : `Until ${formatShortDeadline(scope.expiresAt)}` }}</span>
+                              </div>
+                            </template>
+                            <Badge v-else variant="secondary" class="rounded bg-muted text-muted-foreground px-2 py-0.5 text-[11px] font-normal whitespace-nowrap">
+                              {{ isZh ? "长期有效" : "Permanent" }}
+                            </Badge>
+                          </td>
+                        </tr>
+                      </template>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <!-- Card 2: Personal MCP Access & Tokens -->
+              <div v-if="currentUser?.role !== 'auditor'" class="rounded-lg border bg-muted/10 p-3.5 space-y-3 shrink-0">
                 <div class="flex flex-wrap items-center justify-between gap-2">
-                  <div class="flex items-center gap-2">
+                  <div class="flex flex-wrap items-center gap-2">
                     <span class="text-sm font-semibold">{{ isZh ? "我的 MCP 访问权限与个人 Token" : "My MCP Access & Personal Tokens" }}</span>
                     <Badge variant="secondary" class="rounded px-2 py-0.5 text-[11px] font-medium" :class="mcpBadgeClass(myMcpState?.effectiveMcpMode ?? 'disabled')">
                       {{ mcpModeLabel(myMcpState?.effectiveMcpMode ?? "disabled") }}
@@ -3746,17 +3994,17 @@ async function handleChangeOwnPassword() {
                         : "MCP access is not enabled for your account. Contact an administrator to grant MCP permission to your user or group."
                       : myMcpState.effectiveMcpMode === "read_only"
                         ? isZh
-                          ? "当前档位为「仅只读」：MCP 可见的连接与数据库范围与下方有效授权完全一致，且所有通过 MCP 发起的操作均强制限制为只读查询，并纳入统一审计。"
-                          : "Read-only MCP mode: visible connections and databases match your effective grants below, and all MCP operations are restricted to read-only queries and audited."
+                          ? "当前档位为「仅只读」：MCP 可见的连接与数据库范围与上方有效授权完全一致，且所有通过 MCP 发起的操作均强制限制为只读查询，并纳入统一审计。"
+                          : "Read-only MCP mode: visible connections and databases match your effective grants above, and all MCP operations are restricted to read-only queries and audited."
                         : isZh
-                          ? "当前档位为「跟随用户权限」：MCP 可见的连接、数据库与允许的操作（查询 / 变更 / 结构）与您下方的有效数据库授权完全一致，所有 SQL 与命令均纳入统一审计。"
-                          : "Follow User Perms mode: MCP visible connections, databases, and allowed actions match your effective grants below, with full execution auditing."
+                          ? "当前档位为「跟随用户权限」：MCP 可见的连接、数据库与允许的操作（查询 / 变更 / 结构）与您上方的有效数据库授权完全一致，所有 SQL 与命令均纳入统一审计。"
+                          : "Follow User Perms mode: MCP visible connections, databases, and allowed actions match your effective grants above, with full execution auditing."
                   }}
                 </p>
 
                 <template v-if="myMcpState && myMcpState.effectiveMcpMode !== 'disabled'">
                   <div class="flex flex-wrap items-center gap-2">
-                    <Input v-model="newMcpTokenName" class="h-8 w-52 text-xs bg-background" :placeholder="isZh ? 'Token 备注（如 Claude Code / Cursor）' : 'Token label (e.g. Claude Code)'" @keydown.enter.prevent="handleIssueMyMcpToken" />
+                    <Input v-model="newMcpTokenName" class="h-8 w-56 text-xs bg-background" :placeholder="isZh ? 'Token 备注（如 Claude Code / Cursor）' : 'Token label (e.g. Claude Code)'" @keydown.enter.prevent="handleIssueMyMcpToken" />
                     <Button size="sm" class="h-8 px-3 text-xs" :disabled="loading" @click="handleIssueMyMcpToken">
                       <Plus class="h-3.5 w-3.5 mr-1" />
                       {{ isZh ? "生成个人 Token" : "Generate Personal Token" }}
@@ -3782,24 +4030,24 @@ async function handleChangeOwnPassword() {
 
                   <McpHttpClientConfigPanel v-if="showMcpClientConfig" v-model:tab="mcpClientConfigTab" :endpoint="myMcpEndpointUrl" :access-token="newlyIssuedMcpToken?.rawToken ?? null" :copied-tab="mcpClientConfigCopiedTab" @copy="onCopyMcpClientConfig" />
 
-                  <div v-if="myMcpState.tokens.length > 0" class="rounded-md border bg-background overflow-hidden">
-                    <table class="w-full text-xs">
+                  <div v-if="myMcpState.tokens.length > 0" class="rounded-md border bg-background overflow-x-auto">
+                    <table class="w-full min-w-[520px] text-xs">
                       <thead class="bg-muted/70 border-b text-left text-muted-foreground">
                         <tr>
-                          <th class="px-2.5 py-1.5 font-medium">{{ isZh ? "名称" : "Name" }}</th>
-                          <th class="px-2.5 py-1.5 font-medium">{{ isZh ? "Token 前缀" : "Prefix" }}</th>
-                          <th class="px-2.5 py-1.5 font-medium">{{ isZh ? "创建时间" : "Created" }}</th>
-                          <th class="px-2.5 py-1.5 font-medium">{{ isZh ? "最近使用" : "Last Used" }}</th>
-                          <th class="px-2.5 py-1.5 font-medium text-right">{{ isZh ? "操作" : "Action" }}</th>
+                          <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "名称" : "Name" }}</th>
+                          <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "Token 前缀" : "Prefix" }}</th>
+                          <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "创建时间" : "Created" }}</th>
+                          <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "最近使用" : "Last Used" }}</th>
+                          <th class="px-3 py-2 font-medium text-right whitespace-nowrap">{{ isZh ? "操作" : "Action" }}</th>
                         </tr>
                       </thead>
                       <tbody>
                         <tr v-for="tok in myMcpState.tokens" :key="tok.id" class="border-b last:border-b-0">
-                          <td class="px-2.5 py-1.5 font-medium">{{ tok.name }}</td>
-                          <td class="px-2.5 py-1.5 font-mono text-muted-foreground">{{ tok.tokenPrefix }}...</td>
-                          <td class="px-2.5 py-1.5 text-muted-foreground whitespace-nowrap">{{ formatTimeSec(tok.createdAt) }}</td>
-                          <td class="px-2.5 py-1.5 text-muted-foreground whitespace-nowrap">{{ tok.lastUsedAt ? formatTimeSec(tok.lastUsedAt) : isZh ? "未使用" : "Never" }}</td>
-                          <td class="px-2.5 py-1.5 text-right">
+                          <td class="px-3 py-2 font-medium">{{ tok.name }}</td>
+                          <td class="px-3 py-2 font-mono text-muted-foreground whitespace-nowrap">{{ tok.tokenPrefix }}...</td>
+                          <td class="px-3 py-2 text-muted-foreground whitespace-nowrap">{{ formatTimeSec(tok.createdAt) }}</td>
+                          <td class="px-3 py-2 text-muted-foreground whitespace-nowrap">{{ tok.lastUsedAt ? formatTimeSec(tok.lastUsedAt) : isZh ? "未使用" : "Never" }}</td>
+                          <td class="px-3 py-2 text-right whitespace-nowrap">
                             <Button size="sm" variant="ghost" class="h-6 px-2 text-xs text-destructive hover:text-destructive" :disabled="loading" @click="requestRevokeMyMcpToken(tok)">
                               {{ isZh ? "吊销" : "Revoke" }}
                             </Button>
@@ -3810,58 +4058,6 @@ async function handleChangeOwnPassword() {
                   </div>
                 </template>
               </div>
-
-              <div class="text-sm font-semibold flex items-center gap-1.5">
-                <UserCheck class="h-4 w-4" />
-                <span>{{ isZh ? "我当前的有效数据库授权" : "My Effective Database Authorizations" }}</span>
-              </div>
-              <div v-if="currentUser?.role === 'auditor'" class="rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">
-                {{ isZh ? "当前账号为独立审计员 (auditor)，仅查看全团队执行审计与校验哈希链，不分配业务库执行权限。" : "Auditor role has read-only access to team audit logs and hash-chain verification." }}
-              </div>
-              <div v-else-if="myGrants.length === 0" class="rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">
-                {{ isZh ? "当前暂无已分配的数据库连接权限，请联系管理员为您或所在用户组分配权限。" : "No database connections granted yet. Contact your administrator." }}
-              </div>
-              <table v-else class="w-full text-xs border rounded-md">
-                <thead class="bg-muted/80 border-b text-left text-muted-foreground">
-                  <tr>
-                    <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "连接" : "Connection" }}</th>
-                    <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "授权库范围与操作许可" : "Database Scope & Allowed Actions" }}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="acc in myGrants" :key="acc.connectionId" class="border-b last:border-b-0">
-                    <td class="px-3 py-2 font-mono align-top whitespace-nowrap">
-                      <div>{{ connectionLabel(acc.connectionId) }}</div>
-                      <div v-if="acc.earliestExpiresAt" class="mt-1">
-                        <Badge variant="secondary" class="rounded px-1.5 py-0 text-[10px] font-sans" :class="grantValidityBadgeClass(acc.earliestExpiresAt)">
-                          <Clock class="h-2.5 w-2.5 inline mr-0.5" />
-                          {{ formatGrantRemaining(acc.earliestExpiresAt) }}
-                        </Badge>
-                      </div>
-                    </td>
-                    <td class="px-3 py-2 space-y-1.5">
-                      <div v-if="acc.allDatabases" class="flex flex-wrap items-center gap-1">
-                        <span class="font-mono font-medium mr-1">* ({{ isZh ? "全部库" : "All DBs" }}):</span>
-                        <Badge v-for="perm in permLabels(acc.allDatabasesPerms ?? acc.perms)" :key="`all-${perm}`" variant="secondary" class="rounded bg-primary/10 text-primary px-1.5 py-0 text-[11px]">{{ perm }}</Badge>
-                        <Badge v-if="acc.allDatabasesExpiresAt" variant="outline" class="rounded px-1.5 py-0 text-[10px]" :class="grantValidityBadgeClass(acc.allDatabasesExpiresAt)">
-                          ⏱ {{ formatGrantRemaining(acc.allDatabasesExpiresAt) }} · {{ isZh ? `至 ${formatShortDeadline(acc.allDatabasesExpiresAt)}` : formatShortDeadline(acc.allDatabasesExpiresAt) }}
-                        </Badge>
-                      </div>
-                      <div v-for="dbPerm in acc.databasePerms ?? []" :key="dbPerm.database" class="flex flex-wrap items-center gap-1">
-                        <span class="font-mono font-medium mr-1">{{ dbPerm.database }}:</span>
-                        <Badge v-for="perm in permLabels(dbPerm.perms)" :key="`${dbPerm.database}-${perm}`" variant="secondary" class="rounded bg-primary/10 text-primary px-1.5 py-0 text-[11px]">{{ perm }}</Badge>
-                        <Badge v-if="dbPerm.expiresAt" variant="outline" class="rounded px-1.5 py-0 text-[10px]" :class="grantValidityBadgeClass(dbPerm.expiresAt)">
-                          ⏱ {{ formatGrantRemaining(dbPerm.expiresAt) }} · {{ isZh ? `至 ${formatShortDeadline(dbPerm.expiresAt)}` : formatShortDeadline(dbPerm.expiresAt) }}
-                        </Badge>
-                      </div>
-                      <div v-if="!acc.allDatabases && (!acc.databasePerms || acc.databasePerms.length === 0)" class="flex flex-wrap items-center gap-1">
-                        <span class="font-mono font-medium mr-1">{{ acc.databases.join(", ") }}:</span>
-                        <Badge v-for="perm in permLabels(acc.perms)" :key="perm" variant="secondary" class="rounded bg-primary/10 text-primary px-1.5 py-0 text-[11px]">{{ perm }}</Badge>
-                      </div>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
             </div>
           </div>
         </div>
