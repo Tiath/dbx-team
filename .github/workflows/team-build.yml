@@ -28,6 +28,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
+  actions: read
   contents: read
   packages: write
 
@@ -47,29 +48,139 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2
+          fetch-depth: 50
 
       - name: Detect changed paths and baseline image availability
         id: detect
         env:
           GHCR_TOKEN: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
           FORCE_FULL: ${{ inputs.full_rebuild == true && 'true' || 'false' }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          BASE_REF: ${{ github.base_ref || 'main' }}
+          BEFORE_SHA: ${{ github.event.before || '' }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          ACTOR: ${{ github.actor }}
+          PR_SAME_REPO: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && 'true' || 'false' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           set -euo pipefail
-          owner_lc="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          owner_lc="$(echo "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
           image_repo="ghcr.io/${owner_lc}/dbx-team"
-          baseline_image="${image_repo}:latest"
+          edge_image="${image_repo}:edge"
+          legacy_latest_image="${image_repo}:latest"
+          baseline_image="${edge_image}"
           sha_image="${image_repo}:sha-${GITHUB_SHA::12}"
 
           baseline_ok="false"
           sha_verified="false"
-          if [[ "$FORCE_FULL" != "true" && "${{ github.event_name }}" != "pull_request" ]]; then
-            echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null 2>&1 || true
-            if docker manifest inspect "$sha_image" >/dev/null 2>&1; then
+          exact_sha_match="false"
+          diff_base=""
+
+          allow_reuse="false"
+          if [[ "$FORCE_FULL" != "true" && ( "$EVENT_NAME" != "pull_request" || "$PR_SAME_REPO" == "true" ) ]]; then
+            allow_reuse="true"
+          fi
+
+          if [[ "$allow_reuse" == "true" ]]; then
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin >/dev/null 2>&1 || true
+
+            if [[ "$EVENT_NAME" != "pull_request" ]] && docker manifest inspect "$sha_image" >/dev/null 2>&1; then
               sha_verified="true"
             fi
-            if docker manifest inspect "$baseline_image" >/dev/null 2>&1; then
-              baseline_ok="true"
+
+            if [[ "$sha_verified" != "true" ]]; then
+              target_branch="main"
+              if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_REF" ]]; then
+                target_branch="$BASE_REF"
+              elif [[ "$REF_NAME" == "refs/heads/team/main" ]]; then
+                target_branch="team/main"
+              fi
+
+              if [[ "$REF_NAME" != "refs/heads/main" && "$REF_NAME" != "refs/heads/team/main" ]] || [[ "$EVENT_NAME" == "pull_request" ]]; then
+                git fetch --no-tags --depth=50 origin "$target_branch" >/dev/null 2>&1 || true
+              fi
+
+              if [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+                if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+                  git fetch --no-tags --depth=20 origin "$BEFORE_SHA" >/dev/null 2>&1 || true
+                fi
+              fi
+
+              raw_candidates=()
+              if [[ "$EVENT_NAME" == "pull_request" ]]; then
+                [[ -n "$PR_HEAD_SHA" ]] && raw_candidates+=("$PR_HEAD_SHA")
+                [[ -n "$PR_BASE_SHA" ]] && raw_candidates+=("$PR_BASE_SHA")
+                if mb="$(git merge-base "origin/${target_branch}" HEAD 2>/dev/null)"; then
+                  raw_candidates+=("$mb")
+                fi
+                while IFS= read -r c; do
+                  [[ -n "$c" ]] && raw_candidates+=("$c")
+                done < <(git rev-list --first-parent --max-count=5 "origin/${target_branch}" 2>/dev/null || true)
+              else
+                if [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+                  raw_candidates+=("$BEFORE_SHA")
+                fi
+                while IFS= read -r c; do
+                  [[ -n "$c" ]] && raw_candidates+=("$c")
+                done < <(git rev-list --first-parent --max-count=8 HEAD~1 2>/dev/null || true)
+                if [[ "$REF_NAME" != "refs/heads/main" && "$REF_NAME" != "refs/heads/team/main" ]]; then
+                  if mb="$(git merge-base "origin/${target_branch}" HEAD 2>/dev/null)"; then
+                    raw_candidates+=("$mb")
+                  fi
+                  if tip="$(git rev-parse --verify "origin/${target_branch}^{commit}" 2>/dev/null)"; then
+                    raw_candidates+=("$tip")
+                  fi
+                fi
+              fi
+
+              declare -A seen_sha=()
+              if (( ${#raw_candidates[@]} > 0 )); then
+                for c in "${raw_candidates[@]}"; do
+                  [[ -z "$c" || -n "${seen_sha[$c]:-}" ]] && continue
+                  seen_sha["$c"]=1
+                  if ! git cat-file -e "${c}^{commit}" 2>/dev/null; then
+                    continue
+                  fi
+                  candidate_image="${image_repo}:sha-${c::12}"
+                  if docker manifest inspect "$candidate_image" >/dev/null 2>&1; then
+                    baseline_image="$candidate_image"
+                    diff_base="$c"
+                    baseline_ok="true"
+                    exact_sha_match="true"
+                    echo "Matched pre-verified ancestor baseline image ${candidate_image} (commit ${c})"
+                    break
+                  fi
+                done
+              fi
+
+              if [[ "$baseline_ok" != "true" ]]; then
+                fallback_image=""
+                if docker manifest inspect "$edge_image" >/dev/null 2>&1; then
+                  fallback_image="$edge_image"
+                elif docker manifest inspect "$legacy_latest_image" >/dev/null 2>&1; then
+                  fallback_image="$legacy_latest_image"
+                fi
+
+                if [[ -n "$fallback_image" ]]; then
+                  if [[ "$REF_NAME" == "refs/heads/main" || "$REF_NAME" == "refs/heads/team/main" ]]; then
+                    if [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+                      diff_base="$BEFORE_SHA"
+                    elif git rev-parse --verify "HEAD~1^{commit}" >/dev/null 2>&1; then
+                      diff_base="HEAD~1"
+                    fi
+                  elif git rev-parse --verify "origin/${target_branch}^{commit}" >/dev/null 2>&1; then
+                    diff_base="origin/${target_branch}"
+                  fi
+
+                  if [[ -n "$diff_base" ]]; then
+                    baseline_image="$fallback_image"
+                    baseline_ok="true"
+                    echo "Falling back to branch baseline image ${baseline_image} (tree diff against ${diff_base})"
+                  fi
+                fi
+              fi
             fi
           fi
 
@@ -82,45 +193,48 @@ jobs:
             build_frontend="false"
             build_rust="false"
             test_rust_core="false"
-          elif [[ "$FORCE_FULL" != "true" && "$baseline_ok" == "true" ]]; then
-            diff_files=""
-            if [[ "${{ github.ref }}" != "refs/heads/main" && "${{ github.ref }}" != "refs/heads/team/main" ]]; then
-              git fetch --no-tags --depth=1 origin main >/dev/null 2>&1 || true
-              diff_files="$(git diff --name-only origin/main..HEAD 2>/dev/null || true)"
-            elif [[ "${{ github.event_name }}" == "push" && "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]]; then
-              git fetch --no-tags --depth=20 origin "${{ github.event.before }}" >/dev/null 2>&1 || true
-              diff_files="$(git diff --name-only "${{ github.event.before }}..HEAD" 2>/dev/null || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
-            else
-              diff_files="$(git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
-            fi
+          elif [[ "$baseline_ok" == "true" && -n "$diff_base" ]]; then
+            if diff_files="$(git diff --name-only "$diff_base" HEAD 2>/dev/null)"; then
+              if [[ -n "$diff_files" ]]; then
+                echo "Detected changed files (${diff_base}..HEAD):"
+                echo "$diff_files"
+                build_frontend="false"
+                build_rust="false"
+                test_rust_core="false"
 
-            if [[ -n "$diff_files" ]]; then
-              echo "Detected changed files:"
-              echo "$diff_files"
-              build_frontend="false"
-              build_rust="false"
-              test_rust_core="false"
-
-              while IFS= read -r f; do
-                [[ -z "$f" ]] && continue
-                case "$f" in
-                  apps/desktop/*|packages/*|patches/*|plugins/*|scripts/*|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|.oxfmtrc.json)
-                    build_frontend="true"
-                    ;;
-                esac
-                case "$f" in
-                  crates/*|vendor/*|plugins/dialects/*|plugins/connection-types/*|scripts/core-architecture.test.mjs|Cargo.toml|Cargo.lock|rustfmt.toml)
-                    build_rust="true"
-                    ;;
-                esac
-                case "$f" in
-                  crates/dbx-web/*)
-                    ;;
-                  crates/*|vendor/*|plugins/dialects/*|plugins/connection-types/*|Cargo.toml|Cargo.lock)
-                    test_rust_core="true"
-                    ;;
-                esac
-              done <<< "$diff_files"
+                while IFS= read -r f; do
+                  [[ -z "$f" ]] && continue
+                  case "$f" in
+                    .github/workflows/team-build.yml)
+                      build_frontend="true"
+                      build_rust="true"
+                      test_rust_core="true"
+                      ;;
+                  esac
+                  case "$f" in
+                    apps/desktop/*|packages/*|patches/*|plugins/*|scripts/*|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|.oxfmtrc.json)
+                      build_frontend="true"
+                      ;;
+                  esac
+                  case "$f" in
+                    crates/*|vendor/*|plugins/dialects/*|plugins/connection-types/*|scripts/core-architecture.test.mjs|Cargo.toml|Cargo.lock|rustfmt.toml|.cargo/*)
+                      build_rust="true"
+                      ;;
+                  esac
+                  case "$f" in
+                    crates/dbx-web/*|crates/dbx-mcp/*|crates/dbx-cli/*|crates/dbx-tauri-*/*)
+                      ;;
+                    crates/*|vendor/*|plugins/dialects/*|plugins/connection-types/*|Cargo.toml|Cargo.lock|.cargo/*)
+                      test_rust_core="true"
+                      ;;
+                  esac
+                done <<< "$diff_files"
+              elif [[ "$exact_sha_match" == "true" ]]; then
+                echo "Tree matches verified baseline commit ${diff_base} (${baseline_image}) — reusing both frontend and Rust artifacts"
+                build_frontend="false"
+                build_rust="false"
+                test_rust_core="false"
+              fi
             fi
           fi
 
@@ -232,12 +346,136 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  rust-verify:
-    name: Rust Core/Web Audit Tests & Binary Compile
+  rust-core-test:
+    name: Rust Core IAM & Audit Unit Tests
+    needs: changes
+    if: needs.changes.outputs.rust_core == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_IDLE_TIMEOUT: "0"
+      RUSTFLAGS: -C debuginfo=0
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+
+      - name: Install native libraries for dbx-core
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libdbus-1-dev libfontconfig1-dev libfreetype-dev libsecret-1-dev libssl-dev mold pkg-config
+
+      - name: Setup sccache compiler cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: "v0.16.0"
+
+      - name: Wrap C/C++ native sys-crate compilation with sccache
+        run: |
+          echo "CC=${SCCACHE_PATH} cc" >> "$GITHUB_ENV"
+          echo "CXX=${SCCACHE_PATH} c++" >> "$GITHUB_ENV"
+
+      - name: Rust cargo & dependency target cache (core-test)
+        uses: swatinem/rust-cache@v2
+        with:
+          prefix-key: v3-team-cargo-deps
+          workspaces: "./ -> target"
+          shared-key: team-core-test-linux-x86_64
+          cache-targets: true
+          cache-workspace-crates: false
+          cache-on-failure: false
+
+      - name: Run dbx-core team IAM, classifier & Fail-Closed audit unit tests
+        run: |
+          if ! out="$(mold -run cargo test --locked -p dbx-core --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,openapi,sqlite-sqlcipher" --lib team:: 2>&1)"; then
+            msg="${out: -3500}"
+            msg="${msg//'%'/'%25'}"
+            msg="${msg//$'\r'/''}"
+            msg="${msg//$'\n'/'%0A'}"
+            echo "::error title=dbx-core-tests::${msg}"
+            echo "$out"
+            exit 1
+          fi
+          echo "$out"
+
+      - name: Show sccache hit statistics
+        if: always()
+        continue-on-error: true
+        run: ${SCCACHE_PATH} --show-stats
+
+  rust-web-test:
+    name: Rust Web Auth & Route Gate Integration Tests
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_IDLE_TIMEOUT: "0"
+      RUSTFLAGS: -C debuginfo=0
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+
+      - name: Install native libraries for dbx-web
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libdbus-1-dev libfontconfig1-dev libfreetype-dev libsecret-1-dev libssl-dev mold pkg-config
+
+      - name: Setup sccache compiler cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: "v0.16.0"
+
+      - name: Wrap C/C++ native sys-crate compilation with sccache
+        run: |
+          echo "CC=${SCCACHE_PATH} cc" >> "$GITHUB_ENV"
+          echo "CXX=${SCCACHE_PATH} c++" >> "$GITHUB_ENV"
+
+      - name: Rust cargo & dependency target cache (web-test)
+        uses: swatinem/rust-cache@v2
+        with:
+          prefix-key: v3-team-cargo-deps
+          workspaces: "./ -> target"
+          shared-key: team-web-test-linux-x86_64
+          cache-targets: true
+          cache-workspace-crates: false
+          cache-on-failure: false
+
+      - name: Run dbx-web team auth, route gate & role boundary integration tests
+        run: |
+          if ! out="$(mold -run cargo test --locked -p dbx-web --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher" --lib team:: 2>&1)"; then
+            msg="${out: -3500}"
+            msg="${msg//'%'/'%25'}"
+            msg="${msg//$'\r'/''}"
+            msg="${msg//$'\n'/'%0A'}"
+            echo "::error title=dbx-web-tests::${msg}"
+            echo "$out"
+            exit 1
+          fi
+          echo "$out"
+
+      - name: Show sccache hit statistics
+        if: always()
+        continue-on-error: true
+        run: ${SCCACHE_PATH} --show-stats
+
+  rust-build:
+    name: Rust Format, Architecture & Server Binary Compile
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     env:
       CARGO_INCREMENTAL: "0"
       RUSTC_WRAPPER: sccache
@@ -295,42 +533,15 @@ jobs:
           echo "CC=${SCCACHE_PATH} cc" >> "$GITHUB_ENV"
           echo "CXX=${SCCACHE_PATH} c++" >> "$GITHUB_ENV"
 
-      - name: Rust cargo & dependency target cache
+      - name: Rust cargo & dependency target cache (web-bin)
         uses: swatinem/rust-cache@v2
         with:
           prefix-key: v3-team-cargo-deps
           workspaces: "./ -> target"
-          shared-key: team-cargo-deps-linux-x86_64
+          shared-key: team-web-bin-linux-x86_64
           cache-targets: true
           cache-workspace-crates: false
           cache-on-failure: false
-
-      - name: Run dbx-core team IAM, classifier & Fail-Closed audit unit tests
-        if: needs.changes.outputs.rust_core == 'true'
-        run: |
-          if ! out="$(mold -run cargo test --locked -p dbx-core --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,openapi,sqlite-sqlcipher" --lib team:: 2>&1)"; then
-            msg="${out: -3500}"
-            msg="${msg//'%'/'%25'}"
-            msg="${msg//$'\r'/''}"
-            msg="${msg//$'\n'/'%0A'}"
-            echo "::error title=dbx-core-tests::${msg}"
-            echo "$out"
-            exit 1
-          fi
-          echo "$out"
-
-      - name: Run dbx-web team auth, route gate & role boundary integration tests
-        run: |
-          if ! out="$(mold -run cargo test --locked -p dbx-web --no-default-features --features "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher" --lib team:: 2>&1)"; then
-            msg="${out: -3500}"
-            msg="${msg//'%'/'%25'}"
-            msg="${msg//$'\r'/''}"
-            msg="${msg//$'\n'/'%0A'}"
-            echo "::error title=dbx-web-tests::${msg}"
-            echo "$out"
-            exit 1
-          fi
-          echo "$out"
 
       - name: Compile and strip dbx-web server binary
         run: |
@@ -371,12 +582,12 @@ jobs:
     needs:
       - changes
       - frontend-verify
-      - rust-verify
+      - rust-build
     if: |
       always() &&
       needs.changes.result == 'success' &&
       (needs.frontend-verify.result == 'success' || needs.frontend-verify.result == 'skipped') &&
-      (needs.rust-verify.result == 'success' || needs.rust-verify.result == 'skipped')
+      (needs.rust-build.result == 'success' || needs.rust-build.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -410,7 +621,7 @@ jobs:
           path: artifacts/dist
 
       - name: Download dbx-web binary
-        if: needs.rust-verify.result == 'success'
+        if: needs.rust-build.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: team-dbx-web-linux-amd64
@@ -429,12 +640,12 @@ jobs:
           docker tag "$SHA_IMAGE" dbx-team:ci
 
       - name: Reuse unchanged artifacts from baseline GHCR image
-        if: needs.changes.outputs.sha_verified != 'true' && (needs.frontend-verify.result != 'success' || needs.rust-verify.result != 'success')
+        if: needs.changes.outputs.sha_verified != 'true' && (needs.frontend-verify.result != 'success' || needs.rust-build.result != 'success')
         env:
           GHCR_TOKEN: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
           BASELINE_IMAGE: ${{ needs.changes.outputs.baseline_image }}
           NEED_FRONTEND: ${{ needs.frontend-verify.result != 'success' && 'true' || 'false' }}
-          NEED_RUST: ${{ needs.rust-verify.result != 'success' && 'true' || 'false' }}
+          NEED_RUST: ${{ needs.rust-build.result != 'success' && 'true' || 'false' }}
         run: |
           set -euo pipefail
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null 2>&1 || true
@@ -695,9 +906,40 @@ jobs:
       - name: Push prebuilt container image to GHCR on push / dispatch
         if: github.event_name != 'pull_request'
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_TOKEN: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          # container-verify only depends on rust-build so smoke tests start immediately;
+          # before publishing reusable baseline tags (sha-* / :edge), ensure parallel Rust test jobs succeeded.
+          api_failures=0
+          for attempt in $(seq 1 180); do
+            if ! jobs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=50" 2>/dev/null)" || [[ -z "$jobs_json" ]]; then
+              api_failures=$((api_failures + 1))
+              if (( api_failures >= 6 )); then
+                echo "::warning::Skipping GHCR baseline image publish because sibling Rust test job status could not be verified via GitHub API."
+                exit 0
+              fi
+              sleep 5
+              continue
+            fi
+            api_failures=0
+            pending_tests="$(echo "$jobs_json" | jq '[.jobs[] | select((.name == "Rust Core IAM & Audit Unit Tests" or .name == "Rust Web Auth & Route Gate Integration Tests") and .status != "completed")] | length')"
+            if [[ "$pending_tests" == "0" ]]; then
+              failed_tests="$(echo "$jobs_json" | jq '[.jobs[] | select((.name == "Rust Core IAM & Audit Unit Tests" or .name == "Rust Web Auth & Route Gate Integration Tests") and (.conclusion != "success" and .conclusion != "skipped"))] | length')"
+              if [[ "$failed_tests" != "0" ]]; then
+                echo "::warning::Skipping GHCR baseline image publish because a parallel Rust test job failed or was cancelled."
+                exit 0
+              fi
+              break
+            fi
+            if (( attempt == 180 )); then
+              echo "::warning::Skipping GHCR baseline image publish because parallel Rust test jobs did not complete within 15 minutes."
+              exit 0
+            fi
+            sleep 5
+          done
+
           owner_lc="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
           image_repo="ghcr.io/${owner_lc}/dbx-team"
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
@@ -705,7 +947,9 @@ jobs:
           docker tag dbx-team:ci "${image_repo}:sha-${GITHUB_SHA::12}"
           docker push "${image_repo}:sha-${GITHUB_SHA::12}"
 
+          # Never push :latest from CI debug builds — :latest is reserved exclusively for
+          # multi-arch --release images published by team-release.yml.
           if [[ "${GITHUB_REF}" == "refs/heads/team/main" || "${GITHUB_REF}" == "refs/heads/main" ]]; then
-            docker tag dbx-team:ci "${image_repo}:latest"
-            docker push "${image_repo}:latest"
+            docker tag dbx-team:ci "${image_repo}:edge"
+            docker push "${image_repo}:edge"
           fi
