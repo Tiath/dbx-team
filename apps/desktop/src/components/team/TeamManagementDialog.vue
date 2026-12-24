@@ -130,10 +130,12 @@ const grants = ref<ConnectionGrant[]>([]);
 const sessions = ref<TeamSessionInfo[]>([]);
 const myGrants = ref<EffectiveConnectionAccess[]>([]);
 
-// Live database discovery cache per connection
+// Live database discovery cache & error state per connection
 const connectionDatabasesMap = ref<Record<string, string[]>>({});
-const loadingDatabasesConnId = ref<string | null>(null);
-const databaseDiscoveryError = ref("");
+const connectionDiscoveryErrorsMap = ref<Record<string, string>>({});
+const loadingDatabasesConnIds = ref<Record<string, boolean>>({});
+let discoveryRequestSeq = 0;
+const latestDiscoverySeqByConn: Record<string, number> = {};
 
 // Master-Detail Users Workbench state
 const userSearchQuery = ref("");
@@ -389,6 +391,13 @@ const activeMatrixSubject = computed<{ subjectType: GrantSubjectType; subjectId:
     return { subjectType: "group", subjectId: selectedGroup.value.id };
   }
   return null;
+});
+
+const isMatrixDiscoveryLoading = computed<boolean>(() => Boolean(matrixConnectionId.value && loadingDatabasesConnIds.value[matrixConnectionId.value]));
+
+const databaseDiscoveryError = computed<string>(() => {
+  if (!matrixConnectionId.value) return "";
+  return connectionDiscoveryErrorsMap.value[matrixConnectionId.value] ?? "";
 });
 
 const expiredGrantsCount = computed<number>(() => grants.value.filter((item) => isGrantExpired(item)).length);
@@ -1358,22 +1367,70 @@ function jumpToExpiredGrantsOnMatrixConn() {
   activeTab.value = "grants";
 }
 
+function resetDatabaseDiscoveryState() {
+  discoveryRequestSeq += 1;
+  for (const key of Object.keys(latestDiscoverySeqByConn)) {
+    delete latestDiscoverySeqByConn[key];
+  }
+  connectionDatabasesMap.value = {};
+  connectionDiscoveryErrorsMap.value = {};
+  loadingDatabasesConnIds.value = {};
+}
+
+function setConnectionDiscoveryError(connectionId: string, message: string) {
+  if (!message) {
+    if (!(connectionId in connectionDiscoveryErrorsMap.value)) return;
+    const next = { ...connectionDiscoveryErrorsMap.value };
+    delete next[connectionId];
+    connectionDiscoveryErrorsMap.value = next;
+    return;
+  }
+  connectionDiscoveryErrorsMap.value = {
+    ...connectionDiscoveryErrorsMap.value,
+    [connectionId]: message,
+  };
+}
+
+function setConnectionDiscoveryLoading(connectionId: string, isLoading: boolean) {
+  if (!isLoading) {
+    if (!loadingDatabasesConnIds.value[connectionId]) return;
+    const next = { ...loadingDatabasesConnIds.value };
+    delete next[connectionId];
+    loadingDatabasesConnIds.value = next;
+    return;
+  }
+  loadingDatabasesConnIds.value = {
+    ...loadingDatabasesConnIds.value,
+    [connectionId]: true,
+  };
+}
+
 async function loadConnectionDatabases(connectionId: string, force = false) {
   if (!connectionId || !isAdmin.value) return;
-  if (!force && connectionDatabasesMap.value[connectionId]) return;
-  loadingDatabasesConnId.value = connectionId;
-  databaseDiscoveryError.value = "";
+  if (!force && connectionDatabasesMap.value[connectionId] && !connectionDiscoveryErrorsMap.value[connectionId]) {
+    return;
+  }
+  if (!force && loadingDatabasesConnIds.value[connectionId]) {
+    return;
+  }
+  const requestSeq = ++discoveryRequestSeq;
+  latestDiscoverySeqByConn[connectionId] = requestSeq;
+  setConnectionDiscoveryLoading(connectionId, true);
+  setConnectionDiscoveryError(connectionId, "");
   try {
     const res = await fetchConnectionDatabases(connectionId);
+    if (latestDiscoverySeqByConn[connectionId] !== requestSeq) return;
     connectionDatabasesMap.value = {
       ...connectionDatabasesMap.value,
       [connectionId]: res.databases,
     };
+    setConnectionDiscoveryError(connectionId, "");
   } catch (err) {
-    databaseDiscoveryError.value = err instanceof Error ? err.message : String(err);
+    if (latestDiscoverySeqByConn[connectionId] !== requestSeq) return;
+    setConnectionDiscoveryError(connectionId, err instanceof Error ? err.message : String(err));
   } finally {
-    if (loadingDatabasesConnId.value === connectionId) {
-      loadingDatabasesConnId.value = null;
+    if (latestDiscoverySeqByConn[connectionId] === requestSeq) {
+      setConnectionDiscoveryLoading(connectionId, false);
     }
   }
 }
@@ -1675,6 +1732,8 @@ async function loadAdminData() {
     }
     if (!matrixDirty.value) {
       hydrateMatrixDraft();
+    } else if (matrixConnectionId.value) {
+      void loadConnectionDatabases(matrixConnectionId.value, false);
     }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
@@ -1754,6 +1813,7 @@ watch(
       return;
     }
     clearMessages();
+    resetDatabaseDiscoveryState();
     verifyResult.value = null;
     if (props.currentUser?.mustChangePassword) {
       activeTab.value = "profile";
@@ -2924,8 +2984,8 @@ async function handleChangeOwnPassword() {
                             {{ isZh ? "添加行" : "Add" }}
                           </Button>
                         </div>
-                        <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" :disabled="loadingDatabasesConnId === matrixConnectionId" @click="loadConnectionDatabases(matrixConnectionId, true)">
-                          <RefreshCw class="h-3 w-3 mr-1" :class="{ 'animate-spin': loadingDatabasesConnId === matrixConnectionId }" />
+                        <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" :disabled="isMatrixDiscoveryLoading" @click="loadConnectionDatabases(matrixConnectionId, true)">
+                          <RefreshCw class="h-3 w-3 mr-1" :class="{ 'animate-spin': isMatrixDiscoveryLoading }" />
                           {{ isZh ? "刷新库列表" : "Refresh DBs" }}
                         </Button>
 
@@ -3049,7 +3109,7 @@ async function handleChangeOwnPassword() {
                               </td>
                             </tr>
 
-                            <tr v-if="loadingDatabasesConnId === matrixConnectionId && visibleMatrixDatabases.length === 0">
+                            <tr v-if="isMatrixDiscoveryLoading && visibleMatrixDatabases.length === 0">
                               <td colspan="8" class="px-4 py-8 text-center text-muted-foreground">
                                 <Loader2 class="h-4 w-4 animate-spin inline mr-1.5" />
                                 <span>{{ isZh ? "正在从目标连接读取数据库列表..." : "Discovering databases from connection..." }}</span>
@@ -3303,8 +3363,8 @@ async function handleChangeOwnPassword() {
                           {{ isZh ? "添加行" : "Add" }}
                         </Button>
                       </div>
-                      <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" :disabled="loadingDatabasesConnId === matrixConnectionId" @click="loadConnectionDatabases(matrixConnectionId, true)">
-                        <RefreshCw class="h-3 w-3 mr-1" :class="{ 'animate-spin': loadingDatabasesConnId === matrixConnectionId }" />
+                      <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" :disabled="isMatrixDiscoveryLoading" @click="loadConnectionDatabases(matrixConnectionId, true)">
+                        <RefreshCw class="h-3 w-3 mr-1" :class="{ 'animate-spin': isMatrixDiscoveryLoading }" />
                         {{ isZh ? "刷新库列表" : "Refresh DBs" }}
                       </Button>
 
@@ -3417,7 +3477,7 @@ async function handleChangeOwnPassword() {
                             </td>
                           </tr>
 
-                          <tr v-if="loadingDatabasesConnId === matrixConnectionId && visibleMatrixDatabases.length === 0">
+                          <tr v-if="isMatrixDiscoveryLoading && visibleMatrixDatabases.length === 0">
                             <td colspan="8" class="px-4 py-8 text-center text-muted-foreground">
                               <Loader2 class="h-4 w-4 animate-spin inline mr-1.5" />
                               <span>{{ isZh ? "正在从目标连接读取数据库列表..." : "Discovering databases from connection..." }}</span>
