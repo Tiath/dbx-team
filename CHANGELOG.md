@@ -3,11 +3,6 @@
 All notable changes to **DBX Team Edition** (`Tiath/dbx-team`) are documented in this file.
 Versioning follows `v<upstream-baseline>-team.<revision>`, tracking the upstream [t8y2/dbx](https://github.com/t8y2/dbx) driver baseline alongside Team Edition multi-tenant releases.
 
-## [v0.6.84-team.6] - 2026-12-24
-
-- **存量数据库无损升级迁移修复（Legacy SQLite & PostgreSQL Schema Upgrade Fix）**：修复旧版存量 `dbx.db` 升级时 `SCHEMA_STATEMENTS` 早于列迁移执行 `idx_task_runs_actor_created` 与 `idx_ai_conversations_owner_updated` 索引创建导致的启动报错，将新增索引统一延迟至补列完成后创建；为 PostgreSQL HA 集群模式 `team_users` / `team_groups` 补充 `mcp_mode` 幂等补列，并新增旧版存量库升级回归测试保障平滑升级。
-- **正式版 `:latest` 与 CI `:edge` 镜像通道隔离（Release `:latest` vs. CI `:edge` Tag Isolation）**：`team-build.yml` 持续集成镜像统一发布至 `:edge` 与 `:sha-<commit>` 标签，确保 `ghcr.io/tiath/dbx-team:latest` 始终指向由 `team-release.yml` 构建的多架构（`linux/amd64` + `linux/arm64`）`--release` ThinLTO 精简正式版镜像。
-
 ## [v0.6.84-team.5] - 2026-12-24
 
 - **临时时效授权（Temporary / Expiring JIT Grants）**：用户与用户组权限矩阵新增 `长期有效 | 1 小时 | 4 小时 | 24 小时 | 7 天 | 自定义截止时间` 一键快捷时效档位与单库独立时效设置，支持同一库上「长期只读 + 临时变更」多规则并集叠加；基于 SQLite 与 PostgreSQL 双引擎实现**到期零延迟自动阻断**（全链路覆盖 Web 查询、库表结构发现、数据导出、AI 工具调用与 `/mcp` 网关），全局授权表支持 `+2h` / `+24h` / `转长期` 一键续期与过期历史批量清理，成员侧工作台到期自动刷新连接树。
