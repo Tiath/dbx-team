@@ -30,7 +30,7 @@ pub use cluster::{
 pub use iam::{
     AuthFailure, ConnectionGrant, CreateTeamUserInput, DatabaseScopedPerm, EffectiveConnectionAccess, GrantSubjectType,
     IssuedTeamMcpToken, SaveConnectionGrantInput, SaveTeamGroupInput, TeamGroup, TeamIamStore, TeamMcpTokenInfo,
-    TeamSessionInfo, TeamUser, UpdateTeamUserInput,
+    TeamSessionInfo, TeamUser, TeamWatermarkSettings, UpdateTeamUserInput,
 };
 pub use object_store::{ClusterObjectStore, ClusterS3Settings};
 pub use principal::{

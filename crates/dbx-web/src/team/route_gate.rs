@@ -58,6 +58,10 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
             | "team/audit/events"
             | "team/audit/facets"
             | "team/mcp/my-tokens" => Some(RouteCapability::AuthenticatedAny),
+            "team/watermark" => match *method {
+                Method::GET => Some(RouteCapability::AuthenticatedAny),
+                _ => Some(RouteCapability::AdminOnly),
+            },
             _ if path.starts_with("team/mcp/my-tokens/") => Some(RouteCapability::AuthenticatedAny),
             "team/audit/verify" | "team/audit/export" => Some(RouteCapability::AuditViewer),
             _ if path.starts_with("team/users")

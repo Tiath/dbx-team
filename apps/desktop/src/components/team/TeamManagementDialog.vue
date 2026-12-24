@@ -1,12 +1,13 @@
 <script setup lang="ts">
 // Copyright 2026 Tiath — DBX Team Edition
 // SPDX-License-Identifier: Apache-2.0
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowRight, Check, CheckCircle2, Copy, Database, Download, History, KeyRound, Loader2, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Trash2, UserCheck, Users } from "@lucide/vue";
+import { ArrowRight, Check, CheckCircle2, Clock, Copy, Database, Download, Eye, History, KeyRound, Loader2, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Sparkles, Trash2, UserCheck, Users } from "@lucide/vue";
 import DangerConfirmDialog from "@/components/editor/DangerConfirmDialog.vue";
 import DatabaseIcon from "@/components/icons/DatabaseIcon.vue";
 import McpHttpClientConfigPanel from "@/components/settings/McpHttpClientConfigPanel.vue";
+import TeamScreenWatermark from "@/components/team/TeamScreenWatermark.vue";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import ErrorBanner from "@/components/ui/ErrorBanner.vue";
@@ -23,7 +24,7 @@ import { useToast } from "@/composables/useToast";
 import { loadWebMcpHttpStatus, saveWebMcpHttpSettings, type WebMcpHttpStatus } from "@/lib/backend/api";
 import { copyToClipboard } from "@/lib/common/clipboard";
 import type { McpHttpClientTab } from "@/lib/mcp/mcpConfigTemplates";
-import type { AuthenticatedTeamUser, TeamRole } from "@/lib/startup/startupAuthentication";
+import { defaultTeamWatermarkSettings, type AuthenticatedTeamUser, type TeamRole, type TeamWatermarkSettings, type WatermarkDensity } from "@/lib/startup/startupAuthentication";
 import { buildAuditConnectionOptions, buildAuditEngineOptions, normalizeAuditDbType, resolveAuditEngineLabel, type AuditConnectionOption, type AuditEngineOption } from "@/lib/team/auditFilterOptions";
 import {
   adminRevokeMcpToken,
@@ -31,6 +32,7 @@ import {
   createTeamGroup,
   createTeamUser,
   deleteConnectionGrant,
+  deleteExpiredConnectionGrants,
   deleteTeamGroup,
   deleteTeamUser,
   exportAuditCsv,
@@ -44,11 +46,13 @@ import {
   fetchTeamGroups,
   fetchTeamSessions,
   fetchTeamUsers,
+  fetchTeamWatermarkSettings,
   issueMyMcpToken,
   queryAuditEvents,
   resetTeamUserPassword,
   revokeMyMcpToken,
   revokeTeamSession,
+  saveTeamWatermarkSettings,
   updateTeamGroup,
   updateTeamUser,
   upsertConnectionGrant,
@@ -71,12 +75,15 @@ import {
   type TeamUser,
 } from "@/lib/team/teamApi";
 
-type TeamTabId = "audit" | "users" | "groups" | "grants" | "sessions" | "profile";
+type TeamTabId = "audit" | "users" | "groups" | "grants" | "sessions" | "security" | "profile";
 type PermFieldKey = keyof PermSet;
+type MatrixValidityPreset = "permanent" | "1h" | "4h" | "24h" | "7d" | "custom";
+type MatrixRowValidity = { kind: "preset"; preset: MatrixValidityPreset } | { kind: "timestamp"; expiresAt: number };
 type PendingDangerAction =
   | { kind: "delete-user"; user: TeamUser }
   | { kind: "delete-group"; group: TeamGroup }
   | { kind: "delete-grant"; grant: ConnectionGrant }
+  | { kind: "cleanup-expired-grants"; count: number }
   | { kind: "revoke-session"; session: TeamSessionInfo }
   | { kind: "revoke-my-mcp-token"; token: TeamMcpTokenInfo }
   | { kind: "admin-revoke-mcp-token"; token: TeamMcpTokenInfo };
@@ -85,11 +92,14 @@ const props = defineProps<{
   open: boolean;
   active?: boolean;
   currentUser?: AuthenticatedTeamUser;
+  clientIp?: string;
+  watermarkSettings?: TeamWatermarkSettings;
 }>();
 
 const emit = defineEmits<{
   "grants-changed": [];
   "password-changed": [];
+  "watermark-changed": [settings: TeamWatermarkSettings];
 }>();
 
 const ALL_SELECT_VALUE = "__all__";
@@ -178,12 +188,26 @@ const matrixCustomDbInput = ref("");
 const matrixExtraDbs = ref<string[]>([]);
 const matrixWildcardPerms = ref<PermSet>(emptyPermSet());
 const matrixDbPerms = ref<Record<string, PermSet>>({});
+const matrixDefaultPreset = ref<MatrixValidityPreset>("permanent");
+const matrixCustomExpiresLocal = ref("");
+const matrixWildcardValidity = ref<MatrixRowValidity>({ kind: "preset", preset: "permanent" });
+const matrixDbValidity = ref<Record<string, MatrixRowValidity>>({});
+const matrixTouchedRowKeys = ref<string[]>([]);
 const matrixDirty = ref(false);
+
+// Live clock for countdown badges & real-time grant expiry filtering
+const nowUnixSec = ref(Math.floor(Date.now() / 1000));
+let expiryClockTimer: ReturnType<typeof setInterval> | undefined;
 
 // Global Grants Registry filters
 const grantFilterSubjectKey = ref("");
 const grantFilterConnectionId = ref("");
 const grantFilterSubjectKind = ref("");
+const grantFilterValidity = ref<"" | "active" | "temporary" | "expired">("");
+
+// Team Screen Watermark policy state (Admin)
+const watermarkDraft = ref<TeamWatermarkSettings>(props.watermarkSettings ? { ...props.watermarkSettings } : defaultTeamWatermarkSettings());
+const watermarkSaving = ref(false);
 
 // Audit Gateway state
 const auditItems = ref<AuditEvent[]>([]);
@@ -244,11 +268,88 @@ const availableTabs = computed<Array<{ id: TeamTabId; label: string }>>(() => {
     },
   ];
   if (isAdmin.value) {
-    list.push({ id: "users", label: isZh.value ? "用户管理" : "Users" }, { id: "groups", label: isZh.value ? "用户组管理" : "Groups" }, { id: "grants", label: isZh.value ? "数据库与操作授权" : "Global Grants" }, { id: "sessions", label: isZh.value ? "在线会话" : "Active Sessions" });
+    list.push(
+      { id: "users", label: isZh.value ? "用户管理" : "Users" },
+      { id: "groups", label: isZh.value ? "用户组管理" : "Groups" },
+      { id: "grants", label: isZh.value ? "数据库与操作授权" : "Global Grants" },
+      { id: "sessions", label: isZh.value ? "在线会话" : "Active Sessions" },
+      { id: "security", label: isZh.value ? "安全与防截屏水印" : "Security & Watermark" },
+    );
   }
   list.push({ id: "profile", label: isZh.value ? "我的权限与密码" : "My Access & Password" });
   return list;
 });
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function toDatetimeLocalInputValue(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+function defaultCustomDatetimeLocal(): string {
+  return toDatetimeLocalInputValue(new Date((nowUnixSec.value + 4 * 3600) * 1000));
+}
+
+function minCustomDatetimeLocal(): string {
+  return toDatetimeLocalInputValue(new Date((nowUnixSec.value + 60) * 1000));
+}
+
+function isGrantExpired(grant: { expiresAt?: number | null }): boolean {
+  return grant.expiresAt != null && grant.expiresAt <= nowUnixSec.value;
+}
+
+function isGrantExpiringSoon(expiresAt?: number | null): boolean {
+  if (expiresAt == null) return false;
+  const diff = expiresAt - nowUnixSec.value;
+  return diff > 0 && diff <= 1800;
+}
+
+function formatShortDeadline(unixSec?: number | null): string {
+  if (!unixSec) return "";
+  const d = new Date(unixSec * 1000);
+  const now = new Date(nowUnixSec.value * 1000);
+  const mdHm = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  return d.getFullYear() === now.getFullYear() ? mdHm : `${d.getFullYear()}-${mdHm}`;
+}
+
+function formatGrantRemaining(expiresAt?: number | null): string {
+  if (expiresAt == null) return isZh.value ? "长期有效" : "Permanent";
+  const diff = expiresAt - nowUnixSec.value;
+  if (diff <= 0) return isZh.value ? "已到期" : "Expired";
+  if (diff < 60) return isZh.value ? "剩 <1分钟" : "<1m left";
+  if (diff < 3600) {
+    const mins = Math.ceil(diff / 60);
+    return isZh.value ? `剩 ${mins}分钟` : `${mins}m left`;
+  }
+  if (diff < 86400) {
+    const hours = Math.floor(diff / 3600);
+    const mins = Math.floor((diff % 3600) / 60);
+    if (isZh.value) return mins > 0 ? `剩 ${hours}小时${mins}分` : `剩 ${hours}小时`;
+    return mins > 0 ? `${hours}h ${mins}m left` : `${hours}h left`;
+  }
+  const days = Math.floor(diff / 86400);
+  const hours = Math.floor((diff % 86400) / 3600);
+  if (isZh.value) return hours > 0 ? `剩 ${days}天${hours}小时` : `剩 ${days}天`;
+  return hours > 0 ? `${days}d ${hours}h left` : `${days}d left`;
+}
+
+function grantValidityBadgeClass(expiresAt?: number | null): string {
+  if (expiresAt == null) return "bg-muted text-muted-foreground";
+  if (expiresAt <= nowUnixSec.value) return "bg-destructive/15 text-destructive";
+  if (isGrantExpiringSoon(expiresAt)) return "bg-amber-500/15 text-amber-600 dark:text-amber-400";
+  return "bg-sky-500/15 text-sky-600 dark:text-sky-400";
+}
+
+const matrixValidityPresetOptions = computed<Array<{ id: MatrixValidityPreset; label: string; shortLabel: string }>>(() => [
+  { id: "permanent", label: isZh.value ? "长期有效" : "Permanent", shortLabel: isZh.value ? "长期有效" : "Permanent" },
+  { id: "1h", label: isZh.value ? "1 小时" : "1 Hour", shortLabel: isZh.value ? "⏱ 1 小时" : "⏱ 1h" },
+  { id: "4h", label: isZh.value ? "4 小时" : "4 Hours", shortLabel: isZh.value ? "⏱ 4 小时" : "⏱ 4h" },
+  { id: "24h", label: isZh.value ? "24 小时" : "24 Hours", shortLabel: isZh.value ? "⏱ 24 小时" : "⏱ 24h" },
+  { id: "7d", label: isZh.value ? "7 天" : "7 Days", shortLabel: isZh.value ? "⏱ 7 天" : "⏱ 7d" },
+  { id: "custom", label: isZh.value ? "自定义时间" : "Custom", shortLabel: isZh.value ? "⏱ 自定义" : "⏱ Custom" },
+]);
 
 const matrixPermColumns = computed<Array<{ key: PermFieldKey; label: string; code: string }>>(() => [
   { key: "canQuery", label: isZh.value ? "查询" : "Query", code: "query" },
@@ -297,6 +398,8 @@ const activeMatrixSubject = computed<{ subjectType: GrantSubjectType; subjectId:
   return null;
 });
 
+const expiredGrantsCount = computed<number>(() => grants.value.filter((item) => isGrantExpired(item)).length);
+
 const filteredGrants = computed<ConnectionGrant[]>(() => {
   return grants.value.filter((item) => {
     if (grantFilterConnectionId.value && item.connectionId !== grantFilterConnectionId.value) {
@@ -306,6 +409,15 @@ const filteredGrants = computed<ConnectionGrant[]>(() => {
       return false;
     }
     if (grantFilterSubjectKey.value && `${item.subjectType}:${item.subjectId}` !== grantFilterSubjectKey.value) {
+      return false;
+    }
+    if (grantFilterValidity.value === "active" && isGrantExpired(item)) {
+      return false;
+    }
+    if (grantFilterValidity.value === "temporary" && (item.expiresAt == null || isGrantExpired(item))) {
+      return false;
+    }
+    if (grantFilterValidity.value === "expired" && !isGrantExpired(item)) {
       return false;
     }
     return true;
@@ -343,9 +455,17 @@ const confirmDialogMeta = computed(() => {
       title: isZh.value ? "撤销数据库授权规则" : "Revoke Authorization Grant",
       message: isZh.value ? "确认撤销该条数据库与操作授权规则？撤销后目标用户或用户组将立即失去对应访问权限。" : "Revoke this database & operation grant? Access will be removed immediately.",
       detailsText: isZh.value
-        ? `授权对象：${subjectLabel(g.subjectType, g.subjectId)}\n数据库连接：${connectionLabel(g.connectionId)}\n数据库范围：${g.allDatabases ? "*" : g.databases.join(", ")}\n操作许可：${shortPermCodes(g.perms)}`
+        ? `授权对象：${subjectLabel(g.subjectType, g.subjectId)}\n数据库连接：${connectionLabel(g.connectionId)}\n数据库范围：${g.allDatabases ? "*" : g.databases.join(", ")}\n操作许可：${shortPermCodes(g.perms)}\n授权时效：${g.expiresAt ? `${formatGrantRemaining(g.expiresAt)} (${formatTimeSec(g.expiresAt)})` : "长期有效"}`
         : `Subject: ${subjectLabel(g.subjectType, g.subjectId)}\nConnection: ${connectionLabel(g.connectionId)}\nDatabases: ${g.allDatabases ? "*" : g.databases.join(", ")}\nActions: ${shortPermCodes(g.perms)}`,
       confirmLabel: isZh.value ? "确认撤销" : "Revoke Grant",
+    };
+  }
+  if (action.kind === "cleanup-expired-grants") {
+    return {
+      title: isZh.value ? "一键清理已到期授权记录" : "Clean Up Expired Grants",
+      message: isZh.value ? `确认清理全部 ${action.count} 条已到期的历史临时授权规则？所有当前生效中的长期授权与未到期临时授权均不受影响。` : `Remove all ${action.count} expired temporary grant records? Active permanent and temporary grants remain untouched.`,
+      detailsText: isZh.value ? `待清理过期规则数：${action.count} 条` : `Expired rules to clean up: ${action.count}`,
+      confirmLabel: isZh.value ? "确认清理" : "Clean Up",
     };
   }
   if (action.kind === "revoke-my-mcp-token") {
@@ -550,58 +670,72 @@ function parseDatabaseTokens(raw: string): string[] {
     .filter((item) => item.length > 0 && item !== "*");
 }
 
-// Directory summaries for Left Pane
+// Directory summaries for Left Pane (excluding expired temporary grants from active counts)
 function userDirectorySubtitle(user: TeamUser): string {
   if (!user.enabled) return isZh.value ? "账号已禁用" : "Disabled";
   if (user.role === "admin") return isZh.value ? "全部连接与数据库" : "All connections & DBs";
   if (user.role === "auditor") return isZh.value ? "全局审计只读" : "Audit read-only";
-  const direct = grants.value.filter((g) => g.subjectType === "user" && g.subjectId === user.id);
-  const inherited = grants.value.filter((g) => g.subjectType === "group" && user.groupIds.includes(g.subjectId));
-  const all = [...direct, ...inherited];
-  if (all.length === 0) return isZh.value ? "未分配库权限" : "No DB grants";
+  const matchingAll = grants.value.filter((g) => (g.subjectType === "user" && g.subjectId === user.id) || (g.subjectType === "group" && user.groupIds.includes(g.subjectId)));
+  const all = matchingAll.filter((g) => !isGrantExpired(g));
+  if (all.length === 0) {
+    if (matchingAll.length > 0) return isZh.value ? "临时授权已到期" : "Temp grants expired";
+    return isZh.value ? "未分配库权限" : "No DB grants";
+  }
   const connSet = new Set(all.map((g) => g.connectionId));
+  const tempSuffix = all.some((g) => g.expiresAt != null) ? (isZh.value ? " · 含限时" : " · temp") : "";
   const hasWildcard = all.some((g) => g.allDatabases);
   if (hasWildcard) {
-    return isZh.value ? `${connSet.size} 个连接 · 含全部库` : `${connSet.size} conn · wildcard`;
+    return isZh.value ? `${connSet.size} 个连接 · 含全部库${tempSuffix}` : `${connSet.size} conn · wildcard${tempSuffix}`;
   }
   const dbSet = new Set<string>();
   for (const g of all) {
     for (const db of g.databases) dbSet.add(`${g.connectionId}:${db.toLowerCase()}`);
   }
-  return isZh.value ? `${connSet.size} 个连接 · ${dbSet.size} 库权限` : `${connSet.size} conn · ${dbSet.size} DBs`;
+  return isZh.value ? `${connSet.size} 个连接 · ${dbSet.size} 库权限${tempSuffix}` : `${connSet.size} conn · ${dbSet.size} DBs${tempSuffix}`;
 }
 
 function groupDirectorySubtitle(group: TeamGroup): string {
-  const grpGrants = grants.value.filter((g) => g.subjectType === "group" && g.subjectId === group.id);
+  const grpAll = grants.value.filter((g) => g.subjectType === "group" && g.subjectId === group.id);
+  const grpGrants = grpAll.filter((g) => !isGrantExpired(g));
   const connCount = new Set(grpGrants.map((g) => g.connectionId)).size;
   if (connCount === 0) {
+    if (grpAll.length > 0) return isZh.value ? `${group.memberUserIds.length} 名成员 · 临时授权已到期` : `${group.memberUserIds.length} members · expired`;
     return isZh.value ? `${group.memberUserIds.length} 名成员 · 未配库权限` : `${group.memberUserIds.length} members · no grants`;
   }
-  return isZh.value ? `${group.memberUserIds.length} 名成员 · 已授 ${connCount} 个连接` : `${group.memberUserIds.length} members · ${connCount} conns`;
+  const tempSuffix = grpGrants.some((g) => g.expiresAt != null) ? (isZh.value ? " · 含限时" : " · temp") : "";
+  return isZh.value ? `${group.memberUserIds.length} 名成员 · 已授 ${connCount} 个连接${tempSuffix}` : `${group.memberUserIds.length} members · ${connCount} conns${tempSuffix}`;
 }
 
 function connectionGrantBadgeForSubject(subjectType: GrantSubjectType, subjectId: string, connectionId: string): string {
-  const direct = grants.value.filter((g) => g.subjectType === subjectType && g.subjectId === subjectId && g.connectionId === connectionId);
-  if (direct.some((g) => g.allDatabases)) return "*";
+  const direct = grants.value.filter((g) => g.subjectType === subjectType && g.subjectId === subjectId && g.connectionId === connectionId && !isGrantExpired(g));
+  const tempPrefix = direct.some((g) => g.expiresAt != null) ? "⏱ " : "";
+  if (direct.some((g) => g.allDatabases)) return `${tempPrefix}*`;
   const dbSet = new Set<string>();
   for (const g of direct) {
     for (const db of g.databases) dbSet.add(db.toLowerCase());
   }
-  if (dbSet.size > 0) return isZh.value ? `${dbSet.size}库` : `${dbSet.size}`;
+  if (dbSet.size > 0) return isZh.value ? `${tempPrefix}${dbSet.size}库` : `${tempPrefix}${dbSet.size}`;
   if (subjectType === "user") {
     const u = users.value.find((item) => item.id === subjectId);
-    if (u && grants.value.some((g) => g.subjectType === "group" && u.groupIds.includes(g.subjectId) && g.connectionId === connectionId)) {
+    if (u && grants.value.some((g) => g.subjectType === "group" && u.groupIds.includes(g.subjectId) && g.connectionId === connectionId && !isGrantExpired(g))) {
       return isZh.value ? "组" : "Grp";
     }
   }
   return "";
 }
 
+const matrixExpiredHistoryOnConnCount = computed<number>(() => {
+  const subj = activeMatrixSubject.value;
+  const connId = matrixConnectionId.value;
+  if (!subj || !connId) return 0;
+  return grants.value.filter((g) => g.subjectType === subj.subjectType && g.subjectId === subj.subjectId && g.connectionId === connId && isGrantExpired(g)).length;
+});
+
 // Group-inherited lookup on current matrix connection (when viewing a User)
 const userInheritedOnMatrixConn = computed(() => {
   const out = {
-    wildcardGroups: [] as Array<{ groupName: string; perms: PermSet }>,
-    byDbLower: new Map<string, Array<{ groupName: string; perms: PermSet; rawName: string }>>(),
+    wildcardGroups: [] as Array<{ groupName: string; perms: PermSet; expiresAt?: number | null }>,
+    byDbLower: new Map<string, Array<{ groupName: string; perms: PermSet; rawName: string; expiresAt?: number | null }>>(),
   };
   const subj = activeMatrixSubject.value;
   if (!subj || subj.subjectType !== "user" || !matrixConnectionId.value) return out;
@@ -610,14 +744,14 @@ const userInheritedOnMatrixConn = computed(() => {
   for (const gid of user.groupIds) {
     const groupName = groups.value.find((g) => g.id === gid)?.name ?? gid;
     for (const g of grants.value) {
-      if (g.subjectType === "group" && g.subjectId === gid && g.connectionId === matrixConnectionId.value) {
+      if (g.subjectType === "group" && g.subjectId === gid && g.connectionId === matrixConnectionId.value && !isGrantExpired(g)) {
         if (g.allDatabases) {
-          out.wildcardGroups.push({ groupName, perms: g.perms });
+          out.wildcardGroups.push({ groupName, perms: g.perms, expiresAt: g.expiresAt });
         } else {
           for (const db of g.databases) {
             const key = db.toLowerCase();
             const list = out.byDbLower.get(key) ?? [];
-            list.push({ groupName, perms: g.perms, rawName: db });
+            list.push({ groupName, perms: g.perms, rawName: db, expiresAt: g.expiresAt });
             out.byDbLower.set(key, list);
           }
         }
@@ -677,6 +811,160 @@ function resolveCanonicalDbKey(dbName: string): string {
   return existingKey ?? dbName;
 }
 
+function markMatrixRowTouched(rowKey: string) {
+  const normalized = rowKey === "*" ? "*" : rowKey.toLowerCase();
+  if (!matrixTouchedRowKeys.value.includes(normalized)) {
+    matrixTouchedRowKeys.value = [...matrixTouchedRowKeys.value, normalized];
+  }
+}
+
+function defaultValidityForNewRow(): MatrixRowValidity {
+  if (matrixDefaultPreset.value === "custom" && !matrixCustomExpiresLocal.value) {
+    matrixCustomExpiresLocal.value = defaultCustomDatetimeLocal();
+  }
+  return { kind: "preset", preset: matrixDefaultPreset.value };
+}
+
+function rowValiditySelectValue(val?: MatrixRowValidity): string {
+  if (!val) return "preset:permanent";
+  if (val.kind === "timestamp") return `ts:${val.expiresAt}`;
+  return `preset:${val.preset}`;
+}
+
+function rowValidityDisplayText(val?: MatrixRowValidity): string {
+  if (!val) return isZh.value ? "长期有效" : "Permanent";
+  if (val.kind === "timestamp") {
+    return `⏱ ${formatGrantRemaining(val.expiresAt)} (${formatShortDeadline(val.expiresAt)})`;
+  }
+  if (val.preset === "permanent") return isZh.value ? "长期有效" : "Permanent";
+  if (val.preset === "custom") {
+    return matrixCustomExpiresLocal.value ? `⏱ ${matrixCustomExpiresLocal.value.replace("T", " ")}` : isZh.value ? "⏱ 自定义时间" : "⏱ Custom";
+  }
+  const found = matrixValidityPresetOptions.value.find((opt) => opt.id === val.preset);
+  return found ? found.shortLabel : val.preset;
+}
+
+function isRowValidityTemporary(val?: MatrixRowValidity): boolean {
+  if (!val) return false;
+  return val.kind === "timestamp" || val.preset !== "permanent";
+}
+
+function getMatrixDbValidity(dbName: string): MatrixRowValidity {
+  const key = resolveCanonicalDbKey(dbName);
+  return matrixDbValidity.value[key] ?? { kind: "preset", preset: "permanent" };
+}
+
+function setMatrixRowValidityFromSelect(target: "wildcard" | string, rawValue: unknown) {
+  const text = String(rawValue ?? "");
+  let next: MatrixRowValidity;
+  if (text.startsWith("ts:")) {
+    const ts = Number(text.slice(3));
+    next = Number.isFinite(ts) && ts > 0 ? { kind: "timestamp", expiresAt: ts } : { kind: "preset", preset: "permanent" };
+  } else if (text === "extend:2h" || text === "extend:24h") {
+    const addSecs = text === "extend:24h" ? 86400 : 7200;
+    const current = target === "wildcard" ? matrixWildcardValidity.value : getMatrixDbValidity(target);
+    const base = current.kind === "timestamp" && current.expiresAt > nowUnixSec.value ? current.expiresAt : nowUnixSec.value;
+    next = { kind: "timestamp", expiresAt: base + addSecs };
+  } else {
+    const presetRaw = text.startsWith("preset:") ? text.slice(7) : text;
+    const preset: MatrixValidityPreset = presetRaw === "1h" || presetRaw === "4h" || presetRaw === "24h" || presetRaw === "7d" || presetRaw === "custom" ? presetRaw : "permanent";
+    if (preset === "custom" && !matrixCustomExpiresLocal.value) {
+      matrixCustomExpiresLocal.value = defaultCustomDatetimeLocal();
+    }
+    next = { kind: "preset", preset };
+  }
+
+  if (target === "wildcard") {
+    matrixWildcardValidity.value = next;
+    markMatrixRowTouched("*");
+  } else {
+    const key = resolveCanonicalDbKey(target);
+    matrixDbValidity.value = {
+      ...matrixDbValidity.value,
+      [key]: next,
+    };
+    markMatrixRowTouched(key);
+  }
+  matrixDirty.value = true;
+}
+
+const activeMatrixRowCount = computed<number>(() => {
+  let count = hasAnyPerm(matrixWildcardPerms.value) ? 1 : 0;
+  for (const perms of Object.values(matrixDbPerms.value)) {
+    if (hasAnyPerm(perms)) count += 1;
+  }
+  return count;
+});
+
+const activeRowsDifferFromDefaultPreset = computed<boolean>(() => {
+  const targetPreset = matrixDefaultPreset.value;
+  if (hasAnyPerm(matrixWildcardPerms.value)) {
+    const w = matrixWildcardValidity.value;
+    if (w.kind !== "preset" || w.preset !== targetPreset) return true;
+  }
+  for (const [dbName, perms] of Object.entries(matrixDbPerms.value)) {
+    if (!hasAnyPerm(perms)) continue;
+    const v = matrixDbValidity.value[dbName] ?? { kind: "preset", preset: "permanent" };
+    if (v.kind !== "preset" || v.preset !== targetPreset) return true;
+  }
+  return false;
+});
+
+function selectMatrixDefaultPreset(preset: MatrixValidityPreset) {
+  matrixDefaultPreset.value = preset;
+  if (preset === "custom" && !matrixCustomExpiresLocal.value) {
+    matrixCustomExpiresLocal.value = defaultCustomDatetimeLocal();
+  }
+  // Automatically apply to any rows newly toggled or edited during this unsaved session!
+  let updatedAny = false;
+  if (matrixTouchedRowKeys.value.includes("*") && hasAnyPerm(matrixWildcardPerms.value)) {
+    matrixWildcardValidity.value = { kind: "preset", preset };
+    updatedAny = true;
+  }
+  const nextDbVal = { ...matrixDbValidity.value };
+  for (const [dbName, perms] of Object.entries(matrixDbPerms.value)) {
+    if (hasAnyPerm(perms) && matrixTouchedRowKeys.value.includes(dbName.toLowerCase())) {
+      nextDbVal[dbName] = { kind: "preset", preset };
+      updatedAny = true;
+    }
+  }
+  if (updatedAny) {
+    matrixDbValidity.value = nextDbVal;
+    matrixDirty.value = true;
+  }
+}
+
+function applyDefaultPresetToAllActiveMatrixRows() {
+  const preset = matrixDefaultPreset.value;
+  if (preset === "custom" && !matrixCustomExpiresLocal.value) {
+    matrixCustomExpiresLocal.value = defaultCustomDatetimeLocal();
+  }
+  if (hasAnyPerm(matrixWildcardPerms.value)) {
+    matrixWildcardValidity.value = { kind: "preset", preset };
+    markMatrixRowTouched("*");
+  }
+  const nextDbVal = { ...matrixDbValidity.value };
+  for (const [dbName, perms] of Object.entries(matrixDbPerms.value)) {
+    if (!hasAnyPerm(perms)) continue;
+    nextDbVal[dbName] = { kind: "preset", preset };
+    markMatrixRowTouched(dbName);
+  }
+  matrixDbValidity.value = nextDbVal;
+  matrixDirty.value = true;
+}
+
+function onMatrixCustomExpiresChange() {
+  if (hasAnyPerm(matrixWildcardPerms.value) && matrixWildcardValidity.value.kind === "preset" && matrixWildcardValidity.value.preset === "custom") {
+    matrixDirty.value = true;
+  }
+  for (const [dbName, perms] of Object.entries(matrixDbPerms.value)) {
+    const v = matrixDbValidity.value[dbName];
+    if (hasAnyPerm(perms) && v?.kind === "preset" && v.preset === "custom") {
+      matrixDirty.value = true;
+    }
+  }
+}
+
 function getMatrixDbCell(dbName: string, permKey: PermFieldKey): boolean {
   const key = resolveCanonicalDbKey(dbName);
   return Boolean(matrixDbPerms.value[key]?.[permKey]);
@@ -685,36 +973,77 @@ function getMatrixDbCell(dbName: string, permKey: PermFieldKey): boolean {
 function setMatrixDbCell(dbName: string, permKey: PermFieldKey, checked: boolean) {
   const key = resolveCanonicalDbKey(dbName);
   const current = matrixDbPerms.value[key] ?? emptyPermSet();
+  const wasActive = hasAnyPerm(current);
+  const nextPerms = {
+    ...current,
+    [permKey]: checked,
+  };
   matrixDbPerms.value = {
     ...matrixDbPerms.value,
-    [key]: {
-      ...current,
-      [permKey]: checked,
-    },
+    [key]: nextPerms,
   };
+  if (!wasActive && hasAnyPerm(nextPerms)) {
+    matrixDbValidity.value = {
+      ...matrixDbValidity.value,
+      [key]: defaultValidityForNewRow(),
+    };
+  }
+  markMatrixRowTouched(key);
   matrixDirty.value = true;
 }
 
 function setMatrixWildcardCell(permKey: PermFieldKey, checked: boolean) {
-  matrixWildcardPerms.value = {
+  const wasActive = hasAnyPerm(matrixWildcardPerms.value);
+  const nextPerms = {
     ...matrixWildcardPerms.value,
     [permKey]: checked,
   };
+  matrixWildcardPerms.value = nextPerms;
+  if (!wasActive && hasAnyPerm(nextPerms)) {
+    matrixWildcardValidity.value = defaultValidityForNewRow();
+  }
+  markMatrixRowTouched("*");
   matrixDirty.value = true;
 }
 
 function applyRowPreset(target: "wildcard" | string, preset: "readonly" | "readwrite" | "clear") {
   const next: PermSet = preset === "readonly" ? { canQuery: true, canDml: false, canDdl: false, canExport: false, canAdmin: false } : preset === "readwrite" ? { canQuery: true, canDml: true, canDdl: false, canExport: true, canAdmin: false } : emptyPermSet();
   if (target === "wildcard") {
+    const wasActive = hasAnyPerm(matrixWildcardPerms.value);
     matrixWildcardPerms.value = next;
+    if (!wasActive && hasAnyPerm(next)) {
+      matrixWildcardValidity.value = defaultValidityForNewRow();
+    }
+    markMatrixRowTouched("*");
   } else {
     const key = resolveCanonicalDbKey(target);
+    const wasActive = hasAnyPerm(matrixDbPerms.value[key]);
     matrixDbPerms.value = {
       ...matrixDbPerms.value,
       [key]: next,
     };
+    if (!wasActive && hasAnyPerm(next)) {
+      matrixDbValidity.value = {
+        ...matrixDbValidity.value,
+        [key]: defaultValidityForNewRow(),
+      };
+    }
+    markMatrixRowTouched(key);
   }
   matrixDirty.value = true;
+}
+
+function mergeHydratedRowValidity(existing: MatrixRowValidity | undefined, incomingExpiresAt?: number | null): MatrixRowValidity {
+  const incoming: MatrixRowValidity = incomingExpiresAt != null ? { kind: "timestamp", expiresAt: incomingExpiresAt } : { kind: "preset", preset: "permanent" };
+  if (!existing) return incoming;
+  // If any active rule on this row is permanent, keep permanent; if both are temporary, keep the later deadline.
+  if ((existing.kind === "preset" && existing.preset === "permanent") || (incoming.kind === "preset" && incoming.preset === "permanent")) {
+    return { kind: "preset", preset: "permanent" };
+  }
+  if (existing.kind === "timestamp" && incoming.kind === "timestamp") {
+    return { kind: "timestamp", expiresAt: Math.max(existing.expiresAt, incoming.expiresAt) };
+  }
+  return incoming;
 }
 
 function hydrateMatrixDraft() {
@@ -724,27 +1053,38 @@ function hydrateMatrixDraft() {
   matrixDbSearch.value = "";
   matrixCustomDbInput.value = "";
   matrixExtraDbs.value = [];
+  matrixTouchedRowKeys.value = [];
+  matrixDefaultPreset.value = "permanent";
+  matrixCustomExpiresLocal.value = defaultCustomDatetimeLocal();
   if (!subj || !connId) {
     matrixWildcardPerms.value = emptyPermSet();
     matrixDbPerms.value = {};
+    matrixWildcardValidity.value = { kind: "preset", preset: "permanent" };
+    matrixDbValidity.value = {};
     return;
   }
-  const matching = grants.value.filter((g) => g.subjectType === subj.subjectType && g.subjectId === subj.subjectId && g.connectionId === connId);
+  const matchingActive = grants.value.filter((g) => g.subjectType === subj.subjectType && g.subjectId === subj.subjectId && g.connectionId === connId && !isGrantExpired(g));
   let wildcard = emptyPermSet();
+  let wildcardVal: MatrixRowValidity | undefined;
   const perDb: Record<string, PermSet> = {};
+  const perDbVal: Record<string, MatrixRowValidity> = {};
   const discovered = connectionDatabasesMap.value[connId] ?? [];
-  for (const g of matching) {
+  for (const g of matchingActive) {
     if (g.allDatabases) {
       wildcard = mergePermSets(wildcard, g.perms);
+      wildcardVal = mergeHydratedRowValidity(wildcardVal, g.expiresAt);
     } else {
       for (const rawDb of g.databases) {
         const canonical = discovered.find((d) => d.toLowerCase() === rawDb.toLowerCase()) ?? Object.keys(perDb).find((k) => k.toLowerCase() === rawDb.toLowerCase()) ?? rawDb;
         perDb[canonical] = mergePermSets(perDb[canonical] ?? emptyPermSet(), g.perms);
+        perDbVal[canonical] = mergeHydratedRowValidity(perDbVal[canonical], g.expiresAt);
       }
     }
   }
   matrixWildcardPerms.value = wildcard;
+  matrixWildcardValidity.value = wildcardVal ?? { kind: "preset", preset: "permanent" };
   matrixDbPerms.value = perDb;
+  matrixDbValidity.value = perDbVal;
   void loadConnectionDatabases(connId, false);
 }
 
@@ -759,6 +1099,7 @@ function appendMatrixCustomDb() {
   if (additions.length === 0) return;
   const nextExtra = [...matrixExtraDbs.value];
   const nextPerms = { ...matrixDbPerms.value };
+  const nextVal = { ...matrixDbValidity.value };
   for (const db of additions) {
     if (!allMatrixDatabases.value.some((existing) => existing.toLowerCase() === db.toLowerCase()) && !nextExtra.some((e) => e.toLowerCase() === db.toLowerCase())) {
       nextExtra.push(db);
@@ -766,12 +1107,51 @@ function appendMatrixCustomDb() {
     const key = Object.keys(nextPerms).find((k) => k.toLowerCase() === db.toLowerCase()) ?? db;
     if (!hasAnyPerm(nextPerms[key])) {
       nextPerms[key] = { canQuery: true, canDml: false, canDdl: false, canExport: false, canAdmin: false };
+      nextVal[key] = defaultValidityForNewRow();
     }
+    markMatrixRowTouched(key);
   }
   matrixExtraDbs.value = nextExtra;
   matrixDbPerms.value = nextPerms;
+  matrixDbValidity.value = nextVal;
   matrixCustomDbInput.value = "";
   matrixDirty.value = true;
+}
+
+function resolveRowValidityToUnixSec(val: MatrixRowValidity, baseNowSec: number): { ok: true; expiresAt: number | null } | { ok: false; error: string } {
+  if (val.kind === "timestamp") {
+    if (val.expiresAt <= baseNowSec) {
+      return {
+        ok: false,
+        error: isZh.value ? "部分临时授权在编辑期间已到期，请点击「重置」或为其重新选择新的有效期" : "A temporary grant expired while editing; pick a new validity preset",
+      };
+    }
+    return { ok: true, expiresAt: val.expiresAt };
+  }
+  switch (val.preset) {
+    case "permanent":
+      return { ok: true, expiresAt: null };
+    case "1h":
+      return { ok: true, expiresAt: baseNowSec + 3600 };
+    case "4h":
+      return { ok: true, expiresAt: baseNowSec + 4 * 3600 };
+    case "24h":
+      return { ok: true, expiresAt: baseNowSec + 24 * 3600 };
+    case "7d":
+      return { ok: true, expiresAt: baseNowSec + 7 * 86400 };
+    case "custom": {
+      const raw = matrixCustomExpiresLocal.value.trim();
+      const parsedMs = raw ? new Date(raw).getTime() : Number.NaN;
+      const parsedSec = Math.floor(parsedMs / 1000);
+      if (!Number.isFinite(parsedSec) || parsedSec <= baseNowSec) {
+        return {
+          ok: false,
+          error: isZh.value ? "自定义授权截止时间无效，请选择晚于当前时间的日期与时刻" : "Custom expiration time must be a valid future date & time",
+        };
+      }
+      return { ok: true, expiresAt: parsedSec };
+    }
+  }
 }
 
 async function handleSaveMatrixGrants() {
@@ -779,47 +1159,65 @@ async function handleSaveMatrixGrants() {
   const connId = matrixConnectionId.value;
   if (!subj || !connId) return;
 
-  const desiredRules: Array<{ allDatabases: boolean; databases: string[]; perms: PermSet }> = [];
+  const saveNowSec = Math.floor(Date.now() / 1000);
+  const desiredRules: Array<{ allDatabases: boolean; databases: string[]; perms: PermSet; expiresAt: number | null }> = [];
   if (hasAnyPerm(matrixWildcardPerms.value)) {
+    const resolved = resolveRowValidityToUnixSec(matrixWildcardValidity.value, saveNowSec);
+    if (!resolved.ok) {
+      errorMsg.value = resolved.error;
+      return;
+    }
     desiredRules.push({
       allDatabases: true,
       databases: [],
       perms: { ...matrixWildcardPerms.value },
+      expiresAt: resolved.expiresAt,
     });
   }
 
-  const groupedByPerm = new Map<string, { perms: PermSet; databases: string[] }>();
+  const groupedByPermAndExpiry = new Map<string, { perms: PermSet; databases: string[]; expiresAt: number | null }>();
   for (const [dbName, perms] of Object.entries(matrixDbPerms.value)) {
     const trimmed = dbName.trim();
     if (!trimmed || trimmed === "*" || !hasAnyPerm(perms)) continue;
-    const sig = permSignature(perms);
-    const bucket = groupedByPerm.get(sig);
+    const rowVal = matrixDbValidity.value[dbName] ?? { kind: "preset", preset: "permanent" };
+    const resolved = resolveRowValidityToUnixSec(rowVal, saveNowSec);
+    if (!resolved.ok) {
+      errorMsg.value = resolved.error;
+      return;
+    }
+    const bucketKey = `${permSignature(perms)}@${resolved.expiresAt ?? "perm"}`;
+    const bucket = groupedByPermAndExpiry.get(bucketKey);
     if (bucket) {
       if (!bucket.databases.some((d) => d.toLowerCase() === trimmed.toLowerCase())) {
         bucket.databases.push(trimmed);
       }
     } else {
-      groupedByPerm.set(sig, { perms: { ...perms }, databases: [trimmed] });
+      groupedByPermAndExpiry.set(bucketKey, {
+        perms: { ...perms },
+        databases: [trimmed],
+        expiresAt: resolved.expiresAt,
+      });
     }
   }
 
-  for (const bucket of groupedByPerm.values()) {
+  for (const bucket of groupedByPermAndExpiry.values()) {
     bucket.databases.sort((a, b) => a.localeCompare(b));
     desiredRules.push({
       allDatabases: false,
       databases: bucket.databases,
       perms: bucket.perms,
+      expiresAt: bucket.expiresAt,
     });
   }
 
-  const existing = grants.value.filter((g) => g.subjectType === subj.subjectType && g.subjectId === subj.subjectId && g.connectionId === connId);
+  const activeExisting = grants.value.filter((g) => g.subjectType === subj.subjectType && g.subjectId === subj.subjectId && g.connectionId === connId && !isGrantExpired(g));
 
   loading.value = true;
   clearMessages();
   try {
     for (let i = 0; i < desiredRules.length; i++) {
       const rule = desiredRules[i]!;
-      const reuseId = existing[i]?.id;
+      const reuseId = activeExisting[i]?.id;
       await upsertConnectionGrant({
         id: reuseId,
         connectionId: connId,
@@ -828,20 +1226,93 @@ async function handleSaveMatrixGrants() {
         allDatabases: rule.allDatabases,
         databases: rule.databases,
         perms: rule.perms,
+        expiresAt: rule.expiresAt,
       });
     }
-    for (let i = desiredRules.length; i < existing.length; i++) {
-      await deleteConnectionGrant(existing[i]!.id);
+    for (let i = desiredRules.length; i < activeExisting.length; i++) {
+      await deleteConnectionGrant(activeExisting[i]!.id);
     }
+    nowUnixSec.value = Math.floor(Date.now() / 1000);
     await Promise.all([loadAdminData(), loadProfileGrants()]);
     hydrateMatrixDraft();
     emit("grants-changed");
-    notifySuccess(isZh.value ? "数据库连接与库级操作权限已保存" : "Database & operation permissions saved");
+    const hasTemp = desiredRules.some((r) => r.expiresAt != null);
+    notifySuccess(hasTemp ? (isZh.value ? "数据库权限与临时时效规则已保存（到期将自动阻断）" : "Permissions & temporary expiration saved") : isZh.value ? "数据库连接与库级操作权限已保存" : "Database & operation permissions saved");
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
     loading.value = false;
   }
+}
+
+async function handleQuickExtendGrant(grant: ConnectionGrant, addSeconds: number) {
+  loading.value = true;
+  clearMessages();
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const baseSec = grant.expiresAt && grant.expiresAt > nowSec ? grant.expiresAt : nowSec;
+    const nextExpiresAt = baseSec + addSeconds;
+    await upsertConnectionGrant({
+      id: grant.id,
+      connectionId: grant.connectionId,
+      subjectType: grant.subjectType,
+      subjectId: grant.subjectId,
+      allDatabases: grant.allDatabases,
+      databases: grant.databases,
+      perms: grant.perms,
+      expiresAt: nextExpiresAt,
+    });
+    nowUnixSec.value = Math.floor(Date.now() / 1000);
+    await Promise.all([loadAdminData(), loadProfileGrants()]);
+    hydrateMatrixDraft();
+    emit("grants-changed");
+    notifySuccess(isZh.value ? `授权已顺延至 ${formatTimeSec(nextExpiresAt)}` : `Extended grant until ${formatTimeSec(nextExpiresAt)}`);
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function handleConvertGrantPermanent(grant: ConnectionGrant) {
+  loading.value = true;
+  clearMessages();
+  try {
+    await upsertConnectionGrant({
+      id: grant.id,
+      connectionId: grant.connectionId,
+      subjectType: grant.subjectType,
+      subjectId: grant.subjectId,
+      allDatabases: grant.allDatabases,
+      databases: grant.databases,
+      perms: grant.perms,
+      expiresAt: null,
+    });
+    nowUnixSec.value = Math.floor(Date.now() / 1000);
+    await Promise.all([loadAdminData(), loadProfileGrants()]);
+    hydrateMatrixDraft();
+    emit("grants-changed");
+    notifySuccess(isZh.value ? "已将该授权规则转为长期有效" : "Converted grant to permanent");
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    loading.value = false;
+  }
+}
+
+function requestCleanupExpiredGrants() {
+  const count = expiredGrantsCount.value;
+  if (count <= 0) return;
+  pendingDangerAction.value = { kind: "cleanup-expired-grants", count };
+  confirmDialogOpen.value = true;
+}
+
+function jumpToExpiredGrantsOnMatrixConn() {
+  const subj = activeMatrixSubject.value;
+  grantFilterConnectionId.value = matrixConnectionId.value;
+  grantFilterSubjectKey.value = subj ? `${subj.subjectType}:${subj.subjectId}` : "";
+  grantFilterValidity.value = "expired";
+  activeTab.value = "grants";
 }
 
 async function loadConnectionDatabases(connectionId: string, force = false) {
@@ -998,11 +1469,17 @@ function clearGrantFilters() {
   grantFilterSubjectKey.value = "";
   grantFilterConnectionId.value = "";
   grantFilterSubjectKind.value = "";
+  grantFilterValidity.value = "";
 }
 
 function onSelectGrantFilterKind(val: unknown) {
   const next = String(val ?? "");
   grantFilterSubjectKind.value = next === ALL_SELECT_VALUE ? "" : next;
+}
+
+function onSelectGrantFilterValidity(val: unknown) {
+  const next = String(val ?? "");
+  grantFilterValidity.value = next === ALL_SELECT_VALUE ? "" : (next as "" | "active" | "temporary" | "expired");
 }
 
 function handleAuditEngineChange(nextDbType: string) {
@@ -1108,7 +1585,7 @@ async function loadAdminData() {
   loading.value = true;
   clearMessages();
   try {
-    const [loadedUsers, loadedGroups, loadedConns, loadedGrants, loadedSessions, loadedMcpTokens, loadedWebMcpStatus] = await Promise.all([
+    const [loadedUsers, loadedGroups, loadedConns, loadedGrants, loadedSessions, loadedMcpTokens, loadedWebMcpStatus, loadedWatermark] = await Promise.all([
       fetchTeamUsers(),
       fetchTeamGroups(),
       fetchConnectionsSummary(),
@@ -1116,13 +1593,19 @@ async function loadAdminData() {
       fetchTeamSessions(),
       fetchAdminMcpTokens().catch(() => [] as TeamMcpTokenInfo[]),
       loadWebMcpHttpStatus().catch(() => null),
+      fetchTeamWatermarkSettings().catch(() => null),
     ]);
+    nowUnixSec.value = Math.floor(Date.now() / 1000);
     users.value = loadedUsers;
     groups.value = loadedGroups;
     connections.value = loadedConns;
     grants.value = loadedGrants;
     sessions.value = loadedSessions;
     adminMcpTokens.value = loadedMcpTokens;
+    if (loadedWatermark) {
+      watermarkDraft.value = { ...loadedWatermark };
+      emit("watermark-changed", loadedWatermark);
+    }
     if (loadedWebMcpStatus) {
       teamWebMcpStatus.value = loadedWebMcpStatus;
       teamMcpEnabledDraft.value = loadedWebMcpStatus.enabled;
@@ -1167,6 +1650,55 @@ async function loadProfileGrants() {
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
   }
+}
+
+watch(
+  () => props.watermarkSettings,
+  (next) => {
+    if (next && !watermarkSaving.value) {
+      watermarkDraft.value = { ...next };
+    }
+  },
+);
+
+onMounted(() => {
+  expiryClockTimer = setInterval(() => {
+    nowUnixSec.value = Math.floor(Date.now() / 1000);
+  }, 15_000);
+});
+
+onBeforeUnmount(() => {
+  if (expiryClockTimer) clearInterval(expiryClockTimer);
+});
+
+async function handleSaveWatermarkSettings() {
+  if (!isAdmin.value || watermarkSaving.value) return;
+  watermarkSaving.value = true;
+  clearMessages();
+  try {
+    const saved = await saveTeamWatermarkSettings(watermarkDraft.value);
+    watermarkDraft.value = { ...saved };
+    emit("watermark-changed", saved);
+    notifySuccess(saved.enabled ? (isZh.value ? "全局防截屏明水印策略已启用并即时生效" : "Screen watermark policy saved and applied") : isZh.value ? "全局防截屏明水印已关闭" : "Screen watermark disabled");
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    watermarkSaving.value = false;
+  }
+}
+
+function setWatermarkDensity(density: WatermarkDensity) {
+  watermarkDraft.value = {
+    ...watermarkDraft.value,
+    density,
+  };
+}
+
+function applyWatermarkCustomPreset(text: string) {
+  watermarkDraft.value = {
+    ...watermarkDraft.value,
+    customText: text,
+  };
 }
 
 const initializedOnce = ref(false);
@@ -1581,6 +2113,12 @@ async function executeConfirmedDangerAction() {
       hydrateMatrixDraft();
       emit("grants-changed");
       notifySuccess(isZh.value ? "授权规则已撤销" : "Authorization grant revoked");
+    } else if (action.kind === "cleanup-expired-grants") {
+      const res = await deleteExpiredConnectionGrants();
+      nowUnixSec.value = Math.floor(Date.now() / 1000);
+      await Promise.all([loadAdminData(), loadProfileGrants()]);
+      hydrateMatrixDraft();
+      notifySuccess(isZh.value ? `已清理 ${res.removedCount} 条已到期的历史授权记录` : `Cleaned up ${res.removedCount} expired grant records`);
     } else if (action.kind === "revoke-my-mcp-token") {
       await revokeMyMcpToken(action.token.id);
       if (newlyIssuedMcpToken.value?.token.id === action.token.id) {
@@ -2323,13 +2861,52 @@ async function handleChangeOwnPassword() {
                         </div>
                       </div>
 
+                      <!-- Matrix Validity Quick-Select Bar -->
+                      <div class="flex flex-wrap items-center gap-1.5 rounded-md border bg-muted/20 px-2.5 py-1.5 text-xs shrink-0">
+                        <span class="inline-flex items-center gap-1 text-muted-foreground font-medium mr-0.5">
+                          <Clock class="h-3.5 w-3.5 text-primary shrink-0" />
+                          {{ isZh ? "授权有效期：" : "Grant Validity:" }}
+                        </span>
+                        <button
+                          v-for="opt in matrixValidityPresetOptions"
+                          :key="`usr-vp-${opt.id}`"
+                          type="button"
+                          class="h-6 rounded px-2 text-[11px] font-medium cursor-pointer transition-colors"
+                          :class="matrixDefaultPreset === opt.id ? 'bg-primary text-primary-foreground shadow-xs' : 'bg-background border text-muted-foreground hover:bg-muted hover:text-foreground'"
+                          @click="selectMatrixDefaultPreset(opt.id)"
+                        >
+                          {{ opt.label }}
+                        </button>
+                        <input
+                          v-if="matrixDefaultPreset === 'custom'"
+                          v-model="matrixCustomExpiresLocal"
+                          type="datetime-local"
+                          :min="minCustomDatetimeLocal()"
+                          class="h-6 rounded border bg-background px-2 font-mono text-[11px] text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                          @change="onMatrixCustomExpiresChange"
+                        />
+                        <button v-if="activeMatrixRowCount > 0 && activeRowsDifferFromDefaultPreset" type="button" class="ml-auto text-[11px] font-medium text-primary hover:underline cursor-pointer" @click="applyDefaultPresetToAllActiveMatrixRows">
+                          {{ isZh ? `应用到本连接全部已开权限 (${activeMatrixRowCount})` : `Apply to all enabled (${activeMatrixRowCount})` }}
+                        </button>
+                        <span v-else class="ml-auto hidden xl:inline text-[11px] text-muted-foreground">
+                          {{ isZh ? "新开启行默认套用上方时效，也可在行内单独调整每个库的有效期" : "Newly toggled rows inherit this validity; override per row below" }}
+                        </span>
+                      </div>
+
+                      <div v-if="matrixExpiredHistoryOnConnCount > 0" class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300 shrink-0">
+                        <span>{{ isZh ? `提示：该用户在当前连接有 ${matrixExpiredHistoryOnConnCount} 条已到期的历史临时授权（已自动失效，未计入下方生效开关）。` : `${matrixExpiredHistoryOnConnCount} expired temporary grant(s) exist on this connection (inactive).` }}</span>
+                        <div class="flex items-center gap-2 shrink-0">
+                          <button type="button" class="font-medium underline cursor-pointer" @click="jumpToExpiredGrantsOnMatrixConn">{{ isZh ? "去查看 / 一键续期" : "View / Renew" }}</button>
+                        </div>
+                      </div>
+
                       <div v-if="databaseDiscoveryError" class="text-[11px] text-amber-600 dark:text-amber-400 shrink-0">
                         {{ isZh ? `提示：自动枚举目标连接库列表失败（${databaseDiscoveryError}），您仍可在上方手动输入库名添加授权行。` : `Auto-discovery unavailable (${databaseDiscoveryError}); add database names manually above.` }}
                       </div>
 
                       <!-- Matrix Table -->
                       <div class="flex-1 min-h-0 border rounded-lg overflow-auto">
-                        <table class="w-full min-w-[640px] text-xs">
+                        <table class="w-full min-w-[740px] text-xs">
                           <thead class="sticky top-0 z-10 bg-muted/90 backdrop-blur border-b text-muted-foreground">
                             <tr>
                               <th class="px-3 py-2 text-left font-medium whitespace-nowrap">{{ isZh ? `数据库 (${activeConnectionMap.get(matrixConnectionId)?.name || ""})` : "Database" }}</th>
@@ -2337,6 +2914,7 @@ async function handleChangeOwnPassword() {
                                 <div>{{ col.label }}</div>
                                 <div class="font-mono text-[10px] font-normal opacity-75">{{ col.code }}</div>
                               </th>
+                              <th class="px-2.5 py-2 text-center font-medium whitespace-nowrap">{{ isZh ? "有效期" : "Validity" }}</th>
                               <th class="px-3 py-2 text-right font-medium whitespace-nowrap">{{ isZh ? "快捷预设" : "Presets" }}</th>
                             </tr>
                           </thead>
@@ -2354,6 +2932,27 @@ async function handleChangeOwnPassword() {
                               <td v-for="col in matrixPermColumns" :key="`wc-${col.key}`" class="px-2 py-2.5 text-center">
                                 <Switch :model-value="matrixWildcardPerms[col.key]" size="sm" @update:model-value="(val) => setMatrixWildcardCell(col.key, Boolean(val))" />
                               </td>
+                              <td class="px-2.5 py-2 text-center whitespace-nowrap">
+                                <Select v-if="hasAnyPerm(matrixWildcardPerms)" :model-value="rowValiditySelectValue(matrixWildcardValidity)" @update:model-value="(val) => setMatrixRowValidityFromSelect('wildcard', val)">
+                                  <SelectTrigger size="sm" :class="`h-6 min-w-[126px] mx-auto px-2 text-[11px] ${isRowValidityTemporary(matrixWildcardValidity) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300' : 'bg-background'} ${teamSelectTriggerClass}`">
+                                    <span class="truncate">{{ rowValidityDisplayText(matrixWildcardValidity) }}</span>
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <template v-if="matrixWildcardValidity.kind === 'timestamp'">
+                                      <SelectItem :value="`ts:${matrixWildcardValidity.expiresAt}`" class="text-xs">{{ isZh ? `保持当前截止 (${formatShortDeadline(matrixWildcardValidity.expiresAt)})` : `Keep (${formatShortDeadline(matrixWildcardValidity.expiresAt)})` }}</SelectItem>
+                                      <SelectItem value="extend:2h" class="text-xs">{{ isZh ? "顺延 +2 小时" : "Extend +2 Hours" }}</SelectItem>
+                                      <SelectItem value="extend:24h" class="text-xs">{{ isZh ? "顺延 +24 小时" : "Extend +24 Hours" }}</SelectItem>
+                                    </template>
+                                    <SelectItem value="preset:permanent" class="text-xs">{{ isZh ? "长期有效" : "Permanent" }}</SelectItem>
+                                    <SelectItem value="preset:1h" class="text-xs">{{ isZh ? "限时 1 小时" : "1 Hour" }}</SelectItem>
+                                    <SelectItem value="preset:4h" class="text-xs">{{ isZh ? "限时 4 小时" : "4 Hours" }}</SelectItem>
+                                    <SelectItem value="preset:24h" class="text-xs">{{ isZh ? "限时 24 小时" : "24 Hours" }}</SelectItem>
+                                    <SelectItem value="preset:7d" class="text-xs">{{ isZh ? "限时 7 天" : "7 Days" }}</SelectItem>
+                                    <SelectItem value="preset:custom" class="text-xs">{{ isZh ? "自定义截止时间" : "Custom Deadline" }}</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                                <span v-else class="text-muted-foreground/50">-</span>
+                              </td>
                               <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
                                 <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
                                 <span class="text-muted-foreground/40">·</span>
@@ -2364,13 +2963,13 @@ async function handleChangeOwnPassword() {
                             </tr>
 
                             <tr v-if="loadingDatabasesConnId === matrixConnectionId && visibleMatrixDatabases.length === 0">
-                              <td colspan="7" class="px-4 py-8 text-center text-muted-foreground">
+                              <td colspan="8" class="px-4 py-8 text-center text-muted-foreground">
                                 <Loader2 class="h-4 w-4 animate-spin inline mr-1.5" />
                                 <span>{{ isZh ? "正在从目标连接读取数据库列表..." : "Discovering databases from connection..." }}</span>
                               </td>
                             </tr>
                             <tr v-else-if="visibleMatrixDatabases.length === 0">
-                              <td colspan="7" class="px-4 py-8 text-center text-muted-foreground">
+                              <td colspan="8" class="px-4 py-8 text-center text-muted-foreground">
                                 {{ isZh ? "暂无具体数据库行，可开启上方「* 全部数据库」或在输入框手动添加库名" : "No specific databases listed. Toggle Wildcard (*) above or add a database name manually." }}
                               </td>
                             </tr>
@@ -2386,6 +2985,29 @@ async function handleChangeOwnPassword() {
                               </td>
                               <td v-for="col in matrixPermColumns" :key="`${dbName}-${col.key}`" class="px-2 py-2 text-center">
                                 <Switch :model-value="getMatrixDbCell(dbName, col.key)" size="sm" @update:model-value="(val) => setMatrixDbCell(dbName, col.key, Boolean(val))" />
+                              </td>
+                              <td class="px-2.5 py-2 text-center whitespace-nowrap">
+                                <Select v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])" :model-value="rowValiditySelectValue(getMatrixDbValidity(dbName))" @update:model-value="(val) => setMatrixRowValidityFromSelect(dbName, val)">
+                                  <SelectTrigger size="sm" :class="`h-6 min-w-[126px] mx-auto px-2 text-[11px] ${isRowValidityTemporary(getMatrixDbValidity(dbName)) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300' : 'bg-background'} ${teamSelectTriggerClass}`">
+                                    <span class="truncate">{{ rowValidityDisplayText(getMatrixDbValidity(dbName)) }}</span>
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <template v-if="getMatrixDbValidity(dbName).kind === 'timestamp'">
+                                      <SelectItem :value="`ts:${(getMatrixDbValidity(dbName) as { kind: 'timestamp'; expiresAt: number }).expiresAt}`" class="text-xs">
+                                        {{ isZh ? `保持当前截止 (${formatShortDeadline((getMatrixDbValidity(dbName) as { kind: "timestamp"; expiresAt: number }).expiresAt)})` : `Keep (${formatShortDeadline((getMatrixDbValidity(dbName) as { kind: "timestamp"; expiresAt: number }).expiresAt)})` }}
+                                      </SelectItem>
+                                      <SelectItem value="extend:2h" class="text-xs">{{ isZh ? "顺延 +2 小时" : "Extend +2 Hours" }}</SelectItem>
+                                      <SelectItem value="extend:24h" class="text-xs">{{ isZh ? "顺延 +24 小时" : "Extend +24 Hours" }}</SelectItem>
+                                    </template>
+                                    <SelectItem value="preset:permanent" class="text-xs">{{ isZh ? "长期有效" : "Permanent" }}</SelectItem>
+                                    <SelectItem value="preset:1h" class="text-xs">{{ isZh ? "限时 1 小时" : "1 Hour" }}</SelectItem>
+                                    <SelectItem value="preset:4h" class="text-xs">{{ isZh ? "限时 4 小时" : "4 Hours" }}</SelectItem>
+                                    <SelectItem value="preset:24h" class="text-xs">{{ isZh ? "限时 24 小时" : "24 Hours" }}</SelectItem>
+                                    <SelectItem value="preset:7d" class="text-xs">{{ isZh ? "限时 7 天" : "7 Days" }}</SelectItem>
+                                    <SelectItem value="preset:custom" class="text-xs">{{ isZh ? "自定义截止时间" : "Custom Deadline" }}</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                                <span v-else class="text-muted-foreground/50">-</span>
                               </td>
                               <td class="px-3 py-2 text-right whitespace-nowrap space-x-1">
                                 <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
@@ -2604,8 +3226,45 @@ async function handleChangeOwnPassword() {
                       </div>
                     </div>
 
+                    <!-- Group Matrix Validity Quick-Select Bar -->
+                    <div class="flex flex-wrap items-center gap-1.5 rounded-md border bg-muted/20 px-2.5 py-1.5 text-xs shrink-0">
+                      <span class="inline-flex items-center gap-1 text-muted-foreground font-medium mr-0.5">
+                        <Clock class="h-3.5 w-3.5 text-primary shrink-0" />
+                        {{ isZh ? "授权有效期：" : "Grant Validity:" }}
+                      </span>
+                      <button
+                        v-for="opt in matrixValidityPresetOptions"
+                        :key="`grp-vp-${opt.id}`"
+                        type="button"
+                        class="h-6 rounded px-2 text-[11px] font-medium cursor-pointer transition-colors"
+                        :class="matrixDefaultPreset === opt.id ? 'bg-primary text-primary-foreground shadow-xs' : 'bg-background border text-muted-foreground hover:bg-muted hover:text-foreground'"
+                        @click="selectMatrixDefaultPreset(opt.id)"
+                      >
+                        {{ opt.label }}
+                      </button>
+                      <input
+                        v-if="matrixDefaultPreset === 'custom'"
+                        v-model="matrixCustomExpiresLocal"
+                        type="datetime-local"
+                        :min="minCustomDatetimeLocal()"
+                        class="h-6 rounded border bg-background px-2 font-mono text-[11px] text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                        @change="onMatrixCustomExpiresChange"
+                      />
+                      <button v-if="activeMatrixRowCount > 0 && activeRowsDifferFromDefaultPreset" type="button" class="ml-auto text-[11px] font-medium text-primary hover:underline cursor-pointer" @click="applyDefaultPresetToAllActiveMatrixRows">
+                        {{ isZh ? `应用到本连接全部已开权限 (${activeMatrixRowCount})` : `Apply to all enabled (${activeMatrixRowCount})` }}
+                      </button>
+                      <span v-else class="ml-auto hidden xl:inline text-[11px] text-muted-foreground">
+                        {{ isZh ? "新开启行默认套用上方时效，也可在行内单独调整每个库的有效期" : "Newly toggled rows inherit this validity; override per row below" }}
+                      </span>
+                    </div>
+
+                    <div v-if="matrixExpiredHistoryOnConnCount > 0" class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300 shrink-0">
+                      <span>{{ isZh ? `提示：该用户组在当前连接有 ${matrixExpiredHistoryOnConnCount} 条已到期的历史临时授权（已自动失效，未计入下方生效开关）。` : `${matrixExpiredHistoryOnConnCount} expired temporary grant(s) exist on this connection (inactive).` }}</span>
+                      <button type="button" class="font-medium underline cursor-pointer shrink-0" @click="jumpToExpiredGrantsOnMatrixConn">{{ isZh ? "去查看 / 一键续期" : "View / Renew" }}</button>
+                    </div>
+
                     <div class="flex-1 min-h-0 border rounded-lg overflow-auto">
-                      <table class="w-full min-w-[640px] text-xs">
+                      <table class="w-full min-w-[740px] text-xs">
                         <thead class="sticky top-0 z-10 bg-muted/90 backdrop-blur border-b text-muted-foreground">
                           <tr>
                             <th class="px-3 py-2 text-left font-medium whitespace-nowrap">{{ isZh ? `数据库 (${activeConnectionMap.get(matrixConnectionId)?.name || ""})` : "Database" }}</th>
@@ -2613,6 +3272,7 @@ async function handleChangeOwnPassword() {
                               <div>{{ col.label }}</div>
                               <div class="font-mono text-[10px] font-normal opacity-75">{{ col.code }}</div>
                             </th>
+                            <th class="px-2.5 py-2 text-center font-medium whitespace-nowrap">{{ isZh ? "有效期" : "Validity" }}</th>
                             <th class="px-3 py-2 text-right font-medium whitespace-nowrap">{{ isZh ? "快捷预设" : "Presets" }}</th>
                           </tr>
                         </thead>
@@ -2621,6 +3281,27 @@ async function handleChangeOwnPassword() {
                             <td class="px-3 py-2.5 font-semibold">{{ isZh ? "* 全部数据库 (连接级通配)" : "* All Databases (Wildcard)" }}</td>
                             <td v-for="col in matrixPermColumns" :key="`gwc-${col.key}`" class="px-2 py-2.5 text-center">
                               <Switch :model-value="matrixWildcardPerms[col.key]" size="sm" @update:model-value="(val) => setMatrixWildcardCell(col.key, Boolean(val))" />
+                            </td>
+                            <td class="px-2.5 py-2 text-center whitespace-nowrap">
+                              <Select v-if="hasAnyPerm(matrixWildcardPerms)" :model-value="rowValiditySelectValue(matrixWildcardValidity)" @update:model-value="(val) => setMatrixRowValidityFromSelect('wildcard', val)">
+                                <SelectTrigger size="sm" :class="`h-6 min-w-[126px] mx-auto px-2 text-[11px] ${isRowValidityTemporary(matrixWildcardValidity) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300' : 'bg-background'} ${teamSelectTriggerClass}`">
+                                  <span class="truncate">{{ rowValidityDisplayText(matrixWildcardValidity) }}</span>
+                                </SelectTrigger>
+                                <SelectContent>
+                                  <template v-if="matrixWildcardValidity.kind === 'timestamp'">
+                                    <SelectItem :value="`ts:${matrixWildcardValidity.expiresAt}`" class="text-xs">{{ isZh ? `保持当前截止 (${formatShortDeadline(matrixWildcardValidity.expiresAt)})` : `Keep (${formatShortDeadline(matrixWildcardValidity.expiresAt)})` }}</SelectItem>
+                                    <SelectItem value="extend:2h" class="text-xs">{{ isZh ? "顺延 +2 小时" : "Extend +2 Hours" }}</SelectItem>
+                                    <SelectItem value="extend:24h" class="text-xs">{{ isZh ? "顺延 +24 小时" : "Extend +24 Hours" }}</SelectItem>
+                                  </template>
+                                  <SelectItem value="preset:permanent" class="text-xs">{{ isZh ? "长期有效" : "Permanent" }}</SelectItem>
+                                  <SelectItem value="preset:1h" class="text-xs">{{ isZh ? "限时 1 小时" : "1 Hour" }}</SelectItem>
+                                  <SelectItem value="preset:4h" class="text-xs">{{ isZh ? "限时 4 小时" : "4 Hours" }}</SelectItem>
+                                  <SelectItem value="preset:24h" class="text-xs">{{ isZh ? "限时 24 小时" : "24 Hours" }}</SelectItem>
+                                  <SelectItem value="preset:7d" class="text-xs">{{ isZh ? "限时 7 天" : "7 Days" }}</SelectItem>
+                                  <SelectItem value="preset:custom" class="text-xs">{{ isZh ? "自定义截止时间" : "Custom Deadline" }}</SelectItem>
+                                </SelectContent>
+                              </Select>
+                              <span v-else class="text-muted-foreground/50">-</span>
                             </td>
                             <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
                               <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
@@ -2632,7 +3313,7 @@ async function handleChangeOwnPassword() {
                           </tr>
 
                           <tr v-if="visibleMatrixDatabases.length === 0">
-                            <td colspan="7" class="px-4 py-8 text-center text-muted-foreground">
+                            <td colspan="8" class="px-4 py-8 text-center text-muted-foreground">
                               {{ isZh ? "暂无具体数据库行，可开启上方「* 全部数据库」或在输入框手动添加库名" : "No specific databases listed." }}
                             </td>
                           </tr>
@@ -2641,6 +3322,29 @@ async function handleChangeOwnPassword() {
                             <td class="px-3 py-2 font-mono font-medium">{{ dbName }}</td>
                             <td v-for="col in matrixPermColumns" :key="`grp-${dbName}-${col.key}`" class="px-2 py-2 text-center">
                               <Switch :model-value="getMatrixDbCell(dbName, col.key)" size="sm" @update:model-value="(val) => setMatrixDbCell(dbName, col.key, Boolean(val))" />
+                            </td>
+                            <td class="px-2.5 py-2 text-center whitespace-nowrap">
+                              <Select v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])" :model-value="rowValiditySelectValue(getMatrixDbValidity(dbName))" @update:model-value="(val) => setMatrixRowValidityFromSelect(dbName, val)">
+                                <SelectTrigger size="sm" :class="`h-6 min-w-[126px] mx-auto px-2 text-[11px] ${isRowValidityTemporary(getMatrixDbValidity(dbName)) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300' : 'bg-background'} ${teamSelectTriggerClass}`">
+                                  <span class="truncate">{{ rowValidityDisplayText(getMatrixDbValidity(dbName)) }}</span>
+                                </SelectTrigger>
+                                <SelectContent>
+                                  <template v-if="getMatrixDbValidity(dbName).kind === 'timestamp'">
+                                    <SelectItem :value="`ts:${(getMatrixDbValidity(dbName) as { kind: 'timestamp'; expiresAt: number }).expiresAt}`" class="text-xs">
+                                      {{ isZh ? `保持当前截止 (${formatShortDeadline((getMatrixDbValidity(dbName) as { kind: "timestamp"; expiresAt: number }).expiresAt)})` : `Keep (${formatShortDeadline((getMatrixDbValidity(dbName) as { kind: "timestamp"; expiresAt: number }).expiresAt)})` }}
+                                    </SelectItem>
+                                    <SelectItem value="extend:2h" class="text-xs">{{ isZh ? "顺延 +2 小时" : "Extend +2 Hours" }}</SelectItem>
+                                    <SelectItem value="extend:24h" class="text-xs">{{ isZh ? "顺延 +24 小时" : "Extend +24 Hours" }}</SelectItem>
+                                  </template>
+                                  <SelectItem value="preset:permanent" class="text-xs">{{ isZh ? "长期有效" : "Permanent" }}</SelectItem>
+                                  <SelectItem value="preset:1h" class="text-xs">{{ isZh ? "限时 1 小时" : "1 Hour" }}</SelectItem>
+                                  <SelectItem value="preset:4h" class="text-xs">{{ isZh ? "限时 4 小时" : "4 Hours" }}</SelectItem>
+                                  <SelectItem value="preset:24h" class="text-xs">{{ isZh ? "限时 24 小时" : "24 Hours" }}</SelectItem>
+                                  <SelectItem value="preset:7d" class="text-xs">{{ isZh ? "限时 7 天" : "7 Days" }}</SelectItem>
+                                  <SelectItem value="preset:custom" class="text-xs">{{ isZh ? "自定义截止时间" : "Custom Deadline" }}</SelectItem>
+                                </SelectContent>
+                              </Select>
+                              <span v-else class="text-muted-foreground/50">-</span>
                             </td>
                             <td class="px-3 py-2 text-right whitespace-nowrap space-x-1">
                               <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
@@ -2733,11 +3437,25 @@ async function handleChangeOwnPassword() {
                 </SelectContent>
               </Select>
 
-              <Button v-if="grantFilterSubjectKey || grantFilterConnectionId || grantFilterSubjectKind" size="sm" variant="ghost" class="h-8 px-2.5 text-xs" @click="clearGrantFilters">
+              <Select :model-value="grantFilterValidity || ALL_SELECT_VALUE" @update:model-value="onSelectGrantFilterValidity">
+                <SelectTrigger :class="`h-8 min-w-[126px] ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem :value="ALL_SELECT_VALUE" class="text-xs">{{ isZh ? "全部时效状态" : "All Validity" }}</SelectItem>
+                  <SelectItem value="active" class="text-xs">{{ isZh ? "当前生效中" : "Active Only" }}</SelectItem>
+                  <SelectItem value="temporary" class="text-xs">{{ isZh ? "限时授权 (未到期)" : "Temporary (Active)" }}</SelectItem>
+                  <SelectItem value="expired" class="text-xs">{{ isZh ? "已到期失效" : "Expired" }}</SelectItem>
+                </SelectContent>
+              </Select>
+
+              <Button v-if="grantFilterSubjectKey || grantFilterConnectionId || grantFilterSubjectKind || grantFilterValidity" size="sm" variant="ghost" class="h-8 px-2.5 text-xs" @click="clearGrantFilters">
                 {{ isZh ? "清除筛选" : "Clear" }}
               </Button>
 
-              <div class="ml-auto flex items-center gap-2.5">
+              <div class="ml-auto flex items-center gap-2">
+                <Button v-if="expiredGrantsCount > 0" size="sm" variant="outline" class="h-8 text-xs text-destructive hover:text-destructive" :disabled="loading" @click="requestCleanupExpiredGrants">
+                  <Trash2 class="h-3.5 w-3.5 mr-1" />
+                  {{ isZh ? `清理已到期 (${expiredGrantsCount})` : `Clean Expired (${expiredGrantsCount})` }}
+                </Button>
                 <span class="text-muted-foreground">{{ isZh ? `共 ${filteredGrants.length} 条授权规则` : `${filteredGrants.length} rules` }}</span>
                 <Button size="sm" variant="outline" class="h-8 text-xs" @click="handleSwitchMainTab('users')">
                   {{ isZh ? "前往用户权限矩阵配置" : "Configure in Users Matrix" }}
@@ -2747,24 +3465,25 @@ async function handleChangeOwnPassword() {
             </div>
 
             <div class="flex-1 overflow-auto">
-              <table class="w-full min-w-[720px] text-xs">
+              <table class="w-full min-w-[860px] text-xs">
                 <thead class="sticky top-0 z-10 bg-muted/90 backdrop-blur border-b text-left text-muted-foreground">
                   <tr>
                     <th class="px-3.5 py-2.5 font-medium whitespace-nowrap">{{ isZh ? "授权对象" : "Subject" }}</th>
                     <th class="px-3.5 py-2.5 font-medium whitespace-nowrap">{{ isZh ? "数据库连接" : "Connection" }}</th>
                     <th class="px-3.5 py-2.5 font-medium whitespace-nowrap">{{ isZh ? "数据库范围" : "Databases" }}</th>
                     <th class="px-3.5 py-2.5 font-medium whitespace-nowrap">{{ isZh ? "操作行为许可" : "Allowed Actions" }}</th>
+                    <th class="px-3.5 py-2.5 font-medium whitespace-nowrap">{{ isZh ? "授权时效" : "Validity" }}</th>
                     <th class="px-3.5 py-2.5 font-medium whitespace-nowrap">{{ isZh ? "更新时间" : "Updated" }}</th>
-                    <th class="px-3.5 py-2.5 font-medium text-right whitespace-nowrap">{{ isZh ? "管理" : "Actions" }}</th>
+                    <th class="px-3.5 py-2.5 font-medium text-right whitespace-nowrap">{{ isZh ? "管理与一键续期" : "Actions" }}</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr v-if="filteredGrants.length === 0">
-                    <td colspan="6" class="px-4 py-12 text-center text-muted-foreground">
+                    <td colspan="7" class="px-4 py-12 text-center text-muted-foreground">
                       {{ isZh ? "暂无匹配的授权规则。日常授权请在「用户管理」或「用户组管理」右侧矩阵中直接开关配置。" : "No matching grant rules. Configure permissions in Users or Groups matrix." }}
                     </td>
                   </tr>
-                  <tr v-for="g in filteredGrants" :key="g.id" class="border-b last:border-b-0 hover:bg-muted/40">
+                  <tr v-for="g in filteredGrants" :key="g.id" class="border-b last:border-b-0 hover:bg-muted/40" :class="{ 'opacity-65 bg-muted/15': isGrantExpired(g) }">
                     <td class="px-3.5 py-2.5 whitespace-nowrap">
                       <Badge variant="secondary" class="rounded px-1.5 py-0 text-[10px] mr-1.5 whitespace-nowrap">{{ g.subjectType === "user" ? (isZh ? "用户" : "User") : isZh ? "分组" : "Group" }}</Badge>
                       <span class="font-medium">{{ subjectLabel(g.subjectType, g.subjectId) }}</span>
@@ -2775,17 +3494,37 @@ async function handleChangeOwnPassword() {
                         <span>{{ connectionLabel(g.connectionId) }}</span>
                       </span>
                     </td>
-                    <td class="px-3.5 py-2.5 max-w-[260px]">
+                    <td class="px-3.5 py-2.5 max-w-[240px]">
                       <Badge v-if="g.allDatabases" variant="outline" class="rounded font-mono text-[11px] px-1.5 py-0">* ({{ isZh ? "全部库" : "All DBs" }})</Badge>
-                      <TruncatedTextTooltip v-else :text="g.databases.join(', ')" class="block max-w-[260px] font-mono" />
+                      <TruncatedTextTooltip v-else :text="g.databases.join(', ')" class="block max-w-[240px] font-mono" />
                     </td>
                     <td class="px-3.5 py-2.5">
                       <div class="flex flex-wrap gap-1">
                         <Badge v-for="perm in permLabels(g.perms)" :key="perm" variant="secondary" class="rounded bg-primary/10 text-primary px-1.5 py-0 text-[11px] whitespace-nowrap">{{ perm }}</Badge>
                       </div>
                     </td>
+                    <td class="px-3.5 py-2.5 whitespace-nowrap">
+                      <div class="flex flex-col items-start gap-0.5">
+                        <Badge variant="secondary" class="rounded px-1.5 py-0 text-[11px] font-medium" :class="grantValidityBadgeClass(g.expiresAt)">
+                          <Clock v-if="g.expiresAt != null" class="h-3 w-3 inline mr-1" />
+                          {{ formatGrantRemaining(g.expiresAt) }}
+                        </Badge>
+                        <span v-if="g.expiresAt != null" class="font-mono text-[10px] text-muted-foreground">
+                          {{ isGrantExpired(g) ? (isZh ? `于 ${formatShortDeadline(g.expiresAt)} 到期` : `Ended ${formatShortDeadline(g.expiresAt)}`) : isZh ? `至 ${formatShortDeadline(g.expiresAt)}` : `Until ${formatShortDeadline(g.expiresAt)}` }}
+                        </span>
+                      </div>
+                    </td>
                     <td class="px-3.5 py-2.5 text-muted-foreground whitespace-nowrap">{{ formatTimeSec(g.updatedAt) }}</td>
                     <td class="px-3.5 py-2.5 text-right whitespace-nowrap space-x-1">
+                      <template v-if="g.expiresAt != null">
+                        <LightTooltip :text="isGrantExpired(g) ? (isZh ? '重新激活并授权 2 小时' : 'Re-activate for 2 hours') : isZh ? '在当前截止时间上顺延 2 小时' : 'Extend deadline by 2 hours'">
+                          <Button size="sm" variant="outline" class="h-6 px-1.5 text-[11px]" :disabled="loading" @click="handleQuickExtendGrant(g, 7200)">+2h</Button>
+                        </LightTooltip>
+                        <LightTooltip :text="isGrantExpired(g) ? (isZh ? '重新激活并授权 24 小时' : 'Re-activate for 24 hours') : isZh ? '在当前截止时间上顺延 24 小时' : 'Extend deadline by 24 hours'">
+                          <Button size="sm" variant="outline" class="h-6 px-1.5 text-[11px]" :disabled="loading" @click="handleQuickExtendGrant(g, 86400)">+24h</Button>
+                        </LightTooltip>
+                        <Button size="sm" variant="ghost" class="h-6 px-1.5 text-[11px]" :disabled="loading" @click="handleConvertGrantPermanent(g)">{{ isZh ? "转长期" : "Make Perm" }}</Button>
+                      </template>
                       <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" @click="jumpToConfigureGrant(g)">{{ isZh ? "去配置" : "Configure" }}</Button>
                       <Button size="sm" variant="ghost" class="h-7 px-2 text-xs text-destructive hover:text-destructive" @click="requestDeleteGrant(g)">{{ isZh ? "撤销" : "Revoke" }}</Button>
                     </td>
@@ -2836,7 +3575,124 @@ async function handleChangeOwnPassword() {
             </div>
           </div>
 
-          <!-- TAB 6: MY ACCESS & PASSWORD (ALL ROLES) -->
+          <!-- TAB 6: TEAM SECURITY & SCREEN WATERMARK (ADMIN ONLY) -->
+          <div v-else-if="activeTab === 'security' && isAdmin" class="flex-1 min-h-0 grid grid-cols-12 gap-4 overflow-auto">
+            <div class="col-span-12 lg:col-span-6 border rounded-lg p-4 space-y-4 bg-muted/10">
+              <div class="flex items-start justify-between gap-3 border-b pb-3">
+                <div class="space-y-1">
+                  <div class="text-sm font-semibold flex items-center gap-1.5">
+                    <Eye class="h-4 w-4 text-primary" />
+                    <span>{{ isZh ? "全局防截屏溯源明水印" : "Anti-Screenshot Screen Watermark" }}</span>
+                  </div>
+                  <p class="text-xs text-muted-foreground leading-relaxed">
+                    {{ isZh ? "开启后，在所有已登录成员的 SQL 工作台、查询结果集与弹窗之上叠加防篡改身份明水印（内置 MutationObserver 抵抗浏览器 DevTools 节点删除与样式隐藏），降低拍照与截屏外泄风险。" : "Overlays a tamper-resistant identity watermark across editors, result grids, and dialogs for all signed-in team members." }}
+                  </p>
+                </div>
+                <Switch id="team-watermark-enabled" v-model="watermarkDraft.enabled" />
+              </div>
+
+              <div class="space-y-3" :class="{ 'opacity-55 pointer-events-none': !watermarkDraft.enabled }">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div class="flex items-center justify-between gap-2 rounded-md border bg-background px-3 py-2">
+                    <Label for="team-watermark-show-ip" class="text-xs font-normal cursor-pointer">{{ isZh ? "包含客户端来源 IP" : "Include Client IP" }}</Label>
+                    <Switch id="team-watermark-show-ip" v-model="watermarkDraft.showIp" size="sm" />
+                  </div>
+                  <div class="flex items-center justify-between gap-2 rounded-md border bg-background px-3 py-2">
+                    <Label for="team-watermark-show-time" class="text-xs font-normal cursor-pointer">{{ isZh ? "包含实时分钟时间戳" : "Include Live Timestamp" }}</Label>
+                    <Switch id="team-watermark-show-time" v-model="watermarkDraft.showTime" size="sm" />
+                  </div>
+                </div>
+
+                <div class="space-y-1.5">
+                  <Label class="text-xs text-muted-foreground">{{ isZh ? "附加企业安全警示文案（可选，最多 64 字）" : "Custom Warning Text (optional, max 64 chars)" }}</Label>
+                  <Input v-model="watermarkDraft.customText" maxlength="64" class="h-8 text-xs bg-background" :placeholder="isZh ? '如：内部敏感数据 严禁外传' : 'e.g. Confidential - Internal Use Only'" />
+                  <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
+                    <span class="text-muted-foreground">{{ isZh ? "快捷填入：" : "Quick fill:" }}</span>
+                    <button type="button" class="rounded border bg-background px-2 py-0.5 hover:bg-muted cursor-pointer" @click="applyWatermarkCustomPreset(isZh ? '内部敏感数据 严禁外传' : 'Confidential · Do Not Distribute')">
+                      {{ isZh ? "内部敏感数据 严禁外传" : "Confidential" }}
+                    </button>
+                    <button type="button" class="rounded border bg-background px-2 py-0.5 hover:bg-muted cursor-pointer" @click="applyWatermarkCustomPreset(isZh ? '生产环境 严禁截屏拍照' : 'Prod Data · No Screenshots')">
+                      {{ isZh ? "生产环境 严禁截屏拍照" : "No Screenshots" }}
+                    </button>
+                    <button v-if="watermarkDraft.customText" type="button" class="text-muted-foreground hover:text-foreground hover:underline cursor-pointer ml-1" @click="applyWatermarkCustomPreset('')">
+                      {{ isZh ? "清空" : "Clear" }}
+                    </button>
+                  </div>
+                </div>
+
+                <div class="space-y-1.5">
+                  <Label class="text-xs text-muted-foreground">{{ isZh ? "水印浓度与间距档位（自动适配深色/浅色主题）" : "Watermark Intensity & Density" }}</Label>
+                  <div class="grid grid-cols-3 gap-1.5 rounded-md border bg-muted/40 p-1 text-xs">
+                    <button type="button" class="h-7 rounded px-2 font-medium cursor-pointer transition-colors" :class="watermarkDraft.density === 'subtle' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'" @click="setWatermarkDensity('subtle')">
+                      {{ isZh ? "轻量 (推荐)" : "Subtle" }}
+                    </button>
+                    <button type="button" class="h-7 rounded px-2 font-medium cursor-pointer transition-colors" :class="watermarkDraft.density === 'medium' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'" @click="setWatermarkDensity('medium')">
+                      {{ isZh ? "标准" : "Medium" }}
+                    </button>
+                    <button type="button" class="h-7 rounded px-2 font-medium cursor-pointer transition-colors" :class="watermarkDraft.density === 'strong' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'" @click="setWatermarkDensity('strong')">
+                      {{ isZh ? "醒目" : "Strong" }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pt-1 flex items-center justify-end gap-2 border-t">
+                <Button size="sm" class="h-8 px-4 text-xs" :disabled="watermarkSaving" @click="handleSaveWatermarkSettings">
+                  <Loader2 v-if="watermarkSaving" class="h-3.5 w-3.5 animate-spin mr-1.5" />
+                  <Sparkles v-else class="h-3.5 w-3.5 mr-1.5" />
+                  {{ isZh ? "保存并应用水印策略" : "Save Watermark Policy" }}
+                </Button>
+              </div>
+            </div>
+
+            <div class="col-span-12 lg:col-span-6 border rounded-lg p-4 flex flex-col gap-2.5 bg-background">
+              <div class="flex items-center justify-between text-xs">
+                <span class="font-semibold">{{ isZh ? "实时效果预览" : "Live Watermark Preview" }}</span>
+                <Badge variant="secondary" class="rounded px-2 py-0.5 text-[11px]" :class="watermarkDraft.enabled ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-muted text-muted-foreground'">
+                  {{ watermarkDraft.enabled ? (isZh ? "水印开启中" : "Watermark Active") : isZh ? "水印已关闭" : "Watermark Off" }}
+                </Badge>
+              </div>
+              <div class="relative flex-1 min-h-[240px] overflow-hidden rounded-md border bg-background p-3.5 font-mono text-xs space-y-3">
+                <div class="space-y-1 text-[11px]">
+                  <div class="text-sky-600 dark:text-sky-400">SELECT user_id, phone, total_amount, created_at</div>
+                  <div class="text-sky-600 dark:text-sky-400">FROM prod_orders.t_payment_records LIMIT 3;</div>
+                </div>
+                <table class="w-full border-collapse border text-[11px]">
+                  <thead class="bg-muted/60 text-left text-muted-foreground">
+                    <tr>
+                      <th class="border px-2 py-1">user_id</th>
+                      <th class="border px-2 py-1">phone</th>
+                      <th class="border px-2 py-1">total_amount</th>
+                      <th class="border px-2 py-1">created_at</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td class="border px-2 py-1">104920</td>
+                      <td class="border px-2 py-1">13810928841</td>
+                      <td class="border px-2 py-1">12,480.00</td>
+                      <td class="border px-2 py-1">2026-12-24 09:42:11</td>
+                    </tr>
+                    <tr>
+                      <td class="border px-2 py-1">104921</td>
+                      <td class="border px-2 py-1">13900157723</td>
+                      <td class="border px-2 py-1">5,960.00</td>
+                      <td class="border px-2 py-1">2026-12-24 09:45:03</td>
+                    </tr>
+                    <tr>
+                      <td class="border px-2 py-1">104922</td>
+                      <td class="border px-2 py-1">18621049918</td>
+                      <td class="border px-2 py-1">39,200.00</td>
+                      <td class="border px-2 py-1">2026-12-24 09:51:47</td>
+                    </tr>
+                  </tbody>
+                </table>
+                <TeamScreenWatermark preview-only :user="currentUser" :client-ip="clientIp || '10.24.8.15'" :settings="watermarkDraft" />
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 7: MY ACCESS & PASSWORD (ALL ROLES) -->
           <div v-else-if="activeTab === 'profile'" class="flex-1 min-h-0 grid grid-cols-12 gap-4 overflow-hidden">
             <div class="col-span-5 border rounded-lg p-4 space-y-3 bg-muted/10 overflow-auto">
               <div v-if="currentUser?.mustChangePassword" class="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-300">
@@ -2970,15 +3826,29 @@ async function handleChangeOwnPassword() {
                 </thead>
                 <tbody>
                   <tr v-for="acc in myGrants" :key="acc.connectionId" class="border-b last:border-b-0">
-                    <td class="px-3 py-2 font-mono align-top whitespace-nowrap">{{ connectionLabel(acc.connectionId) }}</td>
+                    <td class="px-3 py-2 font-mono align-top whitespace-nowrap">
+                      <div>{{ connectionLabel(acc.connectionId) }}</div>
+                      <div v-if="acc.earliestExpiresAt" class="mt-1">
+                        <Badge variant="secondary" class="rounded px-1.5 py-0 text-[10px] font-sans" :class="grantValidityBadgeClass(acc.earliestExpiresAt)">
+                          <Clock class="h-2.5 w-2.5 inline mr-0.5" />
+                          {{ formatGrantRemaining(acc.earliestExpiresAt) }}
+                        </Badge>
+                      </div>
+                    </td>
                     <td class="px-3 py-2 space-y-1.5">
                       <div v-if="acc.allDatabases" class="flex flex-wrap items-center gap-1">
                         <span class="font-mono font-medium mr-1">* ({{ isZh ? "全部库" : "All DBs" }}):</span>
                         <Badge v-for="perm in permLabels(acc.allDatabasesPerms ?? acc.perms)" :key="`all-${perm}`" variant="secondary" class="rounded bg-primary/10 text-primary px-1.5 py-0 text-[11px]">{{ perm }}</Badge>
+                        <Badge v-if="acc.allDatabasesExpiresAt" variant="outline" class="rounded px-1.5 py-0 text-[10px]" :class="grantValidityBadgeClass(acc.allDatabasesExpiresAt)">
+                          ⏱ {{ formatGrantRemaining(acc.allDatabasesExpiresAt) }} · {{ isZh ? `至 ${formatShortDeadline(acc.allDatabasesExpiresAt)}` : formatShortDeadline(acc.allDatabasesExpiresAt) }}
+                        </Badge>
                       </div>
                       <div v-for="dbPerm in acc.databasePerms ?? []" :key="dbPerm.database" class="flex flex-wrap items-center gap-1">
                         <span class="font-mono font-medium mr-1">{{ dbPerm.database }}:</span>
                         <Badge v-for="perm in permLabels(dbPerm.perms)" :key="`${dbPerm.database}-${perm}`" variant="secondary" class="rounded bg-primary/10 text-primary px-1.5 py-0 text-[11px]">{{ perm }}</Badge>
+                        <Badge v-if="dbPerm.expiresAt" variant="outline" class="rounded px-1.5 py-0 text-[10px]" :class="grantValidityBadgeClass(dbPerm.expiresAt)">
+                          ⏱ {{ formatGrantRemaining(dbPerm.expiresAt) }} · {{ isZh ? `至 ${formatShortDeadline(dbPerm.expiresAt)}` : formatShortDeadline(dbPerm.expiresAt) }}
+                        </Badge>
                       </div>
                       <div v-if="!acc.allDatabases && (!acc.databasePerms || acc.databasePerms.length === 0)" class="flex flex-wrap items-center gap-1">
                         <span class="font-mono font-medium mr-1">{{ acc.databases.join(", ") }}:</span>

@@ -6660,6 +6660,24 @@ impl Storage {
         Ok(array.iter().filter_map(|item| item.as_str().map(str::to_string)).collect())
     }
 
+    pub async fn save_team_watermark_settings(
+        &self,
+        settings: &crate::team::TeamWatermarkSettings,
+    ) -> Result<crate::team::TeamWatermarkSettings, String> {
+        let normalized = settings.normalized();
+        let value = serde_json::to_value(&normalized).map_err(|e| e.to_string())?;
+        self.save_app_state_value("team:watermark_settings_v1", &value).await?;
+        Ok(normalized)
+    }
+
+    pub async fn load_team_watermark_settings(&self) -> Result<crate::team::TeamWatermarkSettings, String> {
+        let Some(value) = self.load_app_state_value("team:watermark_settings_v1").await? else {
+            return Ok(crate::team::TeamWatermarkSettings::default());
+        };
+        let parsed: crate::team::TeamWatermarkSettings = serde_json::from_value(value).unwrap_or_default();
+        Ok(parsed.normalized())
+    }
+
     pub async fn delete_team_user_personal_data(&self, user_id: &str) -> Result<(), String> {
         let uid = user_id.trim().to_string();
         if uid.is_empty() {

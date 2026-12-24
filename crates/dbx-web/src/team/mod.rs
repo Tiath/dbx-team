@@ -57,6 +57,13 @@ pub fn extract_client_ip(headers: &HeaderMap) -> Option<String> {
     headers.get("x-real-ip").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
+pub fn extract_client_ip_from_request<B>(req: &axum::http::Request<B>) -> Option<String> {
+    if let Some(ip) = extract_client_ip(req.headers()) {
+        return Some(ip);
+    }
+    req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|ci| ci.0.ip().to_string())
+}
+
 pub fn extract_user_agent(headers: &HeaderMap) -> Option<String> {
     headers
         .get("user-agent")
@@ -78,7 +85,9 @@ pub fn add_team_routes(router: Router<Arc<WebState>>) -> Router<Arc<WebState>> {
         .route("/team/groups", get(routes::list_groups).post(routes::create_group))
         .route("/team/groups/{group_id}", put(routes::update_group).delete(routes::delete_group))
         .route("/team/grants", get(routes::list_grants).post(routes::upsert_grant))
+        .route("/team/grants/expired", delete(routes::delete_expired_grants))
         .route("/team/grants/{grant_id}", delete(routes::delete_grant))
+        .route("/team/watermark", get(routes::get_watermark_settings).put(routes::update_watermark_settings))
         .route("/team/sessions", get(routes::list_sessions))
         .route("/team/sessions/{session_id}", delete(routes::revoke_session))
         .route("/team/mcp/my-tokens", get(routes::get_my_mcp_tokens).post(routes::issue_my_mcp_token))
@@ -2299,6 +2308,262 @@ mod tests {
         assert!(app_state.storage.load_team_saved_sql_file_with_owner("default-bob").await.unwrap().is_none());
         assert!(app_state.storage.load_team_saved_sql_file_with_owner("team-sr-analytics").await.unwrap().is_some());
         assert!(app_state.storage.load_team_saved_sql_file_with_owner("alice-sql-1").await.unwrap().is_some());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn team_http_expiring_grants_and_screen_watermark_enforce_ttl_audit_and_roles() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dbx_core::persistence::test_storage::open(&dir.path().join("dbx.db")).await.unwrap();
+        let app_state = Arc::new(AppState::new(storage));
+        let team_runtime =
+            Arc::new(TeamRuntime::open(TeamRuntimeConfig::from_data_dir(dir.path())).await.expect("open team runtime"));
+        app_state.set_team_runtime(team_runtime.clone());
+
+        {
+            let sr_cfg: dbx_core::models::connection::ConnectionConfig = serde_json::from_value(serde_json::json!({
+                "id": "sr-prod",
+                "name": "Prod StarRocks",
+                "db_type": "mysql",
+                "driver_profile": "starrocks",
+                "host": "10.0.0.10",
+                "port": 9030,
+                "username": "sr_svc",
+                "password": "",
+                "database": "analytics"
+            }))
+            .unwrap();
+            app_state.storage.save_connections(&[sr_cfg.clone()]).await.unwrap();
+            app_state.configs.write().await.insert("sr-prod".to_string(), sr_cfg);
+        }
+
+        let web_state = Arc::new(WebState::for_tests(app_state.clone(), dir.path().to_path_buf()));
+        let api = add_team_routes(
+            Router::new()
+                .route("/auth/check", get(crate::auth::check))
+                .route("/auth/setup", post(crate::auth::setup))
+                .route("/auth/login", post(crate::auth::login)),
+        )
+        .layer(middleware::from_fn_with_state(web_state.clone(), crate::auth::auth_middleware))
+        .with_state(web_state);
+
+        let router = Router::new().nest("/api", api);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        // 1. Unauthenticated /api/auth/check must NOT expose client_ip or team_watermark
+        let unauth_check: serde_json::Value = client
+            .get(format!("http://{addr}/api/auth/check"))
+            .header("x-forwarded-for", "198.51.100.42")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(unauth_check["authenticated"], false);
+        assert!(unauth_check.get("client_ip").is_none());
+        assert!(unauth_check.get("team_watermark").is_none());
+
+        // 2. Setup admin and create member `alice`
+        let setup_resp = client
+            .post(format!("http://{addr}/api/auth/setup"))
+            .json(&serde_json::json!({ "username": "admin", "password": "AdminPassword123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(setup_resp.status(), StatusCode::OK);
+        let admin_cookie = extract_cookie(&setup_resp);
+
+        let alice_json: serde_json::Value = client
+            .post(format!("http://{addr}/api/team/users"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "username": "alice",
+                "displayName": "Alice",
+                "password": "AlicePassword123!",
+                "role": "member",
+                "groupIds": []
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let alice_id = alice_json["id"].as_str().unwrap().to_string();
+
+        let alice_login = client
+            .post(format!("http://{addr}/api/auth/login"))
+            .header("x-forwarded-for", "198.51.100.77")
+            .json(&serde_json::json!({ "username": "alice", "password": "AlicePassword123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_login.status(), StatusCode::OK);
+        let alice_cookie = extract_cookie(&alice_login);
+
+        // 3. Authenticated /api/auth/check & /api/team/me return clientIp + default watermark settings
+        let alice_check: serde_json::Value = client
+            .get(format!("http://{addr}/api/auth/check"))
+            .header(header::COOKIE, &alice_cookie)
+            .header("x-forwarded-for", "198.51.100.77")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_check["authenticated"], true);
+        assert_eq!(alice_check["client_ip"], "198.51.100.77");
+        assert_eq!(alice_check["team_watermark"]["enabled"], true);
+        assert_eq!(alice_check["team_watermark"]["density"], "subtle");
+
+        // Member cannot mutate watermark policy (403); Admin can update and audit it
+        let member_put_wm = client
+            .put(format!("http://{addr}/api/team/watermark"))
+            .header(header::COOKIE, &alice_cookie)
+            .json(&serde_json::json!({
+                "enabled": true,
+                "showIp": true,
+                "showTime": true,
+                "customText": "hijack",
+                "density": "strong"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member_put_wm.status(), StatusCode::FORBIDDEN);
+
+        let admin_put_wm: serde_json::Value = client
+            .put(format!("http://{addr}/api/team/watermark"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "enabled": true,
+                "showIp": true,
+                "showTime": false,
+                "customText": "  内部敏感数据 严禁外传  ",
+                "density": "medium"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(admin_put_wm["customText"], "内部敏感数据 严禁外传");
+        assert_eq!(admin_put_wm["density"], "medium");
+        assert_eq!(admin_put_wm["showTime"], false);
+
+        let alice_get_wm: serde_json::Value = client
+            .get(format!("http://{addr}/api/team/watermark"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_get_wm["customText"], "内部敏感数据 严禁外传");
+
+        // 4. Temporary grant lifecycle: active before TTL, immediately revoked on expiry, cleaned up via /expired
+        let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let ttl_expires_at = now_secs + 2;
+
+        let create_temp_grant = client
+            .post(format!("http://{addr}/api/team/grants"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "connectionId": "sr-prod",
+                "subjectType": "user",
+                "subjectId": alice_id,
+                "allDatabases": false,
+                "databases": ["analytics"],
+                "perms": { "canQuery": true, "canDml": false, "canDdl": false, "canExport": false, "canAdmin": false },
+                "expiresAt": ttl_expires_at
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_temp_grant.status(), StatusCode::OK);
+        let created_grant_json: serde_json::Value = create_temp_grant.json().await.unwrap();
+        assert_eq!(created_grant_json["expiresAt"], ttl_expires_at);
+
+        let alice_grants_active: Vec<serde_json::Value> = client
+            .get(format!("http://{addr}/api/team/my-grants"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_grants_active.len(), 1);
+        assert_eq!(alice_grants_active[0]["earliestExpiresAt"], ttl_expires_at);
+
+        tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+
+        let alice_grants_expired: Vec<serde_json::Value> = client
+            .get(format!("http://{addr}/api/team/my-grants"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(alice_grants_expired.is_empty(), "expired temporary grant must stop authorizing immediately");
+
+        let alice_conns_expired: Vec<serde_json::Value> = client
+            .get(format!("http://{addr}/api/team/connections-summary"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(alice_conns_expired.is_empty(), "expired connection must disappear from member summary immediately");
+
+        // Member cannot call /api/team/grants/expired; Admin cleans up expired rule and audit hash chain stays valid
+        assert_eq!(
+            client
+                .delete(format!("http://{addr}/api/team/grants/expired"))
+                .header(header::COOKIE, &alice_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let cleanup_json: serde_json::Value = client
+            .delete(format!("http://{addr}/api/team/grants/expired"))
+            .header(header::COOKIE, &admin_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cleanup_json["removedCount"], 1);
+
+        let remaining_grants: Vec<serde_json::Value> = client
+            .get(format!("http://{addr}/api/team/grants"))
+            .header(header::COOKIE, &admin_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(remaining_grants.is_empty());
+
+        let verify = team_runtime.audit.verify_hash_chain(None).unwrap();
+        assert!(verify.valid, "audit hash chain broken: {}", verify.message);
 
         server.abort();
     }

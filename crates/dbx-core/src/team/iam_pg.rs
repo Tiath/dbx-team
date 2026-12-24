@@ -79,14 +79,18 @@ impl PgTeamIamStore {
                          can_ddl BIGINT NOT NULL DEFAULT 0,
                          can_export BIGINT NOT NULL DEFAULT 0,
                          can_admin BIGINT NOT NULL DEFAULT 0,
+                         expires_at BIGINT,
                          created_by TEXT NOT NULL DEFAULT '',
                          created_at BIGINT NOT NULL,
                          updated_at BIGINT NOT NULL
                      );
+                     ALTER TABLE team_connection_grants ADD COLUMN IF NOT EXISTS expires_at BIGINT;
                      CREATE INDEX IF NOT EXISTS idx_team_grants_subject
                          ON team_connection_grants(subject_type, subject_id);
                      CREATE INDEX IF NOT EXISTS idx_team_grants_conn
                          ON team_connection_grants(connection_id);
+                     CREATE INDEX IF NOT EXISTS idx_team_grants_expires_at
+                         ON team_connection_grants(expires_at);
 
                      CREATE TABLE IF NOT EXISTS team_user_saved_sql (
                          id TEXT PRIMARY KEY,
@@ -1020,7 +1024,7 @@ impl PgTeamIamStore {
                 client
                     .query(
                         "SELECT id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-                                can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at
+                                can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at
                          FROM team_connection_grants WHERE connection_id = $1 ORDER BY updated_at DESC",
                         &[cid],
                     )
@@ -1030,7 +1034,7 @@ impl PgTeamIamStore {
                 client
                     .query(
                         "SELECT id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-                                can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at
+                                can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at
                          FROM team_connection_grants ORDER BY updated_at DESC",
                         &[],
                     )
@@ -1057,6 +1061,7 @@ impl PgTeamIamStore {
                         can_export: row.get::<_, i64>(9) != 0,
                         can_admin: row.get::<_, i64>(10) != 0,
                     },
+                    expires_at: row.get(14),
                     created_by: row.get(11),
                     created_at: row.get(12),
                     updated_at: row.get(13),
@@ -1090,6 +1095,13 @@ impl PgTeamIamStore {
         let subject_type_s = subject_type.as_str().to_string();
         let perms = input.perms;
         let now = now_unix_secs();
+        let expires_at = input.expires_at;
+        if let Some(exp) = expires_at {
+            if exp <= now {
+                return Err("Grant expiration time must be in the future".to_string());
+            }
+        }
+        let expires_key: i64 = expires_at.unwrap_or(-1);
 
         self.pg.run_sync(move |pool| async move {
             let mut client = pool.get().await.map_err(|e| e.to_string())?;
@@ -1109,9 +1121,10 @@ impl PgTeamIamStore {
             } else {
                 tx.query_opt(
                     "SELECT id, created_at FROM team_connection_grants
-                     WHERE connection_id = $1 AND subject_type = $2 AND subject_id = $3 AND db_scope_json = $4
+                     WHERE connection_id = $1 AND subject_type = $2 AND subject_id = $3
+                       AND db_scope_json = $4 AND COALESCE(expires_at, -1::BIGINT) = $5
                      FOR UPDATE",
-                    &[&cid, &subject_type_s, &sid, &scope_json],
+                    &[&cid, &subject_type_s, &sid, &scope_json, &expires_key],
                 )
                 .await
                 .map_err(|e| e.to_string())?
@@ -1130,17 +1143,30 @@ impl PgTeamIamStore {
                         "UPDATE team_connection_grants
                          SET connection_id = $1, subject_type = $2, subject_id = $3, db_scope_json = $4,
                              can_query = $5, can_dml = $6, can_ddl = $7, can_export = $8, can_admin = $9,
-                             updated_at = $10
-                         WHERE id = $11",
-                        &[&cid, &subject_type_s, &sid, &scope_json, &pq, &pdm, &pdd, &pex, &pad, &now, &existing_id],
+                             expires_at = $10, updated_at = $11
+                         WHERE id = $12",
+                        &[
+                            &cid,
+                            &subject_type_s,
+                            &sid,
+                            &scope_json,
+                            &pq,
+                            &pdm,
+                            &pdd,
+                            &pex,
+                            &pad,
+                            &expires_at,
+                            &now,
+                            &existing_id,
+                        ],
                     )
                     .await
                     .map_err(|e| e.to_string())?;
                     tx.execute(
                         "DELETE FROM team_connection_grants
                          WHERE connection_id = $1 AND subject_type = $2 AND subject_id = $3
-                           AND db_scope_json = $4 AND id != $5",
-                        &[&cid, &subject_type_s, &sid, &scope_json, &existing_id],
+                           AND db_scope_json = $4 AND COALESCE(expires_at, -1::BIGINT) = $5 AND id != $6",
+                        &[&cid, &subject_type_s, &sid, &scope_json, &expires_key, &existing_id],
                     )
                     .await
                     .map_err(|e| e.to_string())?;
@@ -1151,8 +1177,9 @@ impl PgTeamIamStore {
                     tx.execute(
                         "INSERT INTO team_connection_grants
                          (id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-                          can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)",
+                          can_query, can_dml, can_ddl, can_export, can_admin, expires_at,
+                          created_by, created_at, updated_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)",
                         &[
                             &new_id,
                             &DEFAULT_TENANT_ID,
@@ -1165,6 +1192,7 @@ impl PgTeamIamStore {
                             &pdd,
                             &pex,
                             &pad,
+                            &expires_at,
                             &actor,
                             &now,
                         ],
@@ -1185,6 +1213,7 @@ impl PgTeamIamStore {
                 all_databases,
                 databases,
                 perms,
+                expires_at,
                 created_by: actor,
                 created_at,
                 updated_at: now,
@@ -1204,11 +1233,26 @@ impl PgTeamIamStore {
         })
     }
 
-    pub fn effective_access(
+    pub fn delete_expired_grants_at(&self, now_secs: i64) -> Result<usize, String> {
+        self.pg.run_sync(move |pool| async move {
+            let client = pool.get().await.map_err(|e| e.to_string())?;
+            let deleted = client
+                .execute(
+                    "DELETE FROM team_connection_grants WHERE expires_at IS NOT NULL AND expires_at <= $1",
+                    &[&now_secs],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(deleted as usize)
+        })
+    }
+
+    pub fn effective_access_at(
         &self,
         user_id: &str,
         role: TeamRole,
         connection_id: &str,
+        now_secs: i64,
     ) -> Result<EffectiveConnectionAccess, String> {
         if role == TeamRole::Admin {
             return Ok(EffectiveConnectionAccess::full_admin(connection_id));
@@ -1222,14 +1266,15 @@ impl PgTeamIamStore {
             let client = pool.get().await.map_err(|e| e.to_string())?;
             let rows = client
                 .query(
-                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin
+                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at
                      FROM team_connection_grants
                      WHERE connection_id = $1
+                       AND (expires_at IS NULL OR expires_at > $3)
                        AND ((subject_type = 'user' AND subject_id = $2)
                             OR (subject_type = 'group' AND subject_id IN (
                                 SELECT group_id FROM team_group_members WHERE user_id = $2
                             )))",
-                    &[&cid, &uid],
+                    &[&cid, &uid, &now_secs],
                 )
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1243,16 +1288,18 @@ impl PgTeamIamStore {
                     can_export: row.get::<_, i64>(4) != 0,
                     can_admin: row.get::<_, i64>(5) != 0,
                 };
-                agg.ingest(&scope_raw, p);
+                let exp: Option<i64> = row.get(6);
+                agg.ingest(&scope_raw, p, exp);
             }
             Ok(agg.build(&cid))
         })
     }
 
-    pub fn effective_access_map(
+    pub fn effective_access_map_at(
         &self,
         user_id: &str,
         role: TeamRole,
+        now_secs: i64,
     ) -> Result<HashMap<String, EffectiveConnectionAccess>, String> {
         if !role.can_access_databases() || role == TeamRole::Admin {
             return Ok(HashMap::new());
@@ -1262,13 +1309,14 @@ impl PgTeamIamStore {
             let client = pool.get().await.map_err(|e| e.to_string())?;
             let rows = client
                 .query(
-                    "SELECT connection_id, db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin
+                    "SELECT connection_id, db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at
                      FROM team_connection_grants
-                     WHERE (subject_type = 'user' AND subject_id = $1)
-                        OR (subject_type = 'group' AND subject_id IN (
-                            SELECT group_id FROM team_group_members WHERE user_id = $1
-                        ))",
-                    &[&uid],
+                     WHERE (expires_at IS NULL OR expires_at > $2)
+                       AND ((subject_type = 'user' AND subject_id = $1)
+                            OR (subject_type = 'group' AND subject_id IN (
+                                SELECT group_id FROM team_group_members WHERE user_id = $1
+                            )))",
+                    &[&uid, &now_secs],
                 )
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1283,7 +1331,8 @@ impl PgTeamIamStore {
                     can_export: row.get::<_, i64>(5) != 0,
                     can_admin: row.get::<_, i64>(6) != 0,
                 };
-                acc.entry(cid).or_default().ingest(&scope_raw, p);
+                let exp: Option<i64> = row.get(7);
+                acc.entry(cid).or_default().ingest(&scope_raw, p, exp);
             }
             let mut result = HashMap::new();
             for (cid, agg) in acc {

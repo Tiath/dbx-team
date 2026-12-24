@@ -149,6 +149,7 @@ async fn iam_group_grants_db_scope_and_fail_closed_audit_gateway_work_end_to_end
                 all_databases: false,
                 databases: vec!["analytics".to_string()],
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+                expires_at: None,
             },
             "admin",
         )
@@ -360,6 +361,7 @@ async fn per_database_differentiated_grants_and_in_place_adjustment_enforce_exac
                 all_databases: false,
                 databases: vec!["orders".to_string()],
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+                expires_at: None,
             },
             "admin",
         )
@@ -377,6 +379,7 @@ async fn per_database_differentiated_grants_and_in_place_adjustment_enforce_exac
                 all_databases: false,
                 databases: vec!["sandbox".to_string()],
                 perms: PermSet { can_query: true, can_dml: true, can_ddl: false, can_export: false, can_admin: false },
+                expires_at: None,
             },
             "admin",
         )
@@ -492,6 +495,7 @@ async fn per_database_differentiated_grants_and_in_place_adjustment_enforce_exac
                 all_databases: false,
                 databases: vec!["orders".to_string(), "analytics".to_string()],
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: true, can_admin: false },
+                expires_at: None,
             },
             "admin",
         )
@@ -563,6 +567,7 @@ async fn legacy_unique_grants_table_migrates_seamlessly_preserving_existing_rows
                 all_databases: false,
                 databases: vec!["db_b".to_string()],
                 perms: PermSet { can_query: true, can_dml: true, can_ddl: false, can_export: false, can_admin: false },
+                expires_at: None,
             },
             "admin",
         )
@@ -711,6 +716,7 @@ async fn audit_facets_and_nacos_mq_core_gates_scope_by_user_and_block_ungranted_
                 all_databases: true,
                 databases: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: true, can_admin: false },
+                expires_at: None,
             },
             "admin",
         )
@@ -968,6 +974,7 @@ async fn mcp_user_and_group_modes_token_revocation_and_readonly_ceiling_work_end
                 all_databases: false,
                 databases: vec!["sandbox".to_string()],
                 perms: PermSet { can_query: true, can_dml: true, can_ddl: false, can_export: false, can_admin: false },
+                expires_at: None,
             },
             "admin",
         )
@@ -983,6 +990,7 @@ async fn mcp_user_and_group_modes_token_revocation_and_readonly_ceiling_work_end
                 all_databases: false,
                 databases: vec!["orders".to_string()],
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+                expires_at: None,
             },
             "admin",
         )
@@ -1335,4 +1343,151 @@ async fn cluster_s3_object_store_uploads_downloads_and_deletes_artifacts() {
     assert_eq!(store.get_raw_key_bytes(&full_key).await.expect("get after delete"), None);
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn temporary_expiring_grants_enforce_instant_cutoff_union_algebra_and_cleanup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = super::iam::TeamIamStore::open(&dir.path().join("team.db")).await.expect("open iam store");
+    store.bootstrap_admin("admin", "AdminPass#2026").expect("bootstrap admin");
+
+    let alice = store
+        .create_user(CreateTeamUserInput {
+            username: "alice".to_string(),
+            display_name: Some("Alice".to_string()),
+            password: "AlicePassword#1".to_string(),
+            role: TeamRole::Member,
+            enabled: true,
+            must_change_password: false,
+            group_ids: Vec::new(),
+            mcp_mode: None,
+        })
+        .expect("create alice");
+
+    let oncall_group = store
+        .create_group(SaveTeamGroupInput {
+            name: "oncall".to_string(),
+            description: "On-call responders".to_string(),
+            member_user_ids: vec![alice.id.clone()],
+            mcp_mode: TeamMcpMode::Disabled,
+        })
+        .expect("create oncall group");
+
+    let now = super::cluster::now_unix_secs();
+
+    // 1. Past or non-future expiration timestamp must be rejected
+    let past_err = store
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "sr-prod".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: alice.id.clone(),
+                all_databases: false,
+                databases: vec!["orders".to_string()],
+                perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+                expires_at: Some(now - 10),
+            },
+            "admin",
+        )
+        .expect_err("past expires_at must be rejected");
+    assert!(past_err.contains("future"), "unexpected error: {past_err}");
+
+    // 2. Permanent read-only (`query`) + temporary 2h `dml` boost on the SAME database `orders` coexist cleanly
+    let perm_orders = store
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "sr-prod".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: alice.id.clone(),
+                all_databases: false,
+                databases: vec!["orders".to_string()],
+                perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+                expires_at: None,
+            },
+            "admin",
+        )
+        .expect("grant permanent query on orders");
+    assert_eq!(perm_orders.expires_at, None);
+
+    let temp_dml_orders = store
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "sr-prod".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: alice.id.clone(),
+                all_databases: false,
+                databases: vec!["orders".to_string()],
+                perms: PermSet { can_query: true, can_dml: true, can_ddl: false, can_export: false, can_admin: false },
+                expires_at: Some(now + 7200),
+            },
+            "admin",
+        )
+        .expect("grant temporary 2h dml on orders");
+    assert_ne!(perm_orders.id, temp_dml_orders.id);
+    assert_eq!(temp_dml_orders.expires_at, Some(now + 7200));
+
+    // 3. Temporary 1h user grant + temporary 4h group grant on `audit_tmp` on a second connection `pg-logs`
+    store
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "pg-logs".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: alice.id.clone(),
+                all_databases: false,
+                databases: vec!["audit_tmp".to_string()],
+                perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+                expires_at: Some(now + 3600),
+            },
+            "admin",
+        )
+        .expect("1h user grant on pg-logs");
+    store
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "pg-logs".to_string(),
+                subject_type: GrantSubjectType::Group,
+                subject_id: oncall_group.id.clone(),
+                all_databases: false,
+                databases: vec!["audit_tmp".to_string()],
+                perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+                expires_at: Some(now + 14400),
+            },
+            "admin",
+        )
+        .expect("4h group grant on pg-logs");
+
+    // At `now + 100`: `sr-prod.orders` allows both Query and DML (`earliest_expires_at = now + 7200`);
+    // `pg-logs.audit_tmp` union of 1h + 4h stays valid until `now + 14400`!
+    let sr_before = store.effective_access_at(&alice.id, TeamRole::Member, "sr-prod", now + 100).unwrap();
+    assert!(sr_before.allows_operation(Some("orders"), OperationPerm::Query));
+    assert!(sr_before.allows_operation(Some("orders"), OperationPerm::Dml));
+    assert_eq!(sr_before.earliest_expires_at, Some(now + 7200));
+
+    let pg_before = store.effective_access_at(&alice.id, TeamRole::Member, "pg-logs", now + 100).unwrap();
+    assert!(pg_before.allows_operation(Some("audit_tmp"), OperationPerm::Query));
+    assert_eq!(pg_before.earliest_expires_at, Some(now + 14400));
+
+    // At `now + 7200`: temporary DML on `sr-prod.orders` expires -> DML immediately denied, permanent Query remains!
+    let sr_after_2h = store.effective_access_at(&alice.id, TeamRole::Member, "sr-prod", now + 7200).unwrap();
+    assert!(sr_after_2h.allows_operation(Some("orders"), OperationPerm::Query));
+    assert!(!sr_after_2h.allows_operation(Some("orders"), OperationPerm::Dml));
+    assert_eq!(sr_after_2h.earliest_expires_at, None);
+
+    // At `now + 14400`: 4h group grant on `pg-logs` also expires -> `pg-logs` disappears from `effective_access_map_at`!
+    let pg_after_4h = store.effective_access_at(&alice.id, TeamRole::Member, "pg-logs", now + 14400).unwrap();
+    assert!(!pg_after_4h.allowed);
+    let map_after_4h = store.effective_access_map_at(&alice.id, TeamRole::Member, now + 14400).unwrap();
+    assert!(!map_after_4h.contains_key("pg-logs"));
+    assert!(map_after_4h.contains_key("sr-prod"));
+
+    // Cleanup at `now + 7200` deletes expired 1h and 2h grants (2 rows), preserving 4h and permanent grants (2 rows)
+    assert_eq!(store.list_grants(None).unwrap().len(), 4);
+    let removed = store.delete_expired_grants_at(now + 7200).unwrap();
+    assert_eq!(removed, 2);
+    assert_eq!(store.list_grants(None).unwrap().len(), 2);
 }

@@ -7,7 +7,8 @@ import { allowsNativeContextMenu } from "@/lib/app/nativeContextMenu";
 import { ref, computed, watch, onMounted, onUnmounted, nextTick, defineAsyncComponent, provide } from "vue";
 import { MCP_CALL_HISTORY_OPEN_EVENT, type McpCallHistoryRequest } from "@/lib/mcp/mcpCallHistory";
 import "vue-virtual-scroller/dist/vue-virtual-scroller.css";
-import { checkStartupAuthentication, logoutWeb, type AuthenticatedTeamUser, type StartupAuthentication } from "@/lib/startup/startupAuthentication";
+import { checkStartupAuthentication, defaultTeamWatermarkSettings, logoutWeb, type AuthenticatedTeamUser, type StartupAuthentication, type TeamWatermarkSettings } from "@/lib/startup/startupAuthentication";
+import { fetchMyGrants } from "@/lib/team/teamApi";
 import { handleTextInputCaseShortcut } from "@/lib/editor/textInputCaseShortcut";
 import { markStartupPhase } from "@/lib/startup/startupTiming";
 import { clearStartupPreloadRetry } from "@/lib/startup/startupPreloadRecovery";
@@ -297,6 +298,7 @@ const AiRunsClosePromptDialog = defineAsyncComponent(() => import("@/components/
 const BackgroundTasksClosePromptDialog = defineAsyncComponent(() => import("@/components/layout/BackgroundTasksClosePromptDialog.vue"));
 const LoginPage = defineAsyncComponent(() => import("@/components/auth/LoginPage.vue"));
 const TeamManagementPage = defineAsyncComponent(() => import("@/components/team/TeamManagementDialog.vue"));
+const TeamScreenWatermark = defineAsyncComponent(() => import("@/components/team/TeamScreenWatermark.vue"));
 const QuickOpenDialog = defineAsyncComponent(() => import("@/components/quick-open/QuickOpenDialog.vue"));
 const TabSwitcherDialog = defineAsyncComponent(() => import("@/components/tabs/TabSwitcherDialog.vue"));
 const QueryEditorDdlViewDialog = defineAsyncComponent(() => import("@/components/objects/DdlViewDialog.vue"));
@@ -514,7 +516,10 @@ const authenticated = ref(isDesktop || (startupProps.startupAuthentication?.auth
 const setupRequired = ref(!isDesktop && (startupProps.startupAuthentication?.setup_required ?? false));
 const teamMode = ref(!isDesktop && (startupProps.startupAuthentication?.team_mode ?? false));
 const teamUser = ref<AuthenticatedTeamUser | undefined>(startupProps.startupAuthentication?.user);
+const teamClientIp = ref<string | undefined>(startupProps.startupAuthentication?.client_ip);
+const teamWatermark = ref<TeamWatermarkSettings>(startupProps.startupAuthentication?.team_watermark ?? defaultTeamWatermarkSettings());
 const loginBranding = ref(startupProps.startupAuthentication?.login_branding);
+let teamGrantExpiryTimer: ReturnType<typeof setTimeout> | undefined;
 const teamManagementTabOpen = ref(false);
 const teamManagementActive = ref(false);
 const canManageConnections = computed(() => !teamMode.value || teamUser.value?.role === "admin");
@@ -5867,12 +5872,52 @@ async function handleKeydown(e: KeyboardEvent) {
   handleTextInputCaseShortcut(e, shortcuts);
 }
 
+async function scheduleNextTeamGrantExpiryRefresh() {
+  if (teamGrantExpiryTimer) {
+    clearTimeout(teamGrantExpiryTimer);
+    teamGrantExpiryTimer = undefined;
+  }
+  if (isDesktop || !teamMode.value || !authenticated.value || !teamUser.value || teamUser.value.role !== "member") {
+    return;
+  }
+  try {
+    const myAccess = await fetchMyGrants();
+    let earliestSec: number | null = null;
+    for (const acc of myAccess) {
+      if (acc.earliestExpiresAt && (earliestSec === null || acc.earliestExpiresAt < earliestSec)) {
+        earliestSec = acc.earliestExpiresAt;
+      }
+    }
+    if (earliestSec !== null) {
+      const delayMs = Math.min(2_147_483_000, Math.max(1000, earliestSec * 1000 - Date.now() + 1000));
+      teamGrantExpiryTimer = setTimeout(() => {
+        void connectionStore.initFromDisk().catch(() => {});
+        void scheduleNextTeamGrantExpiryRefresh();
+      }, delayMs);
+    }
+  } catch {
+    /* ignore transient my-grants poll failure */
+  }
+}
+
+watch(
+  [teamMode, authenticated, () => teamUser.value?.id, () => teamUser.value?.role],
+  () => {
+    void scheduleNextTeamGrantExpiryRefresh();
+  },
+  { immediate: true },
+);
+
 async function refreshTeamAuthStatus() {
   if (isDesktop) return;
   try {
     const data = await checkStartupAuthentication();
     teamMode.value = data.team_mode === true;
     teamUser.value = data.user;
+    teamClientIp.value = data.client_ip;
+    if (data.team_watermark) {
+      teamWatermark.value = data.team_watermark;
+    }
     if (teamMode.value && (data.user?.mustChangePassword || data.user?.role === "auditor")) {
       openTeamManagementPage();
     }
@@ -5891,6 +5936,11 @@ function handleNewConnectionRequest() {
 
 function handleTeamGrantsChanged() {
   void connectionStore.initFromDisk().catch(() => {});
+  void scheduleNextTeamGrantExpiryRefresh();
+}
+
+function handleTeamWatermarkChanged(next: TeamWatermarkSettings) {
+  teamWatermark.value = { ...next };
 }
 
 function onLoginSuccess() {
@@ -6211,6 +6261,10 @@ onMounted(async () => {
         setupRequired.value = data.setup_required;
         teamMode.value = data.team_mode === true;
         teamUser.value = data.user;
+        teamClientIp.value = data.client_ip;
+        if (data.team_watermark) {
+          teamWatermark.value = data.team_watermark;
+        }
         loginBranding.value = data.login_branding;
       } catch {
         /* server unreachable */
@@ -6279,6 +6333,9 @@ onUnmounted(() => {
   cleanupCloseActionPromptListener();
   if (updateCheckTimer) {
     clearInterval(updateCheckTimer);
+  }
+  if (teamGrantExpiryTimer) {
+    clearTimeout(teamGrantExpiryTimer);
   }
   window.removeEventListener("keydown", handleNativeSelectAll, true);
   modifierDoubleTapSearch.reset();
@@ -6537,8 +6594,11 @@ onUnmounted(() => {
                   :open="teamManagementTabOpen"
                   :active="teamManagementActive"
                   :current-user="teamUser"
+                  :client-ip="teamClientIp"
+                  :watermark-settings="teamWatermark"
                   @grants-changed="handleTeamGrantsChanged"
                   @password-changed="refreshTeamAuthStatus"
+                  @watermark-changed="handleTeamWatermarkChanged"
                 />
               </AppTabBar>
               <DetachedTabHeader
@@ -6990,6 +7050,7 @@ onUnmounted(() => {
         />
       </div>
       <Teleport to="body">
+        <TeamScreenWatermark v-if="teamMode && authenticated && teamUser" :user="teamUser" :client-ip="teamClientIp" :settings="teamWatermark" />
         <FileText
           v-if="sqlLibraryFlyAnimation"
           :key="sqlLibraryFlyAnimation.id"

@@ -1,7 +1,9 @@
 // Copyright 2026 Tiath — DBX Team Edition
 // SPDX-License-Identifier: Apache-2.0
 import { apiUrl } from "@/lib/common/webPath";
-import type { TeamRole } from "@/lib/startup/startupAuthentication";
+import type { TeamRole, TeamWatermarkSettings, WatermarkDensity } from "@/lib/startup/startupAuthentication";
+
+export type { TeamWatermarkSettings, WatermarkDensity };
 
 export type GrantSubjectType = "user" | "group";
 export type TeamMcpMode = "disabled" | "read_only" | "inherit";
@@ -24,6 +26,8 @@ export interface TeamMeResponse {
     mcpMode?: TeamMcpMode;
     effectiveMcpMode?: TeamMcpMode;
   } | null;
+  clientIp?: string | null;
+  watermark?: TeamWatermarkSettings | null;
 }
 
 export interface AdminConnectionSummary {
@@ -120,6 +124,7 @@ export interface ConnectionGrant {
   allDatabases: boolean;
   databases: string[];
   perms: PermSet;
+  expiresAt?: number | null;
   createdBy: string;
   createdAt: number;
   updatedAt: number;
@@ -133,11 +138,13 @@ export interface SaveConnectionGrantInput {
   allDatabases: boolean;
   databases: string[];
   perms: PermSet;
+  expiresAt?: number | null;
 }
 
 export interface DatabaseScopedPerm {
   database: string;
   perms: PermSet;
+  expiresAt?: number | null;
 }
 
 export interface EffectiveConnectionAccess {
@@ -148,6 +155,8 @@ export interface EffectiveConnectionAccess {
   perms: PermSet;
   allDatabasesPerms?: PermSet;
   databasePerms?: DatabaseScopedPerm[];
+  earliestExpiresAt?: number | null;
+  allDatabasesExpiresAt?: number | null;
 }
 
 export interface ConnectionDatabasesResponse {
@@ -351,6 +360,18 @@ export function upsertConnectionGrant(input: SaveConnectionGrantInput): Promise<
 
 export function deleteConnectionGrant(grantId: string): Promise<{ ok: boolean; removed: boolean }> {
   return requestJson<{ ok: boolean; removed: boolean }>(`/api/team/grants/${encodeURIComponent(grantId)}`, { method: "DELETE" });
+}
+
+export function deleteExpiredConnectionGrants(): Promise<{ ok: boolean; removedCount: number }> {
+  return requestJson<{ ok: boolean; removedCount: number }>("/api/team/grants/expired", { method: "DELETE" });
+}
+
+export function fetchTeamWatermarkSettings(): Promise<TeamWatermarkSettings> {
+  return requestJson<TeamWatermarkSettings>("/api/team/watermark");
+}
+
+export function saveTeamWatermarkSettings(input: TeamWatermarkSettings): Promise<TeamWatermarkSettings> {
+  return requestJson<TeamWatermarkSettings>("/api/team/watermark", { method: "PUT", body: JSON.stringify(input) });
 }
 
 export function fetchTeamSessions(): Promise<TeamSessionInfo[]> {

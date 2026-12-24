@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::captcha::CAPTCHA_TTL;
 use crate::state::WebState;
 use crate::team::route_gate::classify_api_route;
-use crate::team::{extract_client_ip, extract_user_agent};
+use crate::team::{extract_client_ip, extract_client_ip_from_request, extract_user_agent};
 
 #[derive(Deserialize)]
 pub struct LoginRequest {
@@ -68,6 +68,10 @@ pub struct AuthCheckResponse {
     pub team_mode: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<AuthUserSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_watermark: Option<dbx_core::team::TeamWatermarkSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     login_branding: Option<LoginBranding>,
 }
@@ -482,32 +486,42 @@ pub async fn check(State(state): State<Arc<WebState>>, req: Request<axum::body::
                 setup_required: true,
                 team_mode: true,
                 user: None,
+                client_ip: None,
+                team_watermark: None,
                 login_branding: login_branding(),
             });
         }
         let resolved = extract_session_token(&req)
             .and_then(|token| team.iam.resolve_session(&token, team.session_idle_secs).ok().flatten());
         return match resolved {
-            Some((user, _)) => Json(AuthCheckResponse {
-                authenticated: true,
-                required: true,
-                setup_required: false,
-                team_mode: true,
-                user: Some(AuthUserSummary {
-                    id: user.id,
-                    username: user.username,
-                    display_name: user.display_name,
-                    role: user.role,
-                    must_change_password: user.must_change_password,
-                }),
-                login_branding: login_branding(),
-            }),
+            Some((user, session)) => {
+                let client_ip = extract_client_ip_from_request(&req).or(session.client_ip);
+                let team_watermark = state.app.storage.load_team_watermark_settings().await.ok();
+                Json(AuthCheckResponse {
+                    authenticated: true,
+                    required: true,
+                    setup_required: false,
+                    team_mode: true,
+                    user: Some(AuthUserSummary {
+                        id: user.id,
+                        username: user.username,
+                        display_name: user.display_name,
+                        role: user.role,
+                        must_change_password: user.must_change_password,
+                    }),
+                    client_ip,
+                    team_watermark,
+                    login_branding: login_branding(),
+                })
+            }
             None => Json(AuthCheckResponse {
                 authenticated: false,
                 required: true,
                 setup_required: false,
                 team_mode: true,
                 user: None,
+                client_ip: None,
+                team_watermark: None,
                 login_branding: login_branding(),
             }),
         };
@@ -520,6 +534,8 @@ pub async fn check(State(state): State<Arc<WebState>>, req: Request<axum::body::
             setup_required: false,
             team_mode: false,
             user: None,
+            client_ip: None,
+            team_watermark: None,
             login_branding: None,
         });
     }
@@ -531,6 +547,8 @@ pub async fn check(State(state): State<Arc<WebState>>, req: Request<axum::body::
             setup_required: true,
             team_mode: false,
             user: None,
+            client_ip: None,
+            team_watermark: None,
             login_branding: login_branding(),
         });
     }
@@ -544,6 +562,8 @@ pub async fn check(State(state): State<Arc<WebState>>, req: Request<axum::body::
         setup_required: false,
         team_mode: false,
         user: None,
+        client_ip: None,
+        team_watermark: None,
         login_branding: login_branding(),
     })
 }
@@ -733,7 +753,7 @@ pub async fn auth_middleware(
             return StatusCode::UNAUTHORIZED.into_response();
         };
 
-        let client_ip = extract_client_ip(req.headers());
+        let client_ip = extract_client_ip_from_request(&req).or_else(|| session.client_ip.clone());
         let user_agent = extract_user_agent(req.headers());
         let principal = Arc::new(Principal {
             user_id: user.id,

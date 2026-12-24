@@ -153,9 +153,17 @@ pub struct ConnectionGrant {
     pub all_databases: bool,
     pub databases: Vec<String>,
     pub perms: PermSet,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
     pub created_by: String,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl ConnectionGrant {
+    pub fn is_expired_at(&self, now_secs: i64) -> bool {
+        self.expires_at.is_some_and(|exp| exp <= now_secs)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -171,6 +179,56 @@ pub struct SaveConnectionGrantInput {
     #[serde(default)]
     pub databases: Vec<String>,
     pub perms: PermSet,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_watermark_density() -> String {
+    "subtle".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamWatermarkSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub show_ip: bool,
+    #[serde(default = "default_true")]
+    pub show_time: bool,
+    #[serde(default)]
+    pub custom_text: String,
+    #[serde(default = "default_watermark_density")]
+    pub density: String,
+}
+
+impl Default for TeamWatermarkSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            show_ip: true,
+            show_time: true,
+            custom_text: String::new(),
+            density: default_watermark_density(),
+        }
+    }
+}
+
+impl TeamWatermarkSettings {
+    pub fn normalized(&self) -> Self {
+        let custom_text: String = self.custom_text.trim().chars().take(64).collect();
+        let density = match self.density.trim().to_ascii_lowercase().as_str() {
+            "medium" => "medium",
+            "strong" => "strong",
+            _ => "subtle",
+        }
+        .to_string();
+        Self { enabled: self.enabled, show_ip: self.show_ip, show_time: self.show_time, custom_text, density }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +236,8 @@ pub struct SaveConnectionGrantInput {
 pub struct DatabaseScopedPerm {
     pub database: String,
     pub perms: PermSet,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +252,10 @@ pub struct EffectiveConnectionAccess {
     pub all_databases_perms: PermSet,
     #[serde(default)]
     pub database_perms: Vec<DatabaseScopedPerm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_databases_expires_at: Option<i64>,
 }
 
 impl EffectiveConnectionAccess {
@@ -204,6 +268,8 @@ impl EffectiveConnectionAccess {
             perms: PermSet::none(),
             all_databases_perms: PermSet::none(),
             database_perms: Vec::new(),
+            earliest_expires_at: None,
+            all_databases_expires_at: None,
         }
     }
 
@@ -216,6 +282,8 @@ impl EffectiveConnectionAccess {
             perms: PermSet::full(),
             all_databases_perms: PermSet::full(),
             database_perms: Vec::new(),
+            earliest_expires_at: None,
+            all_databases_expires_at: None,
         }
     }
 
@@ -474,6 +542,7 @@ impl TeamIamStore {
                      can_ddl INTEGER NOT NULL DEFAULT 0,
                      can_export INTEGER NOT NULL DEFAULT 0,
                      can_admin INTEGER NOT NULL DEFAULT 0,
+                     expires_at INTEGER,
                      created_by TEXT NOT NULL DEFAULT '',
                      created_at INTEGER NOT NULL,
                      updated_at INTEGER NOT NULL
@@ -524,6 +593,7 @@ impl TeamIamStore {
             )
             .map_err(|e| format!("Failed to initialize IAM schema: {e}"))?;
             migrate_legacy_grants_unique_constraint(conn)?;
+            migrate_grants_expires_at(conn)?;
             migrate_mcp_schema(conn)
         })?;
         Ok(Self { backend: TeamIamBackend::Sqlite(db) })
@@ -1514,11 +1584,11 @@ impl TeamIamStore {
         db.with_connection(|conn| {
             let sql = if connection_id.is_some() {
                 "SELECT id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-                        can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at
+                        can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at
                  FROM team_connection_grants WHERE connection_id = ?1 ORDER BY updated_at DESC"
             } else {
                 "SELECT id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-                        can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at
+                        can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at
                  FROM team_connection_grants ORDER BY updated_at DESC"
             };
             let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -1541,6 +1611,7 @@ impl TeamIamStore {
                         can_export: row.get::<_, i64>(9)? != 0,
                         can_admin: row.get::<_, i64>(10)? != 0,
                     },
+                    expires_at: row.get(14)?,
                     created_by: row.get(11)?,
                     created_at: row.get(12)?,
                     updated_at: row.get(13)?,
@@ -1586,6 +1657,13 @@ impl TeamIamStore {
         }
         let explicit_id = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let now = now_unix_secs();
+        let expires_at = input.expires_at;
+        if let Some(exp) = expires_at {
+            if exp <= now {
+                return Err("Grant expiration time must be in the future".to_string());
+            }
+        }
+        let expires_key: i64 = expires_at.unwrap_or(-1);
         db.with_connection(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
 
@@ -1604,8 +1682,9 @@ impl TeamIamStore {
             } else {
                 tx.query_row(
                     "SELECT id, created_at FROM team_connection_grants
-                     WHERE connection_id = ?1 AND subject_type = ?2 AND subject_id = ?3 AND db_scope_json = ?4",
-                    params![cid, input.subject_type.as_str(), sid, scope_json],
+                     WHERE connection_id = ?1 AND subject_type = ?2 AND subject_id = ?3
+                       AND db_scope_json = ?4 AND COALESCE(expires_at, -1) = ?5",
+                    params![cid, input.subject_type.as_str(), sid, scope_json, expires_key],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
@@ -1618,8 +1697,8 @@ impl TeamIamStore {
                         "UPDATE team_connection_grants
                          SET connection_id = ?1, subject_type = ?2, subject_id = ?3, db_scope_json = ?4,
                              can_query = ?5, can_dml = ?6, can_ddl = ?7, can_export = ?8, can_admin = ?9,
-                             updated_at = ?10
-                         WHERE id = ?11",
+                             expires_at = ?10, updated_at = ?11
+                         WHERE id = ?12",
                         params![
                             cid,
                             input.subject_type.as_str(),
@@ -1630,17 +1709,18 @@ impl TeamIamStore {
                             i64::from(input.perms.can_ddl),
                             i64::from(input.perms.can_export),
                             i64::from(input.perms.can_admin),
+                            expires_at,
                             now,
                             existing_id
                         ],
                     )
                     .map_err(|e| e.to_string())?;
-                    // Remove any duplicate row that collided on the exact same scope after an in-place edit
+                    // Remove any duplicate row that collided on the exact same scope and expiration after an in-place edit
                     tx.execute(
                         "DELETE FROM team_connection_grants
                          WHERE connection_id = ?1 AND subject_type = ?2 AND subject_id = ?3
-                           AND db_scope_json = ?4 AND id != ?5",
-                        params![cid, input.subject_type.as_str(), sid, scope_json, existing_id],
+                           AND db_scope_json = ?4 AND COALESCE(expires_at, -1) = ?5 AND id != ?6",
+                        params![cid, input.subject_type.as_str(), sid, scope_json, expires_key, existing_id],
                     )
                     .map_err(|e| e.to_string())?;
                     (existing_id, created)
@@ -1650,8 +1730,9 @@ impl TeamIamStore {
                     tx.execute(
                         "INSERT INTO team_connection_grants
                          (id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-                          can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                          can_query, can_dml, can_ddl, can_export, can_admin, expires_at,
+                          created_by, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
                         params![
                             new_id,
                             DEFAULT_TENANT_ID,
@@ -1664,6 +1745,7 @@ impl TeamIamStore {
                             i64::from(input.perms.can_ddl),
                             i64::from(input.perms.can_export),
                             i64::from(input.perms.can_admin),
+                            expires_at,
                             actor_username,
                             now
                         ],
@@ -1684,6 +1766,7 @@ impl TeamIamStore {
                 all_databases,
                 databases,
                 perms: input.perms,
+                expires_at,
                 created_by: actor_username.to_string(),
                 created_at,
                 updated_at: now,
@@ -1704,17 +1787,46 @@ impl TeamIamStore {
         })
     }
 
+    pub fn delete_expired_grants(&self) -> Result<usize, String> {
+        self.delete_expired_grants_at(now_unix_secs())
+    }
+
+    pub fn delete_expired_grants_at(&self, now_secs: i64) -> Result<usize, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.delete_expired_grants_at(now_secs),
+        };
+        db.with_connection(|conn| {
+            conn.execute(
+                "DELETE FROM team_connection_grants WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+                params![now_secs],
+            )
+            .map_err(|e| e.to_string())
+        })
+    }
+
     /// Resolve effective permissions for `(user_id, role)` on one connection by unioning direct user grants
-    /// and all grants assigned to groups the user belongs to, preserving per-database action permissions.
+    /// and all grants assigned to groups the user belongs to, preserving per-database action permissions
+    /// and immediately excluding any grant whose `expires_at <= now`.
     pub fn effective_access(
         &self,
         user_id: &str,
         role: TeamRole,
         connection_id: &str,
     ) -> Result<EffectiveConnectionAccess, String> {
+        self.effective_access_at(user_id, role, connection_id, now_unix_secs())
+    }
+
+    pub fn effective_access_at(
+        &self,
+        user_id: &str,
+        role: TeamRole,
+        connection_id: &str,
+        now_secs: i64,
+    ) -> Result<EffectiveConnectionAccess, String> {
         let db = match &self.backend {
             TeamIamBackend::Sqlite(db) => db,
-            TeamIamBackend::Postgres(pg) => return pg.effective_access(user_id, role, connection_id),
+            TeamIamBackend::Postgres(pg) => return pg.effective_access_at(user_id, role, connection_id, now_secs),
         };
         if role == TeamRole::Admin {
             return Ok(EffectiveConnectionAccess::full_admin(connection_id));
@@ -1725,9 +1837,10 @@ impl TeamIamStore {
         db.with_connection(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin
+                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at
                      FROM team_connection_grants
                      WHERE connection_id = ?1
+                       AND (expires_at IS NULL OR expires_at > ?3)
                        AND ((subject_type = 'user' AND subject_id = ?2)
                             OR (subject_type = 'group' AND subject_id IN (
                                 SELECT group_id FROM team_group_members WHERE user_id = ?2
@@ -1735,7 +1848,7 @@ impl TeamIamStore {
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map(params![connection_id, user_id], |row| {
+                .query_map(params![connection_id, user_id, now_secs], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         PermSet {
@@ -1745,14 +1858,15 @@ impl TeamIamStore {
                             can_export: row.get::<_, i64>(4)? != 0,
                             can_admin: row.get::<_, i64>(5)? != 0,
                         },
+                        row.get::<_, Option<i64>>(6)?,
                     ))
                 })
                 .map_err(|e| e.to_string())?;
 
             let mut agg = ScopedAccessAccumulator::default();
             for row in rows {
-                let (scope_raw, p) = row.map_err(|e| e.to_string())?;
-                agg.ingest(&scope_raw, p);
+                let (scope_raw, p, exp) = row.map_err(|e| e.to_string())?;
+                agg.ingest(&scope_raw, p, exp);
             }
             Ok(agg.build(connection_id))
         })
@@ -1764,9 +1878,18 @@ impl TeamIamStore {
         user_id: &str,
         role: TeamRole,
     ) -> Result<HashMap<String, EffectiveConnectionAccess>, String> {
+        self.effective_access_map_at(user_id, role, now_unix_secs())
+    }
+
+    pub fn effective_access_map_at(
+        &self,
+        user_id: &str,
+        role: TeamRole,
+        now_secs: i64,
+    ) -> Result<HashMap<String, EffectiveConnectionAccess>, String> {
         let db = match &self.backend {
             TeamIamBackend::Sqlite(db) => db,
-            TeamIamBackend::Postgres(pg) => return pg.effective_access_map(user_id, role),
+            TeamIamBackend::Postgres(pg) => return pg.effective_access_map_at(user_id, role, now_secs),
         };
         if !role.can_access_databases() || role == TeamRole::Admin {
             return Ok(HashMap::new());
@@ -1774,16 +1897,17 @@ impl TeamIamStore {
         db.with_connection(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT connection_id, db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin
+                    "SELECT connection_id, db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at
                      FROM team_connection_grants
-                     WHERE (subject_type = 'user' AND subject_id = ?1)
-                        OR (subject_type = 'group' AND subject_id IN (
-                            SELECT group_id FROM team_group_members WHERE user_id = ?1
-                        ))",
+                     WHERE (expires_at IS NULL OR expires_at > ?2)
+                       AND ((subject_type = 'user' AND subject_id = ?1)
+                            OR (subject_type = 'group' AND subject_id IN (
+                                SELECT group_id FROM team_group_members WHERE user_id = ?1
+                            )))",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map(params![user_id], |row| {
+                .query_map(params![user_id, now_secs], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -1794,14 +1918,15 @@ impl TeamIamStore {
                             can_export: row.get::<_, i64>(5)? != 0,
                             can_admin: row.get::<_, i64>(6)? != 0,
                         },
+                        row.get::<_, Option<i64>>(7)?,
                     ))
                 })
                 .map_err(|e| e.to_string())?;
 
             let mut acc: HashMap<String, ScopedAccessAccumulator> = HashMap::new();
             for row in rows {
-                let (cid, scope_raw, p) = row.map_err(|e| e.to_string())?;
-                acc.entry(cid).or_default().ingest(&scope_raw, p);
+                let (cid, scope_raw, p, exp) = row.map_err(|e| e.to_string())?;
+                acc.entry(cid).or_default().ingest(&scope_raw, p, exp);
             }
 
             let mut result = HashMap::new();
@@ -2028,17 +2153,60 @@ impl TeamIamStore {
     }
 }
 
+/// Tracks per-action expiration state across unioned grants:
+/// - `None` => action not granted
+/// - `Some(None)` => action granted permanently
+/// - `Some(Some(exp))` => action granted temporarily until `exp`
+#[derive(Clone, Copy, Default)]
+struct ActionExpirySet {
+    slots: [Option<Option<i64>>; 5],
+}
+
+impl ActionExpirySet {
+    fn merge_perm(&mut self, p: PermSet, expires_at: Option<i64>) {
+        let flags = [p.can_query, p.can_dml, p.can_ddl, p.can_export, p.can_admin];
+        for (slot, enabled) in self.slots.iter_mut().zip(flags) {
+            if !enabled {
+                continue;
+            }
+            *slot = Some(match (*slot, expires_at) {
+                (Some(None), _) | (_, None) => None,
+                (Some(Some(existing)), Some(incoming)) => Some(existing.max(incoming)),
+                (None, Some(incoming)) => Some(incoming),
+            });
+        }
+    }
+
+    fn merge_other(&mut self, other: &Self) {
+        for (slot, incoming_slot) in self.slots.iter_mut().zip(other.slots) {
+            let Some(incoming) = incoming_slot else {
+                continue;
+            };
+            *slot = Some(match (*slot, incoming) {
+                (Some(None), _) | (_, None) => None,
+                (Some(Some(a)), Some(b)) => Some(a.max(b)),
+                (None, Some(b)) => Some(b),
+            });
+        }
+    }
+
+    fn earliest_expiry(&self) -> Option<i64> {
+        self.slots.iter().filter_map(|s| (*s).flatten()).min()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ScopedAccessAccumulator {
     any_row: bool,
     all_databases: bool,
     all_databases_perms: PermSet,
+    all_databases_expiry: ActionExpirySet,
     union_perms: PermSet,
-    per_db: BTreeMap<String, (String, PermSet)>,
+    per_db: BTreeMap<String, (String, PermSet, ActionExpirySet)>,
 }
 
 impl ScopedAccessAccumulator {
-    pub(crate) fn ingest(&mut self, scope_raw: &str, p: PermSet) {
+    pub(crate) fn ingest(&mut self, scope_raw: &str, p: PermSet, expires_at: Option<i64>) {
         if !p.any() {
             return;
         }
@@ -2051,11 +2219,13 @@ impl ScopedAccessAccumulator {
         if is_all {
             self.all_databases = true;
             self.all_databases_perms.merge(p);
+            self.all_databases_expiry.merge_perm(p, expires_at);
         } else {
             for db in dbs {
                 let key = db.to_ascii_lowercase();
-                let entry = self.per_db.entry(key).or_insert_with(|| (db, PermSet::none()));
+                let entry = self.per_db.entry(key).or_insert_with(|| (db, PermSet::none(), ActionExpirySet::default()));
                 entry.1.merge(p);
+                entry.2.merge_perm(p, expires_at);
             }
         }
     }
@@ -2064,16 +2234,32 @@ impl ScopedAccessAccumulator {
         if !self.any_row || (!self.all_databases && self.per_db.is_empty()) {
             return EffectiveConnectionAccess::denied(connection_id);
         }
+        let all_databases_expires_at =
+            if self.all_databases { self.all_databases_expiry.earliest_expiry() } else { None };
+        let mut earliest_overall: Option<i64> = all_databases_expires_at;
+        let mut record_earliest = |candidate: Option<i64>| {
+            if let Some(ts) = candidate {
+                earliest_overall = Some(earliest_overall.map_or(ts, |cur| cur.min(ts)));
+            }
+        };
+
         let mut databases = Vec::new();
         let mut database_perms = Vec::with_capacity(self.per_db.len());
-        for (_, (display_name, mut db_perm)) in self.per_db {
+        for (_, (display_name, mut db_perm, mut db_expiry)) in self.per_db {
             if self.all_databases {
                 db_perm.merge(self.all_databases_perms);
+                db_expiry.merge_other(&self.all_databases_expiry);
             }
             if !self.all_databases {
                 databases.push(display_name.clone());
             }
-            database_perms.push(DatabaseScopedPerm { database: display_name, perms: db_perm });
+            let db_expires_at = db_expiry.earliest_expiry();
+            record_earliest(db_expires_at);
+            database_perms.push(DatabaseScopedPerm {
+                database: display_name,
+                perms: db_perm,
+                expires_at: db_expires_at,
+            });
         }
         EffectiveConnectionAccess {
             connection_id: connection_id.to_string(),
@@ -2083,6 +2269,8 @@ impl ScopedAccessAccumulator {
             perms: self.union_perms,
             all_databases_perms: self.all_databases_perms,
             database_perms,
+            earliest_expires_at: earliest_overall,
+            all_databases_expires_at,
         }
     }
 }
@@ -2168,6 +2356,16 @@ fn table_has_column(conn: &rusqlite::Connection, table_name: &str, column_name: 
         }
     }
     Ok(false)
+}
+
+fn migrate_grants_expires_at(conn: &rusqlite::Connection) -> Result<(), String> {
+    if !table_has_column(conn, "team_connection_grants", "expires_at")? {
+        conn.execute("ALTER TABLE team_connection_grants ADD COLUMN expires_at INTEGER", [])
+            .map_err(|e| format!("Failed to migrate team_connection_grants.expires_at: {e}"))?;
+    }
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_team_grants_expires_at ON team_connection_grants(expires_at)", [])
+        .map_err(|e| format!("Failed to create idx_team_grants_expires_at: {e}"))?;
+    Ok(())
 }
 
 fn migrate_mcp_schema(conn: &rusqlite::Connection) -> Result<(), String> {

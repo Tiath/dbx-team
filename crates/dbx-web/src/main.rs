@@ -1946,9 +1946,10 @@ async fn serve() -> Result<(), String> {
     });
 
     let shutdown_wait = server_shutdown.clone();
-    let serve_future = axum::serve(listener, app).with_graceful_shutdown(async move {
-        shutdown_wait.cancelled().await;
-    });
+    let serve_future = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async move {
+            shutdown_wait.cancelled().await;
+        });
 
     // Drain in-flight HTTP/SQL requests within `shutdown_timeout_secs`.
     // Non-zero exit codes keep systemd's Restart=on-failure meaningful: a serve error or an

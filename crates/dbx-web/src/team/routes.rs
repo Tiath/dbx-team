@@ -10,7 +10,7 @@ use dbx_core::team::{
     canonical_team_db_type, current_principal, AuditCategory, AuditChainVerifyResult, AuditDecision,
     AuditFacetsResponse, AuditQueryFilter, AuditQueryPage, AuditStatus, ConnectionGrant, CreateTeamUserInput,
     EffectiveConnectionAccess, IssuedTeamMcpToken, SaveConnectionGrantInput, SaveTeamGroupInput, TeamGroup,
-    TeamMcpMode, TeamMcpTokenInfo, TeamRole, TeamSessionInfo, TeamUser, UpdateTeamUserInput,
+    TeamMcpMode, TeamMcpTokenInfo, TeamRole, TeamSessionInfo, TeamUser, TeamWatermarkSettings, UpdateTeamUserInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,10 @@ use crate::state::WebState;
 pub struct TeamMeResponse {
     pub team_mode: bool,
     pub user: Option<TeamMeUser>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watermark: Option<TeamWatermarkSettings>,
 }
 
 #[derive(Serialize)]
@@ -90,9 +94,11 @@ pub struct ListGrantsQuery {
 
 pub async fn get_me(State(state): State<Arc<WebState>>) -> Json<TeamMeResponse> {
     if !state.is_team_mode() {
-        return Json(TeamMeResponse { team_mode: false, user: None });
+        return Json(TeamMeResponse { team_mode: false, user: None, client_ip: None, watermark: None });
     }
-    let user = current_principal().map(|p| {
+    let principal_opt = current_principal();
+    let client_ip = principal_opt.as_ref().and_then(|p| p.client_ip.clone());
+    let user = principal_opt.map(|p| {
         let (mcp_mode, effective_mcp_mode) = state
             .app
             .team_runtime()
@@ -111,7 +117,8 @@ pub async fn get_me(State(state): State<Arc<WebState>>) -> Json<TeamMeResponse> 
             effective_mcp_mode,
         }
     });
-    Json(TeamMeResponse { team_mode: true, user })
+    let watermark = if user.is_some() { state.app.storage.load_team_watermark_settings().await.ok() } else { None };
+    Json(TeamMeResponse { team_mode: true, user, client_ip, watermark })
 }
 
 pub async fn get_my_grants(
@@ -440,13 +447,14 @@ pub async fn upsert_grant(
     let actor = team.require_principal().map_err(AppError::unauthorized)?;
     let grant = team.iam.upsert_grant(input, &actor.username).map_err(AppError::bad_request)?;
     let scope_desc = if grant.all_databases { "*".to_string() } else { grant.databases.join(",") };
+    let expiry_desc = grant.expires_at.map_or_else(|| "permanent".to_string(), |ts| format!("expires_at={ts}"));
     team.audit
         .record_management_event(
             &actor,
             AuditCategory::Management,
             "IAM:UPSERT_GRANT",
             &format!(
-                "Granted connection='{}' dbs='{}' to {}:{} (query={}, dml={}, ddl={}, export={}, admin={})",
+                "Granted connection='{}' dbs='{}' to {}:{} (query={}, dml={}, ddl={}, export={}, admin={}, {})",
                 grant.connection_id,
                 scope_desc,
                 grant.subject_type.as_str(),
@@ -455,7 +463,8 @@ pub async fn upsert_grant(
                 grant.perms.can_dml,
                 grant.perms.can_ddl,
                 grant.perms.can_export,
-                grant.perms.can_admin
+                grant.perms.can_admin,
+                expiry_desc
             ),
             AuditDecision::Allowed,
             AuditStatus::Ok,
@@ -463,6 +472,61 @@ pub async fn upsert_grant(
         )
         .map_err(AppError::internal)?;
     Ok(Json(grant))
+}
+
+pub async fn delete_expired_grants(State(state): State<Arc<WebState>>) -> Result<Json<serde_json::Value>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    let removed_count = team.iam.delete_expired_grants().map_err(AppError::internal)?;
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Management,
+            "IAM:CLEANUP_EXPIRED_GRANTS",
+            &format!("Cleaned up {removed_count} expired connection grants"),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(serde_json::json!({ "ok": true, "removedCount": removed_count })))
+}
+
+pub async fn get_watermark_settings(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<TeamWatermarkSettings>, AppError> {
+    if !state.is_team_mode() {
+        return Err(AppError::bad_request("Team mode is not enabled"));
+    }
+    let settings = state.app.storage.load_team_watermark_settings().await.map_err(AppError::from)?;
+    Ok(Json(settings))
+}
+
+pub async fn update_watermark_settings(
+    State(state): State<Arc<WebState>>,
+    Json(input): Json<TeamWatermarkSettings>,
+) -> Result<Json<TeamWatermarkSettings>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    if !actor.role.is_admin() {
+        return Err(AppError::forbidden("Administrator role required"));
+    }
+    let saved = state.app.storage.save_team_watermark_settings(&input).await.map_err(AppError::from)?;
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Management,
+            "IAM:UPDATE_WATERMARK",
+            &format!(
+                "Updated screen watermark policy (enabled={}, show_ip={}, show_time={}, density={}, custom_text='{}')",
+                saved.enabled, saved.show_ip, saved.show_time, saved.density, saved.custom_text
+            ),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(saved))
 }
 
 pub async fn delete_grant(
