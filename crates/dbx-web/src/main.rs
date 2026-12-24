@@ -501,8 +501,7 @@ fn mount_static_assets(mut app: Router, public_base_path: &str, source: Option<S
         Some(StaticSource::Dir(static_dir)) => {
             use tower_http::services::ServeFile;
             let index_service = axum::routing::get_service(ServeFile::new(static_dir.join("index.html")))
-                .layer(middleware::from_fn(directory_static_cache_policy))
-                .layer(CompressionLayer::new().compress_when(web_compression_predicate()));
+                .layer(middleware::from_fn(directory_static_cache_policy));
             app = app.route(&format!("{public_base_path}/"), index_service);
         }
         #[cfg(feature = "embed-static")]
