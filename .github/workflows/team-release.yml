@@ -11,7 +11,7 @@
 #    Otherwise native amd64 (ubuntu-24.04) and arm64 (ubuntu-24.04-arm) runners compile a
 #    version-agnostic binary (no embed-static, no baked version, glibc floor pinned via cargo-zigbuild),
 #    backed by a cross-tag GHCR dependency cache, and publish it for reuse by later releases.
-# 3. The frontend ships as plain files with pre-compressed `*.gz` siblings (served by ServeDir), and the
+# 3. The frontend ships once as plain files (gzip-encoded on the fly by dbx-web), and the
 #    release version is injected at runtime (container ENV, standalone launcher, `VERSION` file).
 # 4. Publishes the multi-arch OCI image (GHCR BuildKit registry cache), standalone tarballs, version-pinned
 #    docker-compose manifests, Helm chart and SHA256SUMS to GitHub Releases.
@@ -274,16 +274,12 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm --filter dbx... install --frozen-lockfile
 
-      - name: Build production frontend dist with pre-compressed gzip siblings
+      - name: Build production frontend dist
         run: |
           set -euo pipefail
           pnpm build
           find dist -type f -name '*.map' -delete
-          # Keep originals: ServeDir serves `*.gz` to gzip-capable clients and the original otherwise.
-          find dist -type f \( \
-            -name '*.js' -o -name '*.mjs' -o -name '*.css' -o -name '*.svg' -o -name '*.json' \
-            -o -name '*.html' -o -name '*.txt' -o -name '*.md' -o -name '*.wasm' \
-          \) -size +1024c -print0 | xargs -0 -r -n 16 -P 4 gzip -9 -n -k
+          # Ship each asset once: dbx-web gzip-encodes static responses on the fly (see mount_static_assets).
           du -sh dist
 
       - name: Upload production frontend dist

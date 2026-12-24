@@ -38,7 +38,7 @@ RUN ln -sf /opt/jre/bin/java /usr/bin/java
 
 # Place dbx-web before frontend static assets so frontend-only updates reuse the binary layer too.
 # Release binaries are version-agnostic and built without `embed-static`: the frontend ships as
-# plain files (with pre-compressed `*.gz` siblings) and the version is injected via ENV below,
+# plain files (shipped once, gzip-encoded on the fly by dbx-web) and the version is injected via ENV below,
 # so a frontend-only release reuses an already-verified binary without recompiling Rust.
 COPY --chmod=0755 artifacts/${TARGETARCH}/dbx-web /usr/local/bin/dbx-web
 COPY artifacts/dist/ /app/static/

@@ -474,13 +474,14 @@ fn mount_static_assets(mut app: Router, public_base_path: &str, source: Option<S
         Some(StaticSource::Dir(static_dir)) => {
             use tower_http::services::{ServeDir, ServeFile};
             let index_path = static_dir.join("index.html");
-            // Release bundles ship `*.gz` siblings next to each asset. This
-            // fallback is mounted outside the API CompressionLayer, so serve
-            // the pre-compressed variants directly when the client accepts gzip.
-            let serve_dir =
-                ServeDir::new(static_dir).precompressed_gzip().not_found_service(ServeFile::new(index_path));
-            let static_router =
-                Router::new().fallback_service(serve_dir).layer(middleware::from_fn(directory_static_cache_policy));
+            // The static fallback is mounted after the API CompressionLayer, so it gets its own: the
+            // frontend ships once (no `*.gz` duplicates) and is gzip-encoded on the fly. tower-http
+            // leaves range responses and already-encoded bodies untouched.
+            let serve_dir = ServeDir::new(static_dir).not_found_service(ServeFile::new(index_path));
+            let static_router = Router::new()
+                .fallback_service(serve_dir)
+                .layer(middleware::from_fn(directory_static_cache_policy))
+                .layer(CompressionLayer::new().compress_when(web_compression_predicate()));
             app = app.fallback_service(static_router);
         }
         #[cfg(feature = "embed-static")]
@@ -500,7 +501,8 @@ fn mount_static_assets(mut app: Router, public_base_path: &str, source: Option<S
         Some(StaticSource::Dir(static_dir)) => {
             use tower_http::services::ServeFile;
             let index_service = axum::routing::get_service(ServeFile::new(static_dir.join("index.html")))
-                .layer(middleware::from_fn(directory_static_cache_policy));
+                .layer(middleware::from_fn(directory_static_cache_policy))
+                .layer(CompressionLayer::new().compress_when(web_compression_predicate()));
             app = app.route(&format!("{public_base_path}/"), index_service);
         }
         #[cfg(feature = "embed-static")]
