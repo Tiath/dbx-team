@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // Copyright 2026 Tiath — DBX Team Edition
 // SPDX-License-Identifier: Apache-2.0
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch, type CSSProperties } from "vue";
 import type { AuthenticatedTeamUser, TeamWatermarkSettings } from "@/lib/startup/startupAuthentication";
 
 const props = defineProps<{
@@ -149,7 +149,7 @@ function buildBrickWatermarkTile(lines: string[], dark: boolean, density: TeamWa
 
 const currentTile = computed(() => buildBrickWatermarkTile(watermarkLines.value, isDarkTheme.value, props.settings.density, viewportMobile.value, deviceDpr.value));
 
-const previewInlineStyle = computed<Record<string, string>>(() => {
+const previewInlineStyle = computed<CSSProperties>(() => {
   const { dataUrl, cellW, cellH } = currentTile.value;
   if (!dataUrl) return {};
   return {
