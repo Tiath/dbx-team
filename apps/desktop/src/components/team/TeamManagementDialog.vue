@@ -3585,7 +3585,11 @@ async function handleChangeOwnPassword() {
                     <span>{{ isZh ? "全局防截屏溯源明水印" : "Anti-Screenshot Screen Watermark" }}</span>
                   </div>
                   <p class="text-xs text-muted-foreground leading-relaxed">
-                    {{ isZh ? "开启后，在所有已登录成员的 SQL 工作台、查询结果集与弹窗之上叠加防篡改身份明水印（内置 MutationObserver 抵抗浏览器 DevTools 节点删除与样式隐藏），降低拍照与截屏外泄风险。" : "Overlays a tamper-resistant identity watermark across editors, result grids, and dialogs for all signed-in team members." }}
+                    {{
+                      isZh
+                        ? "开启后，在所有已登录成员的 SQL 工作台、查询结果集与弹窗之上叠加防篡改身份明水印（内置 MutationObserver 抵抗浏览器 DevTools 节点删除与样式隐藏），降低拍照与截屏外泄风险。"
+                        : "Overlays a tamper-resistant identity watermark across editors, result grids, and dialogs for all signed-in team members."
+                    }}
                   </p>
                 </div>
                 <Switch id="team-watermark-enabled" v-model="watermarkDraft.enabled" />
