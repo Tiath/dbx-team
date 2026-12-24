@@ -69,10 +69,9 @@ env:
   RELEASE_GLIBC: "2.31"
   RELEASE_CARGO_FEATURES: "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher"
   CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_RELEASE_LTO: "off"
-  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-  CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"
-  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  # No CARGO_PROFILE_RELEASE_* overrides: release binaries use Cargo.toml [profile.release]
+  # (lto = "thin", codegen-units = 1, opt-level = "z", strip, panic = "abort") to stay small.
+  # Backend-changing releases pay ~15 extra minutes for this; frontend/version-only releases reuse binaries.
   RUSTFLAGS: "-C debuginfo=0"
 
 jobs:
@@ -333,7 +332,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.bin_hit != 'true'
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 50
+    timeout-minutes: 75
     strategy:
       fail-fast: true
       matrix:
@@ -358,8 +357,16 @@ jobs:
       - name: Configure swapfile & native build toolchain
         run: |
           set -euo pipefail
+          # The ThinLTO + codegen-units=1 link of dbx-web is memory hungry: free unused preinstalled SDKs in the
+          # background and give the runner a 12G swapfile when the disk allows it (8G otherwise).
+          sudo nohup rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL >/dev/null 2>&1 &
+          avail_gb="$(df --output=avail -BG / | tail -1 | tr -dc '0-9')"
+          swap_gb=8
+          if [[ "$avail_gb" -ge 32 ]]; then
+            swap_gb=12
+          fi
           sudo rm -f /swapfile-release
-          if sudo fallocate -l 8G /swapfile-release; then
+          if sudo fallocate -l "${swap_gb}G" /swapfile-release; then
             sudo chmod 600 /swapfile-release
             sudo mkswap /swapfile-release >/dev/null
             sudo swapon /swapfile-release
