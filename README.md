@@ -95,39 +95,49 @@ Upstream DBX provides a fast, modern workbench supporting 100+ databases. **DBX 
 
 ## Interface Tour
 
-### 1. Separation-of-Duties User Directory & Per-Database 5-Action RBAC Matrix
+### 1. Separation-of-Duties Directory, 5-Action RBAC Matrix & Temporary JIT Grants
 
-Manage `admin`, `auditor`, and `member` accounts alongside user/group MCP tiers on the left, while toggling differentiated **per-database × 5-action (`Query` / `DML` / `DDL` / `Export` / `Admin`)** permissions across multi-engine connections on the right:
-
-<p align="center">
-  <img src="docs/screenshots/02-user-db-matrix.en.png" alt="Master-detail user directory and per-database 5-action permission matrix" width="100%" />
-</p>
-
-### 2. Member SQL Workbench & Real-Time Gateway Interception
-
-When signed in as a `member`, host-level administration entry points (New Connection, Driver Store, Plugin Center, Backups, Tunnels) are automatically hidden; members work strictly within authorized databases while unauthorized `DELETE` / `DROP` statements are **blocked fail-closed at the gateway** and recorded to the SHA-256 audit chain:
+Manage `admin`, `auditor`, and `member` accounts alongside user/group MCP tiers on the left, while toggling differentiated **per-database × 5-action (`Query` / `DML` / `DDL` / `Export` / `Admin`)** switches and **time-bounded JIT deadlines (`Permanent` / `1h` / `4h` / `24h` / `7d` / `Custom`)** on the right:
 
 <p align="center">
-  <img src="docs/screenshots/03-member-workbench.en.png" alt="Member SQL workbench with converged toolbar and real-time audit gateway interception" width="100%" />
+  <img src="docs/screenshots/02-user-db-matrix.en.png" alt="Master-detail user directory, per-database 5-action permission matrix, and expiring JIT grants" width="100%" />
 </p>
 
-### 3. Modern Data Grid, Global Authorization Ledger & Active Session Control
+### 2. Member SQL Workbench, Anti-Screenshot Watermark & Real-Time Gateway Interception
+
+When signed in as a `member`, host-level administration entry points (New Connection, Driver Store, Plugin Center, Backups, Tunnels) are automatically hidden and a subtle **tamper-resistant brick-wall identity watermark** protects the viewport; unauthorized `DELETE` / `DROP` statements are **blocked fail-closed at the gateway** and recorded to the SHA-256 audit chain:
+
+<p align="center">
+  <img src="docs/screenshots/03-member-workbench.en.png" alt="Member SQL workbench with subtle screen watermark, converged toolbar, and real-time audit gateway interception" width="100%" />
+</p>
+
+### 3. Dual-Space SQL Library, JIT Renewal, Watermark Policy & Personal MCP Setup
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/03b-member-workbench-grid.en.png" alt="Multi-table join query and modern result data grid" width="100%" /><br />
-      <sub><b>Modern SQL Editor &amp; Data Grid</b> · Retains upstream DBX query ergonomics</sub>
+      <img src="docs/screenshots/03b-member-workbench-grid.en.png" alt="Modern data grid and dual-space personal/team SQL library" width="100%" /><br />
+      <sub><b>Data Grid &amp; Dual-Space SQL Library</b> · Private <i>My SQL</i> + RBAC-filtered <i>Team Shared</i> scripts</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/04-global-grants.en.png" alt="Cross-engine global authorization ledger across users and groups" width="100%" /><br />
-      <sub><b>Global Grants Registry</b> · Cross-engine User &amp; Group permission ledger</sub>
+      <img src="docs/screenshots/04-global-grants.en.png" alt="Global grants registry with JIT countdowns and one-click renewal" width="100%" /><br />
+      <sub><b>Global Grants &amp; JIT Renewal</b> · Live countdowns, <code>+2h</code> / <code>+24h</code> extension &amp; expired cleanup</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/06-security-watermark.en.png" alt="Anti-screenshot screen watermark policy and live brick-wall preview" width="100%" /><br />
+      <sub><b>Screen Watermark Policy</b> · Custom warning presets, density tiers &amp; live brick-wall preview</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/07-profile-mcp.en.png" alt="Personal effective DB authorizations and one-click MCP client setup" width="100%" /><br />
+      <sub><b>My Access &amp; Personal MCP Tokens</b> · Scoped validity view &amp; one-click Claude Code / Cursor config</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <img src="docs/screenshots/04b-active-sessions.en.png" alt="Active team sessions inspection and instant revocation" width="100%" /><br />
-      <sub><b>Active Session Control</b> · Live client inspection &amp; one-click session revocation</sub>
+      <sub><b>Active Session Control</b> · Live client IP inspection &amp; one-click session revocation</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/05-login.en.png" alt="DBX Team multi-tenant login page" width="100%" /><br />

@@ -94,39 +94,49 @@
 
 ## 核心界面一览
 
-### 1. 三权分立账号体系与数据库级 5 动作授权矩阵
+### 1. 三权分立账号体系、库级 5 动作矩阵与临时时效授权（JIT）
 
-左侧目录直观划分 `admin`（管理员）、`auditor`（独立审计员）与 `member`（普通成员）角色及个人/组 MCP 接入档位；右侧按连接展开**单库粒度 × 5 类操作行为（`查询 query` / `变更 dml` / `结构 ddl` / `导出 export` / `运维 admin`）**差异化授权开关：
-
-<p align="center">
-  <img src="docs/screenshots/02-user-db-matrix.zh-CN.png" alt="主从式用户管理与数据库级 5 动作开关矩阵" width="100%" />
-</p>
-
-### 2. 普通成员 SQL 工作台与网关实时越权拦截
-
-`member` 视角登录时，顶部工具栏自动收敛新建连接、驱动管理、插件中心、备份隧道等高危主机运维入口；仅展示被授权连接与数据库，任何超出库级动作许可的 `DELETE` / `DROP` 请求均在统一执行审计网关层**实时阻断（Fail-Closed）**并写入防篡改审计链：
+左侧目录直观划分 `admin`（管理员）、`auditor`（独立审计员）与 `member`（普通成员）角色及个人/组 MCP 接入档位；右侧按连接展开**单库粒度 × 5 类操作行为（`查询 query` / `变更 dml` / `结构 ddl` / `导出 export` / `运维 admin`）**差异化开关，并支持按库配置**长期有效或限时自动回收（`1h` / `4h` / `24h` / `7d` / 自定义截止时间）**：
 
 <p align="center">
-  <img src="docs/screenshots/03-member-workbench.zh-CN.png" alt="普通成员视角 SQL 工作台与越权操作实时拦截" width="100%" />
+  <img src="docs/screenshots/02-user-db-matrix.zh-CN.png" alt="主从式用户管理、库级 5 动作开关矩阵与 JIT 临时时效授权" width="100%" />
 </p>
 
-### 3. 现代化数据网格、全局授权台账与会话管控
+### 2. 普通成员 SQL 工作台、防截屏明水印与网关实时越权拦截
+
+`member` 视角登录时，顶部工具栏自动收敛新建连接、驱动管理、插件中心、备份隧道等高危主机运维入口，全屏叠加低干扰**防篡改双行砖墙溯源明水印**；任何超出库级动作许可的 `DELETE` / `DROP` 请求均在统一执行审计网关层**实时阻断（Fail-Closed）**并写入防篡改审计链：
+
+<p align="center">
+  <img src="docs/screenshots/03-member-workbench.zh-CN.png" alt="普通成员视角 SQL 工作台、防截屏明水印与越权操作实时拦截" width="100%" />
+</p>
+
+### 3. 双空间 SQL 库、全局限时续期、水印策略与个人 MCP 接入
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/03b-member-workbench-grid.zh-CN.png" alt="多表联查与现代化结果集数据网格" width="100%" /><br />
-      <sub><b>多表联查与现代化数据网格</b> · 完整继承上游 DBX 流畅 SQL 体验</sub>
+      <img src="docs/screenshots/03b-member-workbench-grid.zh-CN.png" alt="多表联查数据网格与个人/团队双空间 SQL 脚本库" width="100%" /><br />
+      <sub><b>数据网格与双空间 SQL 库</b> · 「我的 SQL + 团队共享（按权限过滤）」协同</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/04-global-grants.zh-CN.png" alt="跨用户组与多引擎的全局授权台账" width="100%" /><br />
-      <sub><b>全局数据库与操作授权台账</b> · 用户 / 分组 × 多引擎权限一屏检索</sub>
+      <img src="docs/screenshots/04-global-grants.zh-CN.png" alt="全局授权台账、倒计时状态与一键续期清理" width="100%" /><br />
+      <sub><b>全局授权台账与限时续期</b> · 倒计时巡检、<code>+2h</code> / <code>+24h</code> 续期与到期清理</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/06-security-watermark.zh-CN.png" alt="全局防截屏溯源明水印策略配置与实时砖墙预览" width="100%" /><br />
+      <sub><b>防截屏溯源明水印策略</b> · 自定义警示文案、浓度档位与实时砖墙预览</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/07-profile-mcp.zh-CN.png" alt="个人有效数据库授权与专属 MCP Token 客户端一键配置" width="100%" /><br />
+      <sub><b>个人有效权限与 MCP 接入</b> · 限时授权倒计时与 Claude Code / Cursor 一键配置</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <img src="docs/screenshots/04b-active-sessions.zh-CN.png" alt="在线会话实时巡检与管理员强制下线" width="100%" /><br />
-      <sub><b>在线会话实时管控</b> · 客户端来源巡检与管理员一键强制下线</sub>
+      <sub><b>在线会话实时管控</b> · 客户端来源 IP 巡检与管理员一键强制下线</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/05-login.zh-CN.png" alt="DBX Team 多租户内置账号登录页" width="100%" /><br />
