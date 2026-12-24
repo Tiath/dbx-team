@@ -1,4 +1,5 @@
 <script setup lang="ts">
+// Modified by Tiath for DBX Team Edition
 import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { ChevronDown, CloudDownload, ExternalLink, Loader2, RefreshCw, Tag } from "@lucide/vue";
@@ -7,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { currentLocale } from "@/i18n";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
+import { useSettingsStore } from "@/stores/settingsStore";
 import { formatAiInlineMarkdownFragment, handleAiMarkdownLinkClick } from "@/lib/ai/aiMarkdown";
 import {
   changelogLangFromLocale,
@@ -26,6 +28,7 @@ import {
 const PAGE_SIZE = 5;
 
 const { t, locale } = useI18n();
+const settingsStore = useSettingsStore();
 
 withDefaults(
   defineProps<{
@@ -53,6 +56,14 @@ const loadedLang = ref<ChangelogLang | null>(null);
 const loadRequest = createLatestRequestGuard();
 
 const changelogLang = computed(() => changelogLangFromLocale(locale.value || currentLocale()));
+const isTeamMode = computed(() => settingsStore.isTeamMode);
+const changelogExternalUrl = computed(() => changelogWebsiteUrl(changelogLang.value, isTeamMode.value));
+const changelogExternalLabel = computed(() => {
+  if (!isTeamMode.value) {
+    return t("settings.changelogOpenWebsite");
+  }
+  return changelogLang.value === "cn" ? "在 GitHub 查看" : "View on GitHub";
+});
 const visibleReleases = computed(() => entries.value.slice(0, visibleCount.value));
 const hasMore = computed(() => visibleCount.value < entries.value.length);
 const latestTag = computed(() => entries.value[0]?.tag ?? "");
@@ -219,9 +230,9 @@ watch(changelogLang, (lang) => {
           <CloudDownload v-else class="mr-1 h-3.5 w-3.5" />
           {{ t("updates.check") }}
         </Button>
-        <Button type="button" variant="outline" size="sm" :disabled="loading" @click="openExternalUrl(changelogWebsiteUrl(changelogLang))">
+        <Button type="button" variant="outline" size="sm" :disabled="loading" @click="openExternalUrl(changelogExternalUrl)">
           <ExternalLink class="mr-1 h-3.5 w-3.5" />
-          {{ t("settings.changelogOpenWebsite") }}
+          {{ changelogExternalLabel }}
         </Button>
         <Button type="button" variant="outline" size="sm" :disabled="loading" :title="t('settings.changelogRetry')" :aria-label="t('settings.changelogRetry')" @click="load(true)">
           <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin" />
@@ -239,9 +250,9 @@ watch(changelogLang, (lang) => {
       <p class="text-sm text-destructive">{{ t("settings.changelogLoadFailed") }}</p>
       <div class="flex flex-wrap gap-2">
         <Button type="button" variant="outline" size="sm" @click="load(true)">{{ t("settings.changelogRetry") }}</Button>
-        <Button type="button" variant="outline" size="sm" @click="openExternalUrl(changelogWebsiteUrl(changelogLang))">
+        <Button type="button" variant="outline" size="sm" @click="openExternalUrl(changelogExternalUrl)">
           <ExternalLink class="mr-1 h-3.5 w-3.5" />
-          {{ t("settings.changelogOpenWebsite") }}
+          {{ changelogExternalLabel }}
         </Button>
       </div>
     </div>
@@ -292,7 +303,7 @@ watch(changelogLang, (lang) => {
             </Button>
           </div>
 
-          <Button type="button" variant="ghost" size="sm" class="mt-3 h-7 px-2 text-xs" @click.stop="openExternalUrl(changelogReleaseUrl(release.tag))">
+          <Button type="button" variant="ghost" size="sm" class="mt-3 h-7 px-2 text-xs" @click.stop="openExternalUrl(changelogReleaseUrl(release.tag, isTeamMode))">
             <ExternalLink class="mr-1 h-3 w-3" />
             {{ t("settings.changelogOpenGitHub") }}
           </Button>

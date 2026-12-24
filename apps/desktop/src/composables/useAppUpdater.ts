@@ -206,9 +206,9 @@ export function resolveUpdateReleaseUrl(info: api.UpdateInfo | null, source: unk
  * 按版本 tag 解析“下载页”地址：CNB 源指向 CNB 的 release 页，其余指向 GitHub release 页。
  * 用于历史版本回退：只做跳转，不在应用内下载/安装旧版本。
  */
-export function resolveReleaseTagUrl(tag: string, source: unknown): string {
+export function resolveReleaseTagUrl(tag: string, source: unknown, teamMode = false): string {
   const normalizedTag = tagVersion(tag);
-  if (/-team\./i.test(normalizedTag)) {
+  if (teamMode || /-team\./i.test(normalizedTag)) {
     return `${TEAM_EDITION_RELEASES_BASE}/tag/${encodeURIComponent(normalizedTag)}`;
   }
   if (normalizeUpdateDownloadSource(source) === "cnb") {

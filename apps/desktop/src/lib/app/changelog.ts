@@ -76,13 +76,19 @@ export function changelogLangFromLocale(locale: string): ChangelogLang {
   return locale === "zh-CN" || locale === "zh-TW" ? "cn" : "en";
 }
 
-export function changelogWebsiteUrl(lang: ChangelogLang): string {
+const TEAM_EDITION_CHANGELOG_URL = "https://github.com/Tiath/dbx-team/blob/main/CHANGELOG.md";
+const TEAM_EDITION_RELEASES_TAG_BASE = "https://github.com/Tiath/dbx-team/releases/tag";
+
+export function changelogWebsiteUrl(lang: ChangelogLang, teamMode = false): string {
+  if (teamMode) {
+    return TEAM_EDITION_CHANGELOG_URL;
+  }
   return `https://dbxio.com/${lang}/changelog`;
 }
 
-export function changelogReleaseUrl(tag: string): string {
-  if (/-team\./i.test(tag)) {
-    return `https://github.com/Tiath/dbx-team/releases/tag/${encodeURIComponent(tag)}`;
+export function changelogReleaseUrl(tag: string, teamMode = false): string {
+  if (teamMode || /-team\./i.test(tag)) {
+    return `${TEAM_EDITION_RELEASES_TAG_BASE}/${encodeURIComponent(tag)}`;
   }
   return `https://github.com/t8y2/dbx/releases/tag/${encodeURIComponent(tag)}`;
 }

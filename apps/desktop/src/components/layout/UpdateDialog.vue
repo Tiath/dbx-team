@@ -1,4 +1,5 @@
 <script setup lang="ts">
+// Modified by Tiath for DBX Team Edition
 import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { AlertTriangle, CheckCircle2, ChevronDown, Download, Loader2, RefreshCw, X } from "@lucide/vue";
@@ -15,6 +16,7 @@ import { isUpdatePreviewMockEnabled } from "@/lib/updates/updatePreviewMock";
 import { canDownloadAndInstallUpdate, deriveAppUpdateStatus, isNewerRemoteVersion, resolveReleaseTagUrl } from "@/composables/useAppUpdater";
 import type { ComponentUpdateCategory } from "@/composables/useComponentUpdates";
 import { currentLocale } from "@/i18n";
+import { useSettingsStore } from "@/stores/settingsStore";
 import { displayAppVersion } from "@/lib/app/promotedBuild";
 import { changelogLangFromLocale, createLatestRequestGuard, fetchChangelogIndex, type ChangelogReleaseSummary } from "@/lib/app/changelog";
 import DriverInstallProgressCircle from "@/components/config/DriverInstallProgressCircle.vue";
@@ -91,6 +93,7 @@ const emit = defineEmits<{
 }>();
 
 const { t, locale } = useI18n();
+const settingsStore = useSettingsStore();
 const isDesktop = isTauriRuntime() || isUpdatePreviewMockEnabled();
 const selectedTab = ref<UpdateTab>("app");
 const renderedNotes = ref("");
@@ -327,7 +330,7 @@ function formatOlderReleaseDate(dateStr: string) {
 
 // 回退只提供跳转：旧版本安装包由用户自行下载安装，应用不做静默降级
 function openOlderReleasePage(tag: string) {
-  openExternalUrl(resolveReleaseTagUrl(tag, props.updateDownloadSource));
+  openExternalUrl(resolveReleaseTagUrl(tag, props.updateDownloadSource, settingsStore.isTeamMode));
 }
 
 watch(
