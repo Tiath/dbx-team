@@ -45,6 +45,7 @@ impl PgTeamIamStore {
                          created_at BIGINT NOT NULL,
                          updated_at BIGINT NOT NULL
                      );
+                     ALTER TABLE team_users ADD COLUMN IF NOT EXISTS mcp_mode TEXT NOT NULL DEFAULT 'disabled';
                      CREATE UNIQUE INDEX IF NOT EXISTS idx_team_users_username_lower
                          ON team_users (LOWER(username));
 
@@ -57,6 +58,7 @@ impl PgTeamIamStore {
                          created_at BIGINT NOT NULL,
                          updated_at BIGINT NOT NULL
                      );
+                     ALTER TABLE team_groups ADD COLUMN IF NOT EXISTS mcp_mode TEXT NOT NULL DEFAULT 'disabled';
                      CREATE UNIQUE INDEX IF NOT EXISTS idx_team_groups_name_lower
                          ON team_groups (LOWER(name));
 

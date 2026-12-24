@@ -1363,7 +1363,8 @@ const SCHEMA_STATEMENTS: &[&str] = &[
     )",
     "CREATE INDEX IF NOT EXISTS idx_task_runs_created ON task_runs(created_at DESC, run_id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_task_runs_type_status_created ON task_runs(task_type, status, created_at DESC, run_id DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_task_runs_actor_created ON task_runs(actor_user_id, created_at DESC, run_id DESC)",
+    // `idx_task_runs_actor_created` is created in `ensure_task_runs_columns_sync`
+    // after migrating `actor_user_id` onto pre-existing `task_runs` tables.
     "CREATE TABLE IF NOT EXISTS transfer_run_details (
         run_id TEXT PRIMARY KEY NOT NULL,
         content TEXT NOT NULL,
@@ -1426,7 +1427,8 @@ const SCHEMA_STATEMENTS: &[&str] = &[
         created_at TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL DEFAULT ''
     )",
-    "CREATE INDEX IF NOT EXISTS idx_ai_conversations_owner_updated ON ai_conversations(owner_user_id, pinned DESC, updated_at DESC)",
+    // `idx_ai_conversations_owner_updated` is created in `ensure_ai_conversations_columns_sync`
+    // after migrating `owner_user_id` and `pinned` onto pre-existing `ai_conversations` tables.
     "CREATE TABLE IF NOT EXISTS ai_runs (
         run_id TEXT PRIMARY KEY,
         conversation_id TEXT NOT NULL,

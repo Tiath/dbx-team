@@ -1491,3 +1491,145 @@ async fn temporary_expiring_grants_enforce_instant_cutoff_union_algebra_and_clea
     assert_eq!(removed, 2);
     assert_eq!(store.list_grants(None).unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn legacy_sqlite_databases_upgrade_cleanly_with_deferred_indexes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("dbx.db");
+
+    // Seed a pre-v0.6.84-team.5 `dbx.db` where `task_runs`, `ai_conversations`,
+    // `saved_sql_folders`, and `saved_sql_files` already exist WITHOUT the newly
+    // added `actor_user_id`, `actor_username`, `owner_user_id`, or `pinned` columns.
+    {
+        let raw = rusqlite::Connection::open(&db_path).expect("seed legacy dbx.db");
+        raw.execute_batch(
+            "CREATE TABLE task_runs (
+                run_id TEXT PRIMARY KEY NOT NULL,
+                task_type TEXT NOT NULL,
+                lifecycle_owner TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                owner_instance_id TEXT NOT NULL,
+                error_code TEXT,
+                safe_error_summary TEXT,
+                history_complete INTEGER NOT NULL DEFAULT 0,
+                source_connection_id TEXT NOT NULL,
+                source_database_type TEXT NOT NULL,
+                source_database TEXT NOT NULL,
+                source_schema TEXT NOT NULL,
+                source_catalog TEXT,
+                target_connection_id TEXT NOT NULL,
+                target_database_type TEXT NOT NULL,
+                target_database TEXT NOT NULL,
+                target_schema TEXT NOT NULL,
+                target_catalog TEXT
+            );
+            INSERT INTO task_runs (
+                run_id, task_type, lifecycle_owner, status, created_at, started_at,
+                owner_instance_id, history_complete,
+                source_connection_id, source_database_type, source_database, source_schema,
+                target_connection_id, target_database_type, target_database, target_schema
+            ) VALUES (
+                'run-legacy-1', 'transfer', 'app', 'succeeded', '2026-12-21T00:00:00Z', '2026-12-21T00:00:00Z',
+                'inst-1', 1,
+                'conn-a', 'mysql', 'app', '',
+                'conn-b', 'postgres', 'analytics', 'public'
+            );
+
+            CREATE TABLE ai_conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                connection_name TEXT NOT NULL DEFAULT '',
+                database TEXT NOT NULL DEFAULT '',
+                messages_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO ai_conversations (id, title, connection_name, database, messages_json, created_at, updated_at)
+            VALUES ('conv-legacy-1', 'Legacy Chat', 'Prod StarRocks', 'analytics', '[]', '2026-12-21T00:00:00Z', '2026-12-21T00:00:00Z');
+
+            CREATE TABLE saved_sql_folders (
+                id TEXT PRIMARY KEY,
+                connection_id TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO saved_sql_folders (id, connection_id, name, created_at, updated_at)
+            VALUES ('folder-legacy-1', 'sr-prod', 'Reports', '2026-12-21T00:00:00Z', '2026-12-21T00:00:00Z');
+
+            CREATE TABLE saved_sql_files (
+                id TEXT PRIMARY KEY,
+                connection_id TEXT NOT NULL,
+                folder_id TEXT,
+                name TEXT NOT NULL DEFAULT '',
+                database_name TEXT NOT NULL DEFAULT '',
+                schema_name TEXT,
+                sql_text TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO saved_sql_files (id, connection_id, folder_id, name, database_name, sql_text, created_at, updated_at)
+            VALUES ('sql-legacy-1', 'sr-prod', 'folder-legacy-1', 'Daily KPI', 'analytics', 'SELECT 1;', '2026-12-21T00:00:00Z', '2026-12-21T00:00:00Z');",
+        )
+        .expect("create legacy tables");
+    }
+
+    let storage = crate::persistence::test_storage::open(&db_path)
+        .await
+        .expect("opening legacy pre-team.5 dbx.db must migrate columns before creating new indexes");
+
+    storage
+        .with_raw_sqlite_connection(|conn| {
+            let (actor_id, actor_name): (String, String) = conn
+                .query_row(
+                    "SELECT actor_user_id, actor_username FROM task_runs WHERE run_id = 'run-legacy-1'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|e| e.to_string())?;
+            assert_eq!(actor_id, "");
+            assert_eq!(actor_name, "");
+
+            let (conv_owner, conv_pinned): (String, i64) = conn
+                .query_row("SELECT owner_user_id, pinned FROM ai_conversations WHERE id = 'conv-legacy-1'", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            assert_eq!(conv_owner, "");
+            assert_eq!(conv_pinned, 0);
+
+            let folder_owner: String = conn
+                .query_row("SELECT owner_user_id FROM saved_sql_folders WHERE id = 'folder-legacy-1'", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|e| e.to_string())?;
+            assert_eq!(folder_owner, "");
+
+            let file_owner: String = conn
+                .query_row("SELECT owner_user_id FROM saved_sql_files WHERE id = 'sql-legacy-1'", [], |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(file_owner, "");
+
+            for idx_name in [
+                "idx_task_runs_actor_created",
+                "idx_ai_conversations_owner_updated",
+                "idx_saved_sql_default_owner_scope",
+                "idx_saved_sql_folders_owner",
+                "idx_saved_sql_files_owner",
+            ] {
+                let present: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(1) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                        [idx_name],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                assert_eq!(present, 1, "expected migrated index {idx_name} to exist");
+            }
+            Ok(())
+        })
+        .expect("verify upgraded dbx.db schema and preserved rows");
+}
