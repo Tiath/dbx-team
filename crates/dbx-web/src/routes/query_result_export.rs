@@ -39,7 +39,7 @@ pub async fn start_query_result_export(
     State(state): State<Arc<WebState>>,
     Json(body): Json<StartQueryResultExportRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let QueryResultExportInvocation { request: mut req, source_client_session_id } = body.request;
+    let QueryResultExportInvocation { request: mut req, source_client_session_id, xlsx_font_family } = body.request;
     if let Some(team) = state.app.team_runtime() {
         let cfg = dbx_core::team::lookup_connection_config(&state.app, &req.connection_id).await;
         team.authorize_and_record_export(
@@ -125,6 +125,7 @@ pub async fn start_query_result_export(
             },
             false,
             source_client_session_id.as_deref(),
+            xlsx_font_family.as_deref(),
         )
         .await
         .result;

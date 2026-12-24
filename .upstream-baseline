@@ -4,4 +4,4 @@
 # linking upstream's historical commit graph into `main`.
 UPSTREAM_REPO=https://github.com/t8y2/dbx.git
 UPSTREAM_BRANCH=main
-UPSTREAM_COMMIT=f72df0ab40e5005af02d31c05cd66c302857b3db
+UPSTREAM_COMMIT=d7dd07ffa8cae2cfc2402201cad3162b6c416843

@@ -2184,3 +2184,111 @@ mod scan_count_limit_tests {
         assert_eq!(state.redis_scan_count_limit_count().await, 1);
     }
 }
+
+pub async fn redis_transfer_keys_core(
+    state: &AppState,
+    connection_id: &str,
+    db: u32,
+    key_raws: &[String],
+    action: &redis_driver::RedisTransfer,
+) -> Result<Vec<redis_driver::RedisTransferResult>, String> {
+    use crate::team::{ClassifiedOperation, OperationPerm};
+    use redis_driver::{RedisTransfer, RedisTransferResult};
+
+    let first_key = key_raws.first().map(String::as_str).unwrap_or("");
+    let (audit_db, source_perm_check, classified, cmd_display) = match action {
+        RedisTransfer::Copy { target, replace } => (
+            *target,
+            Some(OperationPerm::Query),
+            ClassifiedOperation::new(OperationPerm::Dml, "REDIS:COPY"),
+            format!("COPY ({} keys) DB {db} -> {target}{}", key_raws.len(), if *replace { " REPLACE" } else { "" }),
+        ),
+        RedisTransfer::Move { target } => (
+            *target,
+            Some(OperationPerm::Dml),
+            ClassifiedOperation::new(OperationPerm::Dml, "REDIS:MOVE"),
+            format!("MOVE ({} keys) DB {db} -> {target}", key_raws.len()),
+        ),
+        RedisTransfer::Dump => {
+            (db, None, ClassifiedOperation::new(OperationPerm::Export, "REDIS:DUMP"), format!("DUMP {first_key}"))
+        }
+        RedisTransfer::Restore { payload, ttl_ms, replace } => (
+            db,
+            None,
+            ClassifiedOperation::new(OperationPerm::Dml, "REDIS:RESTORE"),
+            format!("RESTORE {first_key} {ttl_ms} (bytes={}){}", payload.len(), if *replace { " REPLACE" } else { "" }),
+        ),
+    };
+
+    if let Some(source_perm) = source_perm_check {
+        if let (Some(team), Some(principal)) = (state.team_runtime(), crate::team::current_principal()) {
+            if !principal.is_system && principal.role != crate::team::TeamRole::Admin {
+                let base_id = crate::team::base_connection_id(connection_id);
+                let access = team.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+                if !access.allows_operation(Some(&db.to_string()), source_perm) {
+                    let _ = crate::team::team_begin_redis(
+                        state,
+                        connection_id,
+                        Some(db),
+                        &cmd_display,
+                        Some(ClassifiedOperation::new(source_perm, classified.statement_type)),
+                        "redis",
+                        "user",
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+
+    audit_redis_op(
+        state,
+        connection_id,
+        Some(audit_db),
+        cmd_display,
+        Some(classified),
+        "user",
+        async {
+            action.validate(db, key_raws.len())?;
+            let keys =
+                key_raws.iter().map(|key| redis_driver::redis_key_raw_to_bytes(key)).collect::<Result<Vec<_>, _>>()?;
+            ensure_redis_pool(state, connection_id).await?;
+            let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
+            let PoolKind::Redis(redis) = &pool else {
+                return Err("Not a Redis connection".into());
+            };
+            match redis.as_ref() {
+                RedisConnection::Direct(con) => {
+                    let mut con = con.lock().await;
+                    redis_driver::select_db(&mut *con, db).await?;
+                    redis_driver::transfer_keys(&mut *con, db, &keys, action, true).await
+                }
+                RedisConnection::Cluster(cluster) => {
+                    if let RedisTransfer::Copy { target, .. } | RedisTransfer::Move { target } = action {
+                        redis_driver::ensure_cluster_database(cluster, *target).await?;
+                    }
+                    let mut results = Vec::with_capacity(keys.len());
+                    for key in &keys {
+                        let mut con = redis_driver::cluster_key_connection_in_db(cluster, key, db).await?;
+                        let single = std::slice::from_ref(key);
+                        results.extend(redis_driver::transfer_keys(&mut con, db, single, action, false).await?);
+                    }
+                    Ok(results)
+                }
+            }
+        },
+        |results| {
+            let applied = results.iter().filter(|r| matches!(r, RedisTransferResult::Applied)).count() as u64;
+            let dumped = results.iter().filter(|r| matches!(r, RedisTransferResult::Dumped { .. })).count() as u64;
+            (
+                matches!(
+                    action,
+                    RedisTransfer::Copy { .. } | RedisTransfer::Move { .. } | RedisTransfer::Restore { .. }
+                )
+                .then_some(applied),
+                matches!(action, RedisTransfer::Dump).then_some(dumped),
+            )
+        },
+    )
+    .await
+}

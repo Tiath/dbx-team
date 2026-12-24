@@ -12,7 +12,7 @@ use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{Response, Sse};
 use axum::Json;
-use dbx_core::table_export::{self, ExportStatus, TableExportProgress, TableExportRequest};
+use dbx_core::table_export::{self, ExportStatus, TableExportInvocation, TableExportProgress};
 use futures::stream::Stream;
 use serde::Deserialize;
 
@@ -24,7 +24,7 @@ use crate::state::{WebExportFile, WebState};
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartExportRequest {
-    pub request: TableExportRequest,
+    pub request: TableExportInvocation,
 }
 
 #[derive(Deserialize)]
@@ -54,7 +54,7 @@ pub async fn start_table_export(
     State(state): State<Arc<WebState>>,
     Json(body): Json<StartExportRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let mut req = body.request;
+    let TableExportInvocation { request: mut req, xlsx_font_family } = body.request;
     if let Some(team) = state.app.team_runtime() {
         let cfg = dbx_core::team::lookup_connection_config(&state.app, &req.connection_id).await;
         team.authorize_and_record_export(
@@ -111,19 +111,26 @@ pub async fn start_table_export(
         let deferred_complete: Arc<std::sync::Mutex<Option<TableExportProgress>>> =
             Arc::new(std::sync::Mutex::new(None));
         let deferred_complete_cb = deferred_complete.clone();
-        let result = table_export::export_table_data_core(&app, &req, |progress| {
-            if matches!(progress.status, ExportStatus::Cancelled) {
-                cancelled_progress.store(true, Ordering::SeqCst);
-            }
-            if defer_s3_complete && matches!(progress.status, ExportStatus::Done) {
-                if let Ok(mut slot) = deferred_complete_cb.lock() {
-                    *slot = Some(progress);
+        let result = table_export::export_table_data_with_cleanup(
+            &app,
+            &req,
+            |progress| {
+                if matches!(progress.status, ExportStatus::Cancelled) {
+                    cancelled_progress.store(true, Ordering::SeqCst);
                 }
-            } else {
-                send_table_export_progress(&tx, &progress);
-            }
-        })
-        .await;
+                if defer_s3_complete && matches!(progress.status, ExportStatus::Done) {
+                    if let Ok(mut slot) = deferred_complete_cb.lock() {
+                        *slot = Some(progress);
+                    }
+                } else {
+                    send_table_export_progress(&tx, &progress);
+                }
+            },
+            false,
+            xlsx_font_family.as_deref(),
+        )
+        .await
+        .result;
 
         if let Err(e) = result {
             let _ = tokio::fs::remove_file(&req.file_path).await;
