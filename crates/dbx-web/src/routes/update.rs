@@ -13,7 +13,15 @@ use crate::error::AppError;
 use crate::state::WebState;
 
 const DEFAULT_TEAM_UPDATE_REPO: &str = "Tiath/dbx-team";
-const DEFAULT_TEAM_REVISION: &str = "team.5.2";
+/// Fallback revision when no release version is injected at runtime.
+///
+/// Release binaries are version-agnostic: `team-release.yml` reuses a binary
+/// across tags whose backend sources are unchanged, so the release version is
+/// supplied at runtime (container `ENV DBX_TEAM_VERSION`, the standalone
+/// `dbx-team` launcher, or the `VERSION` file shipped next to `bin/`). Do not
+/// bump this per release: editing it changes the backend fingerprint and
+/// forces a full Rust recompile of every release.
+const DEFAULT_TEAM_REVISION: &str = "team";
 
 fn team_update_repo() -> String {
     std::env::var("DBX_TEAM_UPDATE_REPO")
@@ -27,19 +35,40 @@ pub fn current_app_version(team_mode: bool) -> String {
     if !team_mode {
         return env!("CARGO_PKG_VERSION").to_string();
     }
-    if let Ok(explicit) = std::env::var("DBX_TEAM_VERSION") {
-        let trimmed = explicit.trim().trim_start_matches(['v', 'V']);
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
+    if let Some(explicit) = std::env::var("DBX_TEAM_VERSION").ok().and_then(|raw| normalize_team_version(&raw)) {
+        return explicit;
     }
-    if let Some(baked) = option_env!("DBX_TEAM_VERSION") {
-        let trimmed = baked.trim().trim_start_matches(['v', 'V']);
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
+    if let Some(bundled) = bundled_team_version() {
+        return bundled;
+    }
+    if let Some(baked) = option_env!("DBX_TEAM_VERSION").and_then(normalize_team_version) {
+        return baked;
     }
     format!("{}-{DEFAULT_TEAM_REVISION}", env!("CARGO_PKG_VERSION"))
+}
+
+fn normalize_team_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Reads the `VERSION` file that standalone release archives ship next to
+/// `bin/dbx-web`, so running the binary directly still reports the release.
+fn bundled_team_version() -> Option<String> {
+    static BUNDLED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUNDLED
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let bin_dir = exe.parent()?;
+            let mut candidates = vec![bin_dir.join("VERSION")];
+            if let Some(root) = bin_dir.parent() {
+                candidates.push(root.join("VERSION"));
+            }
+            candidates
+                .into_iter()
+                .find_map(|path| std::fs::read_to_string(path).ok().and_then(|raw| normalize_team_version(&raw)))
+        })
+        .clone()
 }
 
 pub async fn get_version(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {

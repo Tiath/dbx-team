@@ -337,6 +337,15 @@ where
     )
 }
 
+/// Standalone release archives ship the frontend as `static/` next to `bin/`.
+/// Serve it when DBX_STATIC_DIR is unset so `bin/dbx-web` also works without
+/// the `dbx-team` launcher script.
+fn bundled_static_dir() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.parent()?.join("static");
+    dir.join("index.html").is_file().then_some(dir)
+}
+
 fn help_requested(args: &[String]) -> bool {
     args.iter().any(|arg| matches!(arg.as_str(), "-h" | "--help" | "/help"))
 }
@@ -465,7 +474,11 @@ fn mount_static_assets(mut app: Router, public_base_path: &str, source: Option<S
         Some(StaticSource::Dir(static_dir)) => {
             use tower_http::services::{ServeDir, ServeFile};
             let index_path = static_dir.join("index.html");
-            let serve_dir = ServeDir::new(static_dir).not_found_service(ServeFile::new(index_path));
+            // Release bundles ship `*.gz` siblings next to each asset. This
+            // fallback is mounted outside the API CompressionLayer, so serve
+            // the pre-compressed variants directly when the client accepts gzip.
+            let serve_dir =
+                ServeDir::new(static_dir).precompressed_gzip().not_found_service(ServeFile::new(index_path));
             let static_router =
                 Router::new().fallback_service(serve_dir).layer(middleware::from_fn(directory_static_cache_policy));
             app = app.fallback_service(static_router);
@@ -1806,17 +1819,18 @@ async fn serve() -> Result<(), String> {
     );
     tracing::info!("DBX Web MCP endpoint is available at /mcp when enabled");
 
-    let static_dir = std::env::var_os("DBX_STATIC_DIR").map(std::path::PathBuf::from).filter(|dir| {
-        #[cfg(feature = "embed-static")]
-        {
-            dir.join("index.html").is_file()
-        }
-        #[cfg(not(feature = "embed-static"))]
-        {
-            let _ = dir;
-            true
-        }
-    });
+    let static_dir =
+        std::env::var_os("DBX_STATIC_DIR").map(std::path::PathBuf::from).or_else(bundled_static_dir).filter(|dir| {
+            #[cfg(feature = "embed-static")]
+            {
+                dir.join("index.html").is_file()
+            }
+            #[cfg(not(feature = "embed-static"))]
+            {
+                let _ = dir;
+                true
+            }
+        });
     // DBX_STATIC_DIR always wins (frontend development); otherwise serve the
     // assets embedded into the binary when the embed-static feature is enabled.
     let static_source = {

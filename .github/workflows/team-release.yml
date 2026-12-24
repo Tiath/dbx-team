@@ -1,12 +1,23 @@
 # Copyright 2026 Tiath — DBX Team Edition
 # SPDX-License-Identifier: Apache-2.0
-# Multi-arch (--release) container & standalone Linux release workflow for Tiath/dbx-team.
+# Multi-arch container & standalone Linux release workflow for Tiath/dbx-team.
 #
-# Production release pipeline for DBX Team Edition:
-# 1. Compiles dbx-web with `--release` (ThinLTO + strip + opt-level="z") and pre-compressed `gzip -9` embedded frontend assets
-# 2. Cross-builds native linux/amd64 (x86_64) and linux/arm64 (aarch64) binaries & standalone tarballs
-# 3. Publishes multi-arch OCI container manifest to GHCR (and optional Docker Hub)
-# 4. Attaches version-pinned docker-compose.yml, Linux tarballs, and SHA256SUMS to GitHub Releases
+# Release pipeline (frontend and backend are decoupled):
+# 1. `prepare` fingerprints the backend sources (the Cargo path-dependency closure of dbx-web plus
+#    vendor/, build-script inputs, Cargo.toml/Cargo.lock and the build recipe). Release version strings,
+#    frontend, docs, Helm and Dockerfiles are NOT part of the fingerprint.
+# 2. If GHCR already holds verified binaries for that fingerprint (both arches), the Rust compile is
+#    skipped entirely: frontend-only / version-bump releases finish in a few minutes.
+#    Otherwise native amd64 (ubuntu-24.04) and arm64 (ubuntu-24.04-arm) runners compile a
+#    version-agnostic binary (no embed-static, no baked version, glibc floor pinned via cargo-zigbuild),
+#    backed by a cross-tag GHCR dependency cache, and publish it for reuse by later releases.
+# 3. The frontend ships as plain files with pre-compressed `*.gz` siblings (served by ServeDir), and the
+#    release version is injected at runtime (container ENV, standalone launcher, `VERSION` file).
+# 4. Publishes the multi-arch OCI image (GHCR BuildKit registry cache), standalone tarballs, version-pinned
+#    docker-compose manifests, Helm chart and SHA256SUMS to GitHub Releases.
+#
+# NOTE: do not bump `DEFAULT_TEAM_REVISION` in crates/dbx-web/src/routes/update.rs per release; that would
+# change the backend fingerprint and force a full recompile.
 
 name: DBX Team Release (Multi-Arch & GitHub Release)
 
@@ -18,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Semantic release tag (e.g. v0.6.84-team.5.2)"
+        description: "Semantic release tag (e.g. v0.6.84-team.5.2). Suffix -dryrun/-bench/-ci with both toggles off to verify without publishing."
         required: true
         default: "v0.6.84-team.5.2"
         type: string
@@ -32,18 +43,41 @@ on:
         required: false
         default: true
         type: boolean
+      force_rebuild:
+        description: "Ignore reusable GHCR binaries and recompile dbx-web from source"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: team-release-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
+  actions: read
   contents: write
   packages: write
 
+env:
+  # Build recipe. Every value below is part of the reusable-binary fingerprint.
+  # Bump RELEASE_BIN_RECIPE whenever the compile/strip commands in `rust-release` change.
+  RELEASE_BIN_RECIPE: "2"
+  RELEASE_RUST_TOOLCHAIN: "1.97.1"
+  RELEASE_ZIGLANG_VERSION: "0.17.1"
+  RELEASE_CARGO_ZIGBUILD_VERSION: "0.25.1"
+  # glibc floor of the standalone binaries (shipped binaries up to v0.6.84-team.5.2 required GLIBC_2.30).
+  RELEASE_GLIBC: "2.31"
+  RELEASE_CARGO_FEATURES: "duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  RUSTFLAGS: "-C debuginfo=0"
+
 jobs:
   prepare:
-    name: Resolve Release Version
+    name: Resolve Version & Reusable Binary
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -51,7 +85,16 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       push_latest: ${{ steps.meta.outputs.push_latest }}
       publish_release: ${{ steps.meta.outputs.publish_release }}
+      push_images: ${{ steps.meta.outputs.push_images }}
+      cache_repo: ${{ steps.bin.outputs.cache_repo }}
+      bin_fp: ${{ steps.bin.outputs.bin_fp }}
+      bin_hit: ${{ steps.bin.outputs.bin_hit }}
+      frontend_verified: ${{ steps.verified.outputs.frontend_verified }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 50
+
       - name: Compute release tag and version
         id: meta
         run: |
@@ -77,22 +120,146 @@ jobs:
             want_latest="false"
           fi
 
+          # Verification dispatches (-dryrun/-bench/-ci with both toggles off) build everything but publish nothing.
+          push_images="true"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "$publish_release" == "false" && "$want_latest" == "false" && "$version" =~ -(dryrun|bench|ci)(\.|$) ]]; then
+            push_images="false"
+          fi
+
           echo "tag=${raw_tag}" >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "push_latest=${want_latest}" >> "$GITHUB_OUTPUT"
           echo "publish_release=${publish_release}" >> "$GITHUB_OUTPUT"
-          echo "Resolved DBX Team Release => tag=${raw_tag}, version=${version}, push_latest=${want_latest}, publish_release=${publish_release}"
+          echo "push_images=${push_images}" >> "$GITHUB_OUTPUT"
+          echo "Resolved DBX Team Release => tag=${raw_tag}, version=${version}, push_images=${push_images}, push_latest=${want_latest}, publish_release=${publish_release}"
+
+      - name: Fingerprint backend sources & probe reusable release binaries
+        id: bin
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          bin_fp="$(python3 - <<'PY'
+          import hashlib, os, subprocess, sys, tomllib
+
+          def load(path):
+              with open(path, "rb") as f:
+                  return tomllib.load(f)
+
+          ws_deps = load("Cargo.toml").get("workspace", {}).get("dependencies", {})
+
+          def path_deps(crate_dir):
+              data = load(os.path.join(crate_dir, "Cargo.toml"))
+              tables = [data.get("dependencies", {}), data.get("build-dependencies", {})]
+              for target in data.get("target", {}).values():
+                  tables += [target.get("dependencies", {}), target.get("build-dependencies", {})]
+              for table in tables:
+                  for name, spec in table.items():
+                      if not isinstance(spec, dict):
+                          continue
+                      if spec.get("workspace") is True:
+                          ws = ws_deps.get(name)
+                          if isinstance(ws, dict) and "path" in ws:
+                              yield os.path.normpath(ws["path"])
+                      elif "path" in spec:
+                          yield os.path.normpath(os.path.join(crate_dir, spec["path"]))
+
+          # Workspace crates dbx-web links against (dev-dependencies excluded). Path deps into
+          # vendor/ are covered by hashing the whole vendor/ tree below.
+          closure, stack = set(), ["crates/dbx-web"]
+          while stack:
+              crate_dir = stack.pop()
+              if crate_dir in closure or not crate_dir.startswith("crates/"):
+                  continue
+              closure.add(crate_dir)
+              stack.extend(path_deps(crate_dir))
+
+          recipe_keys = [
+              "RELEASE_BIN_RECIPE", "RELEASE_RUST_TOOLCHAIN", "RELEASE_ZIGLANG_VERSION", "RELEASE_CARGO_ZIGBUILD_VERSION",
+              "RELEASE_GLIBC", "RELEASE_CARGO_FEATURES", "CARGO_PROFILE_RELEASE_LTO", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+              "CARGO_PROFILE_RELEASE_OPT_LEVEL", "CARGO_PROFILE_RELEASE_DEBUG", "RUSTFLAGS",
+          ]
+          digest = hashlib.sha256()
+          digest.update("|".join(f"{k}={os.environ.get(k, '')}" for k in recipe_keys).encode())
+          inputs = sorted(closure) + ["vendor", "plugins/dialects", "plugins/connection-types", ".cargo", "Cargo.toml", "Cargo.lock"]
+          for path in inputs:
+              if not os.path.exists(path):
+                  continue
+              oid = subprocess.check_output(["git", "rev-parse", f"HEAD:{path}"], text=True).strip()
+              digest.update(f"\n{path}={oid}".encode())
+              print(f"  {path} = {oid}", file=sys.stderr)
+          print(digest.hexdigest()[:20])
+          PY
+          )"
+
+          owner_lc="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          cache_repo="ghcr.io/${owner_lc}/dbx-team-ci-cache"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null
+
+          bin_hit="true"
+          if [[ "$FORCE_REBUILD" == "true" ]]; then
+            bin_hit="false"
+            echo "force_rebuild requested: ignoring reusable binaries"
+          else
+            for arch in amd64 arm64; do
+              ref="${cache_repo}:release-bin-${bin_fp}-${arch}"
+              if docker manifest inspect "$ref" >/dev/null 2>&1; then
+                echo "Reusable binary found: ${ref}"
+              else
+                echo "No reusable binary: ${ref}"
+                bin_hit="false"
+              fi
+            done
+          fi
+
+          echo "cache_repo=${cache_repo}" >> "$GITHUB_OUTPUT"
+          echo "bin_fp=${bin_fp}" >> "$GITHUB_OUTPUT"
+          echo "bin_hit=${bin_hit}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Backend binary"
+            echo "- fingerprint: \`${bin_fp}\`"
+            if [[ "$bin_hit" == "true" ]]; then
+              echo "- **reused** from \`${cache_repo}\` (Rust compile skipped)"
+            else
+              echo "- **compiling** on native amd64 + arm64 runners"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Detect frontend inputs already verified by Team CI
+        id: verified
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # vue-tsc/oxlint/oxfmt/vite build are already enforced by team-build.yml. Skip the release typecheck
+          # gate when the frontend inputs are byte-identical to an ancestor commit that passed team-build.yml.
+          frontend_paths=(apps packages patches plugins scripts package.json pnpm-lock.yaml pnpm-workspace.yaml crates/dbx-core/assets/database-drivers.manifest.json)
+          verified="false"
+          shas="$(gh api "repos/${{ github.repository }}/actions/workflows/team-build.yml/runs?status=success&per_page=30" --jq '.workflow_runs[].head_sha' 2>/dev/null || true)"
+          for sha in $shas; do
+            git cat-file -e "${sha}^{commit}" 2>/dev/null || continue
+            git merge-base --is-ancestor "$sha" HEAD || continue
+            if git diff --quiet "$sha" HEAD -- "${frontend_paths[@]}"; then
+              verified="true"
+              echo "Frontend inputs identical to ${sha}, which passed team-build.yml"
+              break
+            fi
+          done
+          echo "frontend_verified=${verified}" >> "$GITHUB_OUTPUT"
+          echo "- frontend typecheck gate: $([[ "$verified" == "true" ]] && echo "skipped (verified by team-build.yml)" || echo "running")" >> "$GITHUB_STEP_SUMMARY"
 
   frontend-release:
     name: Build Production Frontend Bundle
-    needs: prepare
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
     env:
       NPM_CONFIG_LOGLEVEL: error
       NODE_OPTIONS: --max-old-space-size=8192
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
@@ -108,15 +275,16 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm --filter dbx... install --frozen-lockfile
 
-      - name: Check generated connection types & typecheck
+      - name: Build production frontend dist with pre-compressed gzip siblings
         run: |
-          pnpm check:connection-types
-          pnpm exec vue-tsc --noEmit --project apps/desktop/tsconfig.json
-
-      - name: Build production frontend dist
-        run: |
+          set -euo pipefail
           pnpm build
           find dist -type f -name '*.map' -delete
+          # Keep originals: ServeDir serves `*.gz` to gzip-capable clients and the original otherwise.
+          find dist -type f \( \
+            -name '*.js' -o -name '*.mjs' -o -name '*.css' -o -name '*.svg' -o -name '*.json' \
+            -o -name '*.html' -o -name '*.txt' -o -name '*.md' -o -name '*.wasm' \
+          \) -size +1024c -print0 | xargs -0 -r -n 16 -P 4 gzip -9 -n -k
           du -sh dist
 
       - name: Upload production frontend dist
@@ -127,128 +295,431 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  frontend-typecheck:
+    name: Typecheck Frontend (Parallel Gate)
+    needs: prepare
+    if: needs.prepare.outputs.frontend_verified != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NPM_CONFIG_LOGLEVEL: error
+      NODE_OPTIONS: --max-old-space-size=8192
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10.34.7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22.23.4
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm --filter dbx... install --frozen-lockfile
+
+      - name: Check generated connection types & vue-tsc typecheck
+        run: |
+          pnpm check:connection-types
+          pnpm exec vue-tsc --noEmit --project apps/desktop/tsconfig.json
+
   rust-release:
     name: Release Compile (${{ matrix.arch }})
-    needs:
-      - prepare
-      - frontend-release
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    needs: prepare
+    if: needs.prepare.outputs.bin_hit != 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
     strategy:
       fail-fast: true
       matrix:
         include:
           - arch: amd64
-            archive_arch: x86_64
+            runner: ubuntu-24.04
             rust_target: x86_64-unknown-linux-gnu
           - arch: arm64
-            archive_arch: aarch64
+            runner: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu
     env:
-      CARGO_INCREMENTAL: "0"
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
-      SCCACHE_IDLE_TIMEOUT: "0"
-      DBX_TEAM_VERSION: ${{ needs.prepare.outputs.version }}
+      GHCR_TOKEN: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
+      CACHE_REPO: ${{ needs.prepare.outputs.cache_repo }}
+      BIN_FP: ${{ needs.prepare.outputs.bin_fp }}
+      RUST_TARGET: ${{ matrix.rust_target }}
+      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
 
-      - name: Free runner disk space & configure extra swapfile for LTO link
+      - name: Configure swapfile & native build toolchain
         run: |
           set -euo pipefail
-          echo "=== Disk & memory before cleanup ==="
-          df -h /
-          free -h
-          sudo rm -rf \
-            /usr/local/lib/android \
-            /usr/share/dotnet \
-            /opt/ghc \
-            /usr/local/.ghcup \
-            /usr/share/swift \
-            /opt/hostedtoolcache/CodeQL || true
           sudo rm -f /swapfile-release
-          sudo fallocate -l 12G /swapfile-release || sudo dd if=/dev/zero of=/swapfile-release bs=1M count=12288
-          sudo chmod 600 /swapfile-release
-          sudo mkswap /swapfile-release
-          sudo swapon /swapfile-release
-          echo "=== Disk & memory after cleanup + swap ==="
+          if sudo fallocate -l 8G /swapfile-release; then
+            sudo chmod 600 /swapfile-release
+            sudo mkswap /swapfile-release >/dev/null
+            sudo swapon /swapfile-release
+          fi
+          pkgs=()
+          command -v cc >/dev/null 2>&1 || pkgs+=(build-essential)
+          command -v cmake >/dev/null 2>&1 || pkgs+=(cmake)
+          command -v perl >/dev/null 2>&1 || pkgs+=(perl)
+          command -v pkg-config >/dev/null 2>&1 || pkgs+=(pkg-config)
+          command -v zstd >/dev/null 2>&1 || pkgs+=(zstd)
+          command -v pip3 >/dev/null 2>&1 || pkgs+=(python3-pip)
+          if [[ ${#pkgs[@]} -gt 0 ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+          pip3 install --user --break-system-packages "ziglang==${RELEASE_ZIGLANG_VERSION}" "cargo-zigbuild==${RELEASE_CARGO_ZIGBUILD_VERSION}"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           df -h /
           free -h
 
-      - name: Download built frontend dist for embed-static
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RELEASE_RUST_TOOLCHAIN }}
+
+      - name: Restore cross-tag Rust dependency cache from GHCR
+        id: rust_cache
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          deps_hash="$({ env | grep -E '^(RELEASE_|CARGO_PROFILE_|RUSTFLAGS=)' | grep -v '^RELEASE_BIN_RECIPE=' | sort; sha256sum Cargo.toml Cargo.lock .cargo/config.toml; git ls-tree -r HEAD vendor/ plugins/dialects plugins/connection-types; } | sha256sum | cut -c1-12)"
+          ws_hash="$(git ls-tree HEAD crates/ | grep -v $'\tcrates/dbx-web$' | sha256sum | cut -c1-12)"
+          exact_tag="rust-deps-v3-${ARCH}-${deps_hash}-${ws_hash}"
+          deps_tag="rust-deps-v3-${ARCH}-${deps_hash}"
+          latest_tag="rust-deps-v3-${ARCH}-latest"
+          {
+            echo "exact_tag=${exact_tag}"
+            echo "deps_tag=${deps_tag}"
+            echo "latest_tag=${latest_tag}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null
+
+          hit="none"
+          for tag in "$exact_tag" "$deps_tag" "$latest_tag"; do
+            echo "Probing ${CACHE_REPO}:${tag} ..."
+            if cid="$(docker create --platform linux/amd64 "${CACHE_REPO}:${tag}" /cache 2>/dev/null)"; then
+              if docker cp "${cid}:/cache.tar.zst" /tmp/rust-deps-cache.tar.zst; then
+                zstd -d -T0 --stdout /tmp/rust-deps-cache.tar.zst | tar -C / -xf -
+                rm -f /tmp/rust-deps-cache.tar.zst
+                case "$tag" in
+                  "$exact_tag") hit="exact" ;;
+                  "$deps_tag") hit="deps" ;;
+                  *) hit="fallback" ;;
+                esac
+                echo "Restored Rust dependency cache (${hit}) from ${CACHE_REPO}:${tag}"
+              fi
+              docker rm -f "$cid" >/dev/null 2>&1 || true
+              docker rmi "${CACHE_REPO}:${tag}" >/dev/null 2>&1 || true
+              if [[ "$hit" != "none" ]]; then
+                break
+              fi
+            fi
+          done
+
+          # Content-addressed mtime clamping: a fresh checkout gives every file a new mtime, which would make
+          # cargo rebuild every workspace crate. Clamp crates whose Git tree SHA matches the cached build to a
+          # fixed timestamp (older than the cached dep-info), purge artifacts of changed crates, and always
+          # rebuild dbx-web.
+          python3 - "$deps_hash" "$hit" "$RUST_TARGET" <<'PY'
+          import glob, json, os, shutil, subprocess, sys
+
+          deps_hash, hit, triple = sys.argv[1], sys.argv[2], sys.argv[3]
+          FIXED_TS = 1704067200
+          PROFILE_DIRS = ["target/release", f"target/{triple}/release"]
+
+          def clamp_tree(root):
+              if not os.path.exists(root):
+                  return
+              if os.path.isfile(root) and not os.path.islink(root):
+                  os.utime(root, (FIXED_TS, FIXED_TS))
+                  return
+              for dirpath, _, filenames in os.walk(root):
+                  os.utime(dirpath, (FIXED_TS, FIXED_TS))
+                  for fn in filenames:
+                      fp = os.path.join(dirpath, fn)
+                      if not os.path.islink(fp):
+                          os.utime(fp, (FIXED_TS, FIXED_TS))
+
+          def purge_crate_artifacts(crate_name):
+              sym = crate_name.replace("-", "_")
+              for profile in PROFILE_DIRS:
+                  for pat in (
+                      f"{profile}/.fingerprint/{crate_name}-*",
+                      f"{profile}/build/{crate_name}-*",
+                      f"{profile}/deps/{crate_name}-*",
+                      f"{profile}/deps/{sym}-*",
+                      f"{profile}/deps/lib{sym}-*",
+                      f"{profile}/deps/lib{sym}.*",
+                      f"{profile}/{crate_name}",
+                      f"{profile}/{crate_name}.d",
+                  ):
+                      for p in glob.glob(pat):
+                          if os.path.isdir(p):
+                              shutil.rmtree(p, ignore_errors=True)
+                          else:
+                              try:
+                                  os.remove(p)
+                              except OSError:
+                                  pass
+
+          out = subprocess.check_output(["git", "ls-tree", "HEAD", "crates/", "plugins/dialects", "plugins/connection-types"], text=True)
+          trees = {}
+          for line in out.strip().splitlines():
+              meta, path = line.split("\t", 1)
+              parts = meta.split()
+              if parts[1] == "tree":
+                  trees[path] = parts[2]
+
+          cur_hashes = {"__deps_hash__": deps_hash}
+          for path, sha in trees.items():
+              if not path.startswith("crates/"):
+                  continue
+              name = path.split("/", 1)[1]
+              if name == "dbx-web":
+                  continue
+              extra = ""
+              if name == "dbx-sql-dialect":
+                  extra = ":" + trees.get("plugins/dialects", "")
+              elif name == "dbx-types":
+                  extra = ":" + trees.get("plugins/connection-types", "")
+              cur_hashes[name] = sha + extra
+
+          meta_path = "target/.crate-tree-hashes.json"
+          cached_hashes = {}
+          if hit != "none" and os.path.exists(meta_path):
+              try:
+                  with open(meta_path, "r", encoding="utf-8") as f:
+                      cached_hashes = json.load(f)
+              except Exception:
+                  cached_hashes = {}
+
+          deps_same = hit == "none" or cached_hashes.get("__deps_hash__") == deps_hash
+          if deps_same:
+              for root in ("Cargo.toml", "Cargo.lock", ".cargo/config.toml", "vendor", "plugins/dialects", "plugins/connection-types"):
+                  clamp_tree(root)
+
+          reused, invalidated = [], []
+          for name, digest in sorted(cur_hashes.items()):
+              if name == "__deps_hash__":
+                  continue
+              if hit == "none" or (deps_same and cached_hashes.get(name) == digest):
+                  clamp_tree(os.path.join("crates", name))
+                  if hit != "none":
+                      reused.append(name)
+              else:
+                  purge_crate_artifacts(name)
+                  invalidated.append(name)
+
+          purge_crate_artifacts("dbx-web")
+          os.makedirs("target", exist_ok=True)
+          with open(meta_path, "w", encoding="utf-8") as f:
+              json.dump(cur_hashes, f, indent=2, sort_keys=True)
+          print(f"Workspace crate cache (hit={hit}, deps_same={deps_same}): reused={len(reused)}, invalidated={invalidated}")
+          PY
+
+          echo "hit=${hit}" >> "$GITHUB_OUTPUT"
+
+      - name: Build version-agnostic --release dbx-web binary (${{ matrix.arch }})
+        run: |
+          set -euo pipefail
+          # Never bake DBX_TEAM_VERSION into a reusable binary.
+          unset DBX_TEAM_VERSION
+          touch /tmp/rust-build-start
+          cargo zigbuild --release --locked -p dbx-web --bin dbx-web \
+            --no-default-features \
+            --features "${RELEASE_CARGO_FEATURES}" \
+            --target "${RUST_TARGET}.${RELEASE_GLIBC}"
+          bin="target/${RUST_TARGET}/release/dbx-web"
+          strip --strip-all --remove-section=.comment --remove-section=.note "$bin" || strip --strip-all "$bin"
+
+          max_glibc="$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -1)"
+          echo "Highest required GLIBC symbol: ${max_glibc} (floor: ${RELEASE_GLIBC})"
+          if [[ "$(printf '%s\n%s\n' "$max_glibc" "$RELEASE_GLIBC" | sort -V | tail -1)" != "$RELEASE_GLIBC" ]]; then
+            echo "::error title=glibc-floor::dbx-web requires GLIBC_${max_glibc}, above the supported floor ${RELEASE_GLIBC}"
+            exit 1
+          fi
+
+          mkdir -p release-bin
+          cp "$bin" release-bin/dbx-web
+          ls -lh release-bin/dbx-web
+
+      - name: Upload release binary (${{ matrix.arch }})
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-bin-${{ matrix.arch }}
+          path: release-bin/dbx-web
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Publish reusable binary to GHCR
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          ref="${CACHE_REPO}:release-bin-${BIN_FP}-${ARCH}"
+          printf 'FROM scratch\nLABEL org.opencontainers.image.source="https://github.com/%s"\nCOPY dbx-web /dbx-web\n' "${{ github.repository }}" > release-bin/Dockerfile
+          docker build --platform linux/amd64 -t "$ref" release-bin
+          docker push "$ref"
+          echo "Published reusable binary ${ref}"
+
+      - name: Save cross-tag Rust dependency cache to GHCR
+        if: steps.rust_cache.outputs.hit != 'exact'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          exact_tag="${{ steps.rust_cache.outputs.exact_tag }}"
+          deps_tag="${{ steps.rust_cache.outputs.deps_tag }}"
+          latest_tag="${{ steps.rust_cache.outputs.latest_tag }}"
+          if [[ -z "$exact_tag" ]]; then
+            exit 0
+          fi
+
+          # dbx-web is always rebuilt; keep only reusable third-party + workspace library artifacts.
+          for profile in target/release "target/${RUST_TARGET}/release"; do
+            rm -rf "$profile"/dbx-web "$profile"/dbx-web.d "$profile"/deps/dbx_web-* "$profile"/deps/libdbx_web* \
+              "$profile"/.fingerprint/dbx-web-* "$profile"/build/dbx-web-* "$profile"/incremental "$profile"/examples
+          done
+
+          # After restoring an older cache (Cargo.lock changed), drop dependency artifacts this build never read.
+          if [[ "${{ steps.rust_cache.outputs.hit }}" == "fallback" && -f /tmp/rust-build-start ]]; then
+            for profile in target/release "target/${RUST_TARGET}/release"; do
+              [[ -d "$profile/deps" ]] || continue
+              used="$(find "$profile/deps" -type f -anewer /tmp/rust-build-start | wc -l)"
+              if [[ "$used" -gt 50 ]]; then
+                stale="$(find "$profile/deps" -type f ! -anewer /tmp/rust-build-start -print -delete | wc -l)"
+                echo "Pruned ${stale} stale dependency artifacts from ${profile}/deps"
+              fi
+            done
+          fi
+
+          cargo_dir="${CARGO_HOME:-$HOME/.cargo}"
+          paths=()
+          for p in \
+            "${cargo_dir}/registry/index" \
+            "${cargo_dir}/registry/cache" \
+            "${cargo_dir}/registry/src" \
+            "${cargo_dir}/git" \
+            "$PWD/target/release" \
+            "$PWD/target/${RUST_TARGET}/release" \
+            "$PWD/target/.crate-tree-hashes.json"; do
+            if [[ -e "$p" ]]; then
+              paths+=("${p#/}")
+            fi
+          done
+
+          mkdir -p /tmp/ghcr-cargo-cache
+          tar -C / -cf - "${paths[@]}" | zstd -T0 -3 -o /tmp/ghcr-cargo-cache/cache.tar.zst
+          ls -lh /tmp/ghcr-cargo-cache/cache.tar.zst
+          printf 'FROM scratch\nLABEL org.opencontainers.image.source="https://github.com/%s"\nCOPY cache.tar.zst /cache.tar.zst\n' "${{ github.repository }}" > /tmp/ghcr-cargo-cache/Dockerfile
+          docker build --platform linux/amd64 \
+            -t "${CACHE_REPO}:${exact_tag}" \
+            -t "${CACHE_REPO}:${deps_tag}" \
+            -t "${CACHE_REPO}:${latest_tag}" \
+            /tmp/ghcr-cargo-cache
+          for tag in "$exact_tag" "$deps_tag" "$latest_tag"; do
+            docker push "${CACHE_REPO}:${tag}"
+          done
+          rm -rf /tmp/ghcr-cargo-cache
+
+  publish-release:
+    name: Multi-Arch Container Manifest & GitHub Release
+    needs:
+      - prepare
+      - frontend-release
+      - frontend-typecheck
+      - rust-release
+    if: >-
+      ${{ !cancelled()
+      && needs.prepare.result == 'success'
+      && needs.frontend-release.result == 'success'
+      && contains(fromJSON('["success","skipped"]'), needs.frontend-typecheck.result)
+      && contains(fromJSON('["success","skipped"]'), needs.rust-release.result) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GHCR_TOKEN: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
+      CACHE_REPO: ${{ needs.prepare.outputs.cache_repo }}
+      BIN_FP: ${{ needs.prepare.outputs.bin_fp }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 50
+          fetch-tags: true
+
+      - name: Download production frontend dist
         uses: actions/download-artifact@v8
         with:
           name: release-frontend-dist
-          path: dist
+          path: artifacts/dist
 
-      - name: Pre-compress static assets (gzip -9) before embedding into binary
+      - name: Download freshly compiled binaries
+        if: needs.prepare.outputs.bin_hit != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-bin-*
+          path: artifacts/bins
+
+      - name: Log in to GHCR & resolve release binaries
+        id: registry_meta
         run: |
           set -euo pipefail
-          echo "Frontend dist size before gzip -9 pre-compression:"
-          du -sh dist
-          find dist/assets -type f \( \
-            -name '*.js' -o -name '*.css' -o -name '*.svg' -o -name '*.json' \
-            -o -name '*.txt' -o -name '*.md' -o -name '*.wasm' \
-          \) -size +1024c -exec gzip -9 -n {} +
-          echo "Frontend dist size after gzip -9 pre-compression:"
-          du -sh dist
+          owner_lc="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          image_repo="ghcr.io/${owner_lc}/dbx-team"
+          echo "image_repo=${image_repo}" >> "$GITHUB_OUTPUT"
+          echo "cache_ref=${CACHE_REPO}:buildkit-team-release" >> "$GITHUB_OUTPUT"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null
 
-      - name: Setup Rust toolchain (${{ matrix.rust_target }})
-        uses: dtolnay/rust-toolchain@1.97.1
-        with:
-          targets: ${{ matrix.rust_target }}
+          for arch in amd64 arm64; do
+            mkdir -p "artifacts/${arch}"
+            if [[ "${{ needs.prepare.outputs.bin_hit }}" == "true" ]]; then
+              ref="${CACHE_REPO}:release-bin-${BIN_FP}-${arch}"
+              cid="$(docker create --platform linux/amd64 "$ref" /dbx-web)"
+              docker cp "${cid}:/dbx-web" "artifacts/${arch}/dbx-web"
+              docker rm -f "$cid" >/dev/null
+              echo "Reused ${arch} binary from ${ref}"
+            else
+              mv "artifacts/bins/release-bin-${arch}/dbx-web" "artifacts/${arch}/dbx-web"
+            fi
+            chmod 0755 "artifacts/${arch}/dbx-web"
+          done
+          ls -lh artifacts/amd64/dbx-web artifacts/arm64/dbx-web
+          du -sh artifacts/dist
 
-      - name: Install native build & cross-compile toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential cmake gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-            mold perl pkg-config python3-pip
-          pip3 install --break-system-packages ziglang cargo-zigbuild
-
-      - name: Setup sccache compiler cache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: "v0.16.0"
-
-      - name: Rust cargo registry cache
-        uses: swatinem/rust-cache@v2
-        with:
-          prefix-key: v2-team-release-reg
-          workspaces: "./ -> target"
-          shared-key: team-release-${{ matrix.rust_target }}
-          cache-targets: false
-          cache-on-failure: true
-
-      - name: Build & strip size-optimized --release dbx-web binary (${{ matrix.rust_target }})
+      - name: Package standalone Linux release tarballs
         run: |
           set -euo pipefail
-          cargo zigbuild --release --locked -p dbx-web \
-            --target "${{ matrix.rust_target }}" \
-            --no-default-features \
-            --features "embed-static,duckdb-sidecar,dynamodb,mq-admin,sqlite-sqlcipher"
-          bin_path="target/${{ matrix.rust_target }}/release/dbx-web"
-          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
-            aarch64-linux-gnu-strip --strip-all --remove-section=.comment --remove-section=.note "$bin_path" || aarch64-linux-gnu-strip --strip-all "$bin_path"
-          else
-            strip --strip-all --remove-section=.comment --remove-section=.note "$bin_path" || strip --strip-all "$bin_path"
-          fi
-          ls -lh "$bin_path"
+          mkdir -p release-assets release-out
+          gzip_cmd="$(command -v pigz || command -v gzip)"
 
-      - name: Package standalone Linux release tarball (${{ matrix.archive_arch }})
-        run: |
-          set -euo pipefail
-          tag="${{ needs.prepare.outputs.tag }}"
-          pkg_name="dbx-team-${tag}-linux-${{ matrix.archive_arch }}"
-          pkg_dir="release-out/${pkg_name}"
-          mkdir -p "${pkg_dir}/bin" "${pkg_dir}/data" "${pkg_dir}/audit" "${pkg_dir}/backups"
+          package_arch() {
+            local arch="$1" archive_arch="$2"
+            local pkg_name="dbx-team-${TAG}-linux-${archive_arch}"
+            local pkg_dir="release-out/${pkg_name}"
+            mkdir -p "${pkg_dir}/bin" "${pkg_dir}/data" "${pkg_dir}/audit" "${pkg_dir}/backups"
+            cp "artifacts/${arch}/dbx-web" "${pkg_dir}/bin/dbx-web"
+            chmod 0755 "${pkg_dir}/bin/dbx-web"
+            cp -a artifacts/dist "${pkg_dir}/static"
+            printf '%s\n' "$VERSION" > "${pkg_dir}/VERSION"
+            cp LICENSE NOTICE README.md README.zh-CN.md "${pkg_dir}/"
+            if [[ -f CHANGELOG.md ]]; then
+              cp CHANGELOG.md "${pkg_dir}/"
+            fi
+            cp release-out/dbx-team.launcher "${pkg_dir}/dbx-team"
+            chmod 0755 "${pkg_dir}/dbx-team"
+            tar -C release-out -cf - "${pkg_name}" | "$gzip_cmd" -9 -n > "release-assets/${pkg_name}.tar.gz"
+          }
 
-          cp "target/${{ matrix.rust_target }}/release/dbx-web" "${pkg_dir}/bin/dbx-web"
-          chmod 0755 "${pkg_dir}/bin/dbx-web"
-          cp LICENSE NOTICE README.md README.zh-CN.md "${pkg_dir}/"
-          [[ -f CHANGELOG.md ]] && cp CHANGELOG.md "${pkg_dir}/"
-
-          cat > "${pkg_dir}/dbx-team" <<'LAUNCHER'
+          cat > release-out/dbx-team.launcher <<'LAUNCHER'
           #!/usr/bin/env bash
           set -euo pipefail
           SOURCE="${BASH_SOURCE[0]}"
@@ -262,78 +733,24 @@ jobs:
           export DBX_DATA_DIR="${DBX_DATA_DIR:-$ROOT/data}"
           export DBX_AUDIT_DIR="${DBX_AUDIT_DIR:-$ROOT/audit}"
           export DBX_BACKUP_ROOT="${DBX_BACKUP_ROOT:-$ROOT/backups}"
+          export DBX_STATIC_DIR="${DBX_STATIC_DIR:-$ROOT/static}"
+          if [[ -z "${DBX_TEAM_VERSION:-}" && -f "$ROOT/VERSION" ]]; then
+            DBX_TEAM_VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
+            export DBX_TEAM_VERSION
+          fi
           port="${DBX_PORT:-4224}"
-          printf 'DBX Team Edition listening on http://0.0.0.0:%s (DBX_TEAM_MODE=%s)\n' "$port" "$DBX_TEAM_MODE"
+          printf 'DBX Team Edition %s listening on http://0.0.0.0:%s (DBX_TEAM_MODE=%s)\n' "${DBX_TEAM_VERSION:-}" "$port" "$DBX_TEAM_MODE"
           cd "$ROOT"
           exec "$ROOT/bin/dbx-web" "$@"
           LAUNCHER
-          sed -i 's/^          //' "${pkg_dir}/dbx-team"
-          chmod 0755 "${pkg_dir}/dbx-team"
 
-          tar -C release-out -cf - "${pkg_name}" | gzip -9 -n > "release-out/${pkg_name}.tar.gz"
-          ls -lh "release-out/${pkg_name}.tar.gz"
-          rm -rf "target/${{ matrix.rust_target }}/release/deps" "target/${{ matrix.rust_target }}/release/build" "target/${{ matrix.rust_target }}/release/incremental" || true
-
-      - name: Show sccache statistics
-        if: always() && env.SCCACHE_PATH != ''
-        continue-on-error: true
-        run: ${SCCACHE_PATH} --show-stats
-
-      - name: Upload container binary (${{ matrix.arch }})
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-bin-${{ matrix.arch }}
-          path: target/${{ matrix.rust_target }}/release/dbx-web
-          if-no-files-found: error
-          retention-days: 3
-
-      - name: Upload standalone release tarball (${{ matrix.archive_arch }})
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-tarball-${{ matrix.archive_arch }}
-          path: release-out/*.tar.gz
-          if-no-files-found: error
-          retention-days: 7
-
-  publish-release:
-    name: Multi-Arch Container Manifest & GitHub Release
-    needs:
-      - prepare
-      - frontend-release
-      - rust-release
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Prepare empty artifacts/dist (frontend is already pre-compressed inside embed-static binary)
-        run: mkdir -p artifacts/dist
-
-      - name: Download amd64 release binary
-        uses: actions/download-artifact@v8
-        with:
-          name: release-bin-amd64
-          path: artifacts/amd64
-
-      - name: Download arm64 release binary
-        uses: actions/download-artifact@v8
-        with:
-          name: release-bin-arm64
-          path: artifacts/arm64
-
-      - name: Download standalone release tarballs
-        uses: actions/download-artifact@v8
-        with:
-          pattern: release-tarball-*
-          path: release-assets
-          merge-multiple: true
-
-      - name: Prepare executable permissions
-        run: |
-          chmod 0755 artifacts/amd64/dbx-web artifacts/arm64/dbx-web
-          ls -lh artifacts/amd64/dbx-web artifacts/arm64/dbx-web release-assets/
+          package_arch amd64 x86_64 &
+          pid_amd64=$!
+          package_arch arm64 aarch64 &
+          pid_arm64=$!
+          wait "$pid_amd64"
+          wait "$pid_arm64"
+          ls -lh release-assets/
 
       - name: Set up QEMU for multi-arch base layer assembly
         uses: docker/setup-qemu-action@v3
@@ -344,13 +761,12 @@ jobs:
       - name: Smoke-test linux/amd64 release container before publishing
         run: |
           set -euo pipefail
-          version="${{ needs.prepare.outputs.version }}"
+          cache_ref="${{ steps.registry_meta.outputs.cache_ref }}"
           docker buildx build \
             --load \
             --platform linux/amd64 \
-            --build-arg DBX_TEAM_VERSION="${version}" \
-            --cache-from type=gha,scope=dbx-team-release-amd64 \
-            --cache-to type=gha,mode=max,scope=dbx-team-release-amd64 \
+            --build-arg DBX_TEAM_VERSION="${VERSION}" \
+            --cache-from "type=registry,ref=${cache_ref}" \
             -f deploy/Dockerfile.team \
             -t dbx-team:release-smoke \
             .
@@ -364,7 +780,7 @@ jobs:
 
           trap 'docker logs dbx-team-release-smoke || true; docker rm -f dbx-team-release-smoke >/dev/null 2>&1 || true' EXIT
 
-          for i in $(seq 1 30); do
+          for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:4224/api/auth/check >/dev/null 2>&1; then
               break
             fi
@@ -390,62 +806,94 @@ jobs:
 
           ver_json="$(curl -fsS -b "$cookie_jar" http://127.0.0.1:4224/api/version)"
           echo "version => $ver_json"
-          echo "$ver_json" | grep -q "\"version\":\"${version}\""
+          echo "$ver_json" | grep -q "\"version\":\"${VERSION}\""
 
           curl -fsS -b "$cookie_jar" http://127.0.0.1:4224/api/team/audit/verify | grep -q '"valid":true'
 
+      - name: Smoke-test standalone x86_64 tarball (bin/dbx-web without launcher)
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          tar -C "$work" -xzf "release-assets/dbx-team-${TAG}-linux-x86_64.tar.gz"
+          root="${work}/dbx-team-${TAG}-linux-x86_64"
+          DBX_TEAM_MODE=1 DBX_ADMIN_USER=admin DBX_ADMIN_PASSWORD='TarballSmokeAdmin123!' DBX_PORT=4225 \
+            DBX_DATA_DIR="${root}/data" DBX_AUDIT_DIR="${root}/audit" DBX_BACKUP_ROOT="${root}/backups" \
+            "${root}/bin/dbx-web" > "${work}/server.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; tail -n 40 "${work}/server.log" || true' EXIT
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:4225/api/auth/check >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:4225/ | grep -qi "<!doctype html>"
+          cookie_jar="$(mktemp)"
+          curl -fsS -c "$cookie_jar" -H 'Content-Type: application/json' \
+            -d '{"username":"admin","password":"TarballSmokeAdmin123!"}' http://127.0.0.1:4225/api/auth/login >/dev/null
+          ver_json="$(curl -fsS -b "$cookie_jar" http://127.0.0.1:4225/api/version)"
+          echo "tarball version => $ver_json"
+          echo "$ver_json" | grep -q "\"version\":\"${VERSION}\""
+
       - name: Build and push multi-arch (linux/amd64 + linux/arm64) image to GHCR & optional Docker Hub
-        id: push_images
         env:
-          GHCR_TOKEN: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
           DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_PASS: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
-          version="${{ needs.prepare.outputs.version }}"
           push_latest="${{ needs.prepare.outputs.push_latest }}"
-          owner_lc="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
-          image_repo="ghcr.io/${owner_lc}/dbx-team"
+          push_images="${{ needs.prepare.outputs.push_images }}"
+          image_repo="${{ steps.registry_meta.outputs.image_repo }}"
+          cache_ref="${{ steps.registry_meta.outputs.cache_ref }}"
 
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          if [[ "$push_images" != "true" ]]; then
+            echo "Verification run (${VERSION}): warming multi-arch BuildKit registry cache without publishing release tags"
+            docker buildx build \
+              --platform linux/amd64,linux/arm64 \
+              --build-arg DBX_TEAM_VERSION="${VERSION}" \
+              --cache-from "type=registry,ref=${cache_ref}" \
+              --cache-to "type=registry,ref=${cache_ref},mode=max" \
+              -f deploy/Dockerfile.team \
+              .
+            exit 0
+          fi
 
           build_and_push() {
             local repo="$1"
-            local tags=(-t "${repo}:${version}")
+            local include_cache_to="$2"
+            local tags=(-t "${repo}:${VERSION}")
             if [[ "$push_latest" == "true" ]]; then
               tags+=(-t "${repo}:latest")
+            fi
+            local cache_args=(--cache-from "type=registry,ref=${cache_ref}")
+            if [[ "$include_cache_to" == "true" ]]; then
+              cache_args+=(--cache-to "type=registry,ref=${cache_ref},mode=max")
             fi
             docker buildx build \
               --push \
               --platform linux/amd64,linux/arm64 \
-              --build-arg DBX_TEAM_VERSION="${version}" \
-              --cache-from type=gha,scope=dbx-team-release-multiarch \
-              --cache-to type=gha,mode=max,scope=dbx-team-release-multiarch \
+              --build-arg DBX_TEAM_VERSION="${VERSION}" \
+              "${cache_args[@]}" \
               -f deploy/Dockerfile.team \
               "${tags[@]}" \
               .
           }
 
-          build_and_push "$image_repo"
+          build_and_push "$image_repo" "true"
 
           if [[ -n "${DOCKERHUB_USER:-}" && -n "${DOCKERHUB_PASS:-}" ]]; then
             echo "$DOCKERHUB_PASS" | docker login -u "$DOCKERHUB_USER" --password-stdin
-            build_and_push "${DOCKERHUB_USER}/dbx-team"
+            build_and_push "${DOCKERHUB_USER}/dbx-team" "false"
           fi
-
-          echo "image_repo=${image_repo}" >> "$GITHUB_OUTPUT"
 
       - name: Generate version-pinned docker-compose manifests, Helm Chart & SHA256SUMS
         run: |
           set -euo pipefail
-          version="${{ needs.prepare.outputs.version }}"
-          image_repo="${{ steps.push_images.outputs.image_repo }}"
-          sed "s|\${DBX_TEAM_IMAGE:-ghcr.io/tiath/dbx-team:latest}|${image_repo}:${version}|g" \
+          image_repo="${{ steps.registry_meta.outputs.image_repo }}"
+          sed "s|\${DBX_TEAM_IMAGE:-ghcr.io/tiath/dbx-team:latest}|${image_repo}:${VERSION}|g" \
             deploy/docker-compose.team.yml > release-assets/docker-compose.yml
-          sed "s|\${DBX_TEAM_IMAGE:-ghcr.io/tiath/dbx-team:latest}|${image_repo}:${version}|g" \
+          sed "s|\${DBX_TEAM_IMAGE:-ghcr.io/tiath/dbx-team:latest}|${image_repo}:${VERSION}|g" \
             deploy/docker-compose.team-ha.yml > release-assets/docker-compose.team-ha.yml
           if command -v helm >/dev/null 2>&1; then
-            helm package deploy/helm/dbx-team --app-version "${version}" -d release-assets
+            helm package deploy/helm/dbx-team --app-version "${VERSION}" -d release-assets
           fi
 
           (
@@ -460,9 +908,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          tag="${{ needs.prepare.outputs.tag }}"
-          version="${{ needs.prepare.outputs.version }}"
-          image_repo="${{ steps.push_images.outputs.image_repo }}"
+          tag="${TAG}"
+          version="${VERSION}"
+          image_repo="${{ steps.registry_meta.outputs.image_repo }}"
           base_ver="${version%%-team.*}"
 
           python3 - "$tag" <<'PY' > /tmp/changelog-section.md
@@ -536,7 +984,7 @@ jobs:
           \`\`\`
 
           - **Multi-Arch Container Image**: \`${image_repo}:${version}\` (\`linux/amd64\`, \`linux/arm64\`)
-          - **Standalone Linux Packages**: Self-contained \`dbx-web\` binaries with pre-compressed embedded frontend assets for \`x86_64\` and \`aarch64\` (see attached \`.tar.gz\` archives, Helm chart \`.tgz\`, \`docker-compose.team-ha.yml\`, and \`SHA256SUMS\`).
+          - **Standalone Linux Packages**: Self-contained \`dbx-web\` binaries plus the \`static/\` frontend bundle for \`x86_64\` and \`aarch64\` (glibc >= ${RELEASE_GLIBC}; start with \`./dbx-team\`). See the attached \`.tar.gz\` archives, Helm chart \`.tgz\`, \`docker-compose.team-ha.yml\`, and \`SHA256SUMS\`.
           - **Full Release History**: [\`CHANGELOG.md\`](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md)
           EOF
 

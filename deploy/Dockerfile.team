@@ -24,7 +24,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 FROM ubuntu:24.04
 LABEL org.opencontainers.image.source="https://github.com/Tiath/dbx-team"
 ARG TARGETARCH
-ARG DBX_TEAM_VERSION=0.6.84-team.5.2
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -38,11 +37,14 @@ COPY --from=jre-builder /opt/jre /opt/jre
 RUN ln -sf /opt/jre/bin/java /usr/bin/java
 
 # Place dbx-web before frontend static assets so frontend-only updates reuse the binary layer too.
-# Release builds compile dbx-web with pre-compressed `embed-static` and pass an empty artifacts/dist/,
-# eliminating duplicate static asset layers inside the container image.
+# Release binaries are version-agnostic and built without `embed-static`: the frontend ships as
+# plain files (with pre-compressed `*.gz` siblings) and the version is injected via ENV below,
+# so a frontend-only release reuses an already-verified binary without recompiling Rust.
 COPY --chmod=0755 artifacts/${TARGETARCH}/dbx-web /usr/local/bin/dbx-web
 COPY artifacts/dist/ /app/static/
 
+# Declared after every RUN layer: a version bump must not invalidate the apt/jlink layers.
+ARG DBX_TEAM_VERSION=0.6.84-team.5.2
 ENV DBX_TEAM_MODE=1
 ENV DBX_TEAM_VERSION=${DBX_TEAM_VERSION}
 ENV DBX_STATIC_DIR=/app/static
