@@ -797,8 +797,17 @@ jobs:
           echo "$index_html" | grep -qi "<!doctype html>"
           first_js="$(echo "$index_html" | grep -m 1 -oE 'assets/[^"]+\.js' || true)"
           if [[ -n "$first_js" ]]; then
-            curl -fsSI -H 'Accept-Encoding: gzip' "http://127.0.0.1:4224/${first_js}" | grep -qi 'content-encoding: gzip'
-            curl -fsS "http://127.0.0.1:4224/${first_js}" >/dev/null
+            # Probe with GET (browsers' path): HEAD has an empty body, so tower-http's size predicate skips it.
+            gzip_headers="$(curl -fsS -o /dev/null -D - -H 'Accept-Encoding: gzip' "http://127.0.0.1:4224/${first_js}")"
+            plain_headers="$(curl -fsS -o /dev/null -D - "http://127.0.0.1:4224/${first_js}")"
+            if ! grep -qi '^content-encoding: gzip' <<<"$gzip_headers"; then
+              echo "::error title=static-gzip::${first_js} was not gzip-encoded for a gzip-capable client"
+              exit 1
+            fi
+            if grep -qi '^content-encoding:' <<<"$plain_headers"; then
+              echo "::error title=static-gzip::${first_js} was encoded for a client without Accept-Encoding"
+              exit 1
+            fi
           fi
 
           cookie_jar="$(mktemp)"
