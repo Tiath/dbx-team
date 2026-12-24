@@ -48,16 +48,16 @@ Upstream DBX provides a fast, modern workbench supporting 100+ databases. **DBX 
 1. **Built-in Team IAM (Users, Groups & Separation of Duties)**
    - Self-contained user and group directory shipped in a single container with zero external IdP dependencies required.
    - **Three-tier Role Model**:
-     - `admin`: Manages users, groups, shared database connections, database-level grants, server settings, and audit verification.
+     - `admin`: Manages users, groups, shared database connections, database-level grants, security watermark policy, server settings, and audit verification.
      - `auditor`: Read-only access to the **Team & Audit** workspace page to inspect execution logs and verify cryptographic hash chains without database access.
      - `member`: Scoped strictly to granted connections and databases; host-level admin modules (Driver Store, Plugin Center, Backups, SSH Tunnels, global MCP listener settings, Security) are locked down across both API routes and UI, while MCP-authorized members can self-manage their own personal MCP tokens.
    - Enforces mandatory password change on first login, account activation toggles, session max TTL, and idle timeout eviction.
 
-2. **Server-Side Credential Custody & Secret Redaction**
-   - Only administrators can create, edit, or delete database connections.
-   - Passwords, SSH keys, and shared AI provider API keys remain encrypted on the server and are redacted from all member API responses (hydrated server-side only at execution time).
+2. **Server-Side Credential Custody & Hybrid Team AI Governance**
+   - Only administrators can create, edit, or delete database connections. Passwords and SSH keys remain encrypted on the server and are redacted from all member API responses (hydrated server-side only at execution time).
+   - **Shared Team AI + Personal BYOK**: Administrators can host shared team AI models (`[Team Shared]`) whose API keys stay strictly on the server while AI SQL/tool calls obey each member's database RBAC and write-confirmation gates; members can also configure private browser-local models (`[Personal Local]`) with their own API keys.
 
-3. **Database-Scoped 5-Action RBAC Matrix**
+3. **Database-Scoped 5-Action RBAC Matrix & Temporary JIT Grants**
    - Fine-grained grants mapped across **User / Group × Connection × Database (`*` or specific database names)** with additive union semantics.
    - Built-in SQL and NoSQL command classifier enforces five action permissions before execution, rejecting unauthorized statements at the gateway:
      - `query`: Read-only queries (`SELECT`, `SHOW`, `EXPLAIN`, read-only Redis commands, MongoDB `find` / `aggregate`, etc.)
@@ -65,23 +65,31 @@ Upstream DBX provides a fast, modern workbench supporting 100+ databases. **DBX 
      - `ddl`: Schema changes (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, etc.)
      - `export`: Query result exports, table exports, and database dumps
      - `admin`: Instance/session administration (`KILL`, `GRANT`, `SET GLOBAL`, `FLUSHALL`, `SHUTDOWN`, etc.)
+   - **Temporary / Expiring Grants (JIT Access)**: Assign one-click time-bounded grants (`1h` / `4h` / `24h` / `7d` / custom deadline) or per-database mixed validities (e.g., permanent `query` + temporary 2-hour `dml` boost on the same database). Expired grants are cut off **instantaneously with zero cron lag** across Web queries, schema discovery, exports, AI tools, and `/mcp`, with one-click `+2h` / `+24h` renewal and batch expired-rule cleanup.
 
-4. **Fail-Closed Unified Execution Audit Gateway**
-   - Captures every user authentication event, SQL statement, Redis command, MongoDB operation, and data export across **StarRocks, MySQL / MariaDB / TiDB / Doris, PostgreSQL, Redis, MongoDB**, and other supported engines.
+4. **Tamper-Resistant Anti-Screenshot Screen Watermark**
+   - Overlays a full-viewport HiDPI Canvas brick-wall staggered diagonal watermark (`Display Name` + `Username` + `Client IP` + `Live Timestamp` + custom enterprise warning text) across SQL editors, result grids, and dialogs.
+   - Tuned for ultra-low visual interference (`rgba(0, 0, 0, 0.05)` subtle default with automatic dark-mode contrast adaptation and `Ctrl+P` print preservation) while resisting DevTools node deletion or CSS hiding via `MutationObserver` self-healing.
+
+5. **Dual-Space Saved SQL Library & Per-User Workspace Isolation**
+   - **Personal + Team Shared SQL Library**: Combines a private per-user script & folder space (**My SQL**) with an admin-curated **Team Shared** script repository automatically filtered by each member's authorized connections and databases (members can run shared scripts directly or save personal copies).
+   - **Strict Per-User State Isolation**: Isolates PL/pgSQL & stored-procedure debug sessions, AI chat conversations, sidebar layouts, pinned object-tree nodes, and connection-scoped transfer/task histories per user, with automatic cascade cleanup when a user account is deleted.
+
+6. **Fail-Closed Unified Execution Audit Gateway**
+   - Captures every user authentication event, IAM/security policy change, SQL statement, Redis command, MongoDB operation, and data export across **StarRocks, MySQL / MariaDB / TiDB / Doris, PostgreSQL, Redis, MongoDB**, and other supported engines.
    - **Dedicated `audit.db` + SHA-256 Tamper-Evident Hash Chain**: Every entry links `prev_hash -> entry_hash`. If the audit store fails to persist an entry, the gateway **fails closed** and aborts the database operation.
-   - Includes a full-page **Team & Audit** workspace tab with multi-dimensional filtering, full statement inspection, JSONL export, and one-click hash-chain integrity verification.
+   - Includes a full-page **Team & Audit** workspace tab with multi-dimensional filtering, full statement inspection, CSV/JSONL export, and one-click hash-chain integrity verification.
 
-5. **Multi-Tenant MCP Gateway (User/Group Modes, Personal Tokens & Audited AI Access)**
+7. **Multi-Tenant MCP Gateway (User/Group Modes, Personal Tokens & Audited AI Access)**
    - **Standalone User & Group MCP Modes**: Administrators grant MCP permissions independently to users or Team Groups (effective mode resolves to the highest tier across direct user settings and group memberships; `auditor` accounts are permanently locked to `disabled`):
      - `disabled`: Blocks `/mcp` access and personal token issuance.
      - `read_only`: Restricts visible connections and databases to the user's effective grants while capping **all** MCP tool calls and SQL/NoSQL statements at read-only `query` execution—even if the user holds `dml` or `ddl` permissions in the Web workbench.
      - `inherit` (*Follow User Perms*): Mirrors the user's effective connection, database, and 5-action authorization matrix (`query` / `dml` / `ddl` / `export` / `admin`); creating, editing, or deleting connections over MCP remains restricted to `admin`.
    - **Per-User Personal Bearer Tokens (`dbx_mcp_*`)**:
      - Replaces shared global MCP tokens with user-bound personal tokens (`Authorization: Bearer dbx_mcp_<secret>`) self-issued in **Team & Audit → My Access**, with one-click Streamable HTTP client configs for **Claude Code, Cursor, VS Code, Windsurf, OpenCode, and Antigravity**.
-     - Stores only SHA-256 token hashes and prefixes in `team.db` with `last_used_at` tracking; supports user self-revocation and instant administrator force-revocation (immediately evicting active MCP session credentials).
+     - Stores only SHA-256 token hashes and prefixes in `team.db` with `last_used_at` tracking; supports user self-revocation and instant administrator force-revocation.
    - **Secret Redaction & Unified Fail-Closed MCP Auditing**:
-     - Connection passwords and SSH keys remain redacted from all MCP tool responses.
-     - Token lifecycle events (`MCP:ISSUE_TOKEN`, `MCP:REVOKE_TOKEN`, `IAM:REVOKE_MCP_TOKEN`) and every SQL query, Redis command, MongoDB operation, or denied tool call executed via `/mcp` are attributed to the token owner (`mcp:<token_id>`) and persisted into the **Fail-Closed SHA-256 hash-chained `audit.db`**.
+     - Connection passwords and SSH keys remain redacted from all MCP tool responses; every tool call and SQL/NoSQL statement executed via `/mcp` is attributed to `mcp:<token_id>` and recorded in the Fail-Closed SHA-256 audit chain.
 
 ---
 
@@ -138,8 +146,13 @@ When signed in as a `member`, host-level administration entry points (New Connec
 | **Identity Model** | Single shared Web password | Built-in Users & Team Groups (`admin` / `auditor` / `member`) |
 | **Connection Secrets** | Editable by any logged-in session | Admin-configured only; secrets & AI keys redacted for members |
 | **Authorization** | Full access once authenticated | Connection + Database scope + 5 action permissions (`query`/`dml`/`ddl`/`export`/`admin`) |
-| **Execution Auditing** | User-mutable query history | Fail-Closed unified audit gateway (`audit.db`) + SHA-256 hash chain |
+| **Temporary Access (JIT)** | Not supported | Per-grant / per-DB expiring deadlines (`1h`/`4h`/`24h`/`7d`/custom), instant cutoff & one-click renewal |
+| **Screen Watermark** | Not supported | Tamper-resistant brick-wall Canvas watermark (`User` + `Client IP` + `Time` + custom text) |
+| **Saved SQL & Workspace** | Single global workspace | Dual-space SQL Library (`My SQL` + DB-filtered `Team Shared`) & per-user chat/debug/layout isolation |
+| **AI Assistant** | Single global AI config | Server-custodied shared Team AI models (RBAC-gated) + optional personal local BYOK models |
+| **Execution Auditing** | User-mutable query history | Fail-Closed unified audit gateway (`audit.db` / PostgreSQL) + SHA-256 hash chain |
 | **MCP AI Gateway** | Single shared global token with full connection access | User/Group MCP modes (`disabled`/`read_only`/`inherit`), personal `dbx_mcp_*` tokens, DB-scoped RBAC & SQL audit |
+| **High Availability** | Single local SQLite process | Dual-mode: zero-dependency L1 SQLite or L2 K8s Active-Active HA (`PostgreSQL` + `S3/MinIO` + Helm) |
 | **Host Admin Boundary** | All settings tabs open | Non-admin users locked out of Drivers, Plugins, Backups, Tunnels & global MCP settings |
 | **Versioning** | `v0.6.84` | `v0.6.84-team.5` (tracks upstream driver baseline explicitly) |
 
@@ -288,6 +301,7 @@ DBX Team Edition exposes a built-in Streamable HTTP MCP endpoint (`/mcp`) govern
 ## Versioning & Upstream Synchronization
 
 - **Version Scheme**: `v<upstream-baseline>-team.<revision>` (e.g., `v0.6.84-team.5`), making both the upstream database driver baseline and the Team Edition iteration immediately clear.
+- **Release History**: See [`CHANGELOG.md`](CHANGELOG.md) and [GitHub Releases](https://github.com/Tiath/dbx-team/releases) for per-version feature highlights and upgrade notes.
 - **Branch Strategy**:
   - `main`: Default primary branch for DBX Team Edition releases and continuous development.
   - `upstream-main`: Mirrors upstream `https://github.com/t8y2/dbx.git` (`main`). Because Team IAM and the audit gateway live in isolated `team/` modules (`crates/dbx-core/src/team/`, `crates/dbx-web/src/team/`, `apps/desktop/src/components/team/`), upstream driver and editor improvements are synchronized via `./scripts/sync-upstream.sh` (history-free 3-way vendor merge tracked by `.upstream-baseline`; pass `--check` for a non-destructive conflict preview), keeping `main`'s commit graph clean and self-contained.

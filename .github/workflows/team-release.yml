@@ -246,6 +246,7 @@ jobs:
           cp "target/${{ matrix.rust_target }}/release/dbx-web" "${pkg_dir}/bin/dbx-web"
           chmod 0755 "${pkg_dir}/bin/dbx-web"
           cp LICENSE NOTICE README.md README.zh-CN.md "${pkg_dir}/"
+          [[ -f CHANGELOG.md ]] && cp CHANGELOG.md "${pkg_dir}/"
 
           cat > "${pkg_dir}/dbx-team" <<'LAUNCHER'
           #!/usr/bin/env bash
@@ -304,6 +305,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Prepare empty artifacts/dist (frontend is already pre-compressed inside embed-static binary)
         run: mkdir -p artifacts/dist
@@ -462,11 +465,55 @@ jobs:
           image_repo="${{ steps.push_images.outputs.image_repo }}"
           base_ver="${version%%-team.*}"
 
-          cat > /tmp/release-notes.md <<EOF
+          python3 - "$tag" <<'PY' > /tmp/changelog-section.md
+          import re, subprocess, sys
+
+          tag = sys.argv[1]
+          tag_no_v = tag[1:] if tag.startswith("v") else tag
+          section = ""
+
+          try:
+              with open("CHANGELOG.md", "r", encoding="utf-8") as f:
+                  text = f.read()
+              pattern = re.compile(
+                  r"^##\s+\[?v?" + re.escape(tag_no_v) + r"\]?(?:\s+-\s+[^\n]+|\s*)\n(.*?)(?=^##\s+|\Z)",
+                  re.MULTILINE | re.DOTALL,
+              )
+              m = pattern.search(text)
+              if m:
+                  section = re.sub(r"\n+---\s*$", "", m.group(1).strip()).strip()
+          except FileNotFoundError:
+              pass
+
+          if not section:
+              try:
+                  tags = subprocess.check_output(
+                      ["git", "tag", "--list", "v*-team.*", "--sort=-version:refname"],
+                      text=True,
+                  ).splitlines()
+                  prev_tag = next((t for t in tags if t != tag), "")
+                  rev_range = f"{prev_tag}..{tag}" if prev_tag else tag
+                  section = subprocess.check_output(
+                      ["git", "log", "--no-merges", "--pretty=format:- %s (%h)", rev_range],
+                      text=True,
+                  ).strip()
+              except Exception:
+                  section = ""
+
+          if section:
+              print("### 本次更新亮点 / What's New\n")
+              print(section)
+              print()
+          PY
+
+          cat > /tmp/release-notes-header.md <<EOF
           ## DBX Team Edition ${tag}
 
-          Enterprise multi-tenant IAM, credential isolation, multi-tenant MCP gateway, Fail-Closed SHA-256 hash-chained unified execution audit gateway, and **L2 Kubernetes Active-Active High Availability (PostgreSQL + S3/MinIO + Helm Chart)** built on upstream [t8y2/dbx](https://github.com/t8y2/dbx) \`v${base_ver}\` (Apache-2.0).
+          Enterprise multi-tenant IAM, credential isolation, temporary JIT expiring grants, anti-screenshot screen watermark, dual-space SQL library, multi-tenant MCP gateway, Fail-Closed SHA-256 hash-chained unified execution audit gateway, and **L2 Kubernetes Active-Active High Availability (PostgreSQL + S3/MinIO + Helm Chart)** built on upstream [t8y2/dbx](https://github.com/t8y2/dbx) \`v${base_ver}\` (Apache-2.0).
 
+          EOF
+
+          cat > /tmp/release-notes-deploy.md <<EOF
           ### 1. Single-Node Zero-Dependency Quick Start (SQLite, \`linux/amd64\` & \`linux/arm64\`)
 
           \`\`\`bash
@@ -490,8 +537,10 @@ jobs:
 
           - **Multi-Arch Container Image**: \`${image_repo}:${version}\` (\`linux/amd64\`, \`linux/arm64\`)
           - **Standalone Linux Packages**: Self-contained \`dbx-web\` binaries with pre-compressed embedded frontend assets for \`x86_64\` and \`aarch64\` (see attached \`.tar.gz\` archives, Helm chart \`.tgz\`, \`docker-compose.team-ha.yml\`, and \`SHA256SUMS\`).
+          - **Full Release History**: [\`CHANGELOG.md\`](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md)
           EOF
-          sed -i 's/^          //' /tmp/release-notes.md
+
+          cat /tmp/release-notes-header.md /tmp/changelog-section.md /tmp/release-notes-deploy.md > /tmp/release-notes.md
 
           prerelease_flag=()
           if [[ "$version" =~ -(alpha|beta|rc)\. ]]; then
@@ -499,6 +548,10 @@ jobs:
           fi
 
           if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release edit "$tag" \
+              --repo "${{ github.repository }}" \
+              --title "DBX Team Edition ${tag}" \
+              --notes-file /tmp/release-notes.md
             gh release upload "$tag" release-assets/* --clobber --repo "${{ github.repository }}"
           else
             gh release create "$tag" release-assets/* \

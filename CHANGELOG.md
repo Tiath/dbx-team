@@ -1,0 +1,27 @@
+# Changelog / 版本更新日志
+
+All notable changes to **DBX Team Edition** (`Tiath/dbx-team`) are documented in this file.
+Versioning follows `v<upstream-baseline>-team.<revision>`, tracking the upstream [t8y2/dbx](https://github.com/t8y2/dbx) driver baseline alongside Team Edition multi-tenant releases.
+
+## [v0.6.84-team.5] - 2026-12-24
+
+- **临时时效授权（Temporary / Expiring JIT Grants）**：用户与用户组权限矩阵新增 `长期有效 | 1 小时 | 4 小时 | 24 小时 | 7 天 | 自定义截止时间` 一键快捷时效档位与单库独立时效设置，支持同一库上「长期只读 + 临时变更」多规则并集叠加；基于 SQLite 与 PostgreSQL 双引擎实现**到期零延迟自动阻断**（全链路覆盖 Web 查询、库表结构发现、数据导出、AI 工具调用与 `/mcp` 网关），全局授权表支持 `+2h` / `+24h` / `转长期` 一键续期与过期历史批量清理，成员侧工作台到期自动刷新连接树。
+- **防截屏溯源明水印（Anti-Screenshot Screen Watermark）**：新增全屏 HiDPI Canvas 双行砖墙错位明水印（包含 `姓名 + 用户名 + 客户端来源 IP + 实时分钟时间戳 + 自定义安全警示文案`），默认采用极低视觉干扰透明度并自动适配浅色/深色主题与浏览器打印输出；内置 `MutationObserver` 自愈保护以抵抗 DevTools 节点删除与样式篡改，管理员可在「团队与审计 → 安全与防截屏水印」实时预览并跨 K8s Pod 热同步策略（写入 `IAM:UPDATE_WATERMARK` 审计链）。
+
+## [v0.6.84-team.4] - 2026-12-23
+
+- **个人 + 团队双空间 SQL 脚本库（Dual-Space Saved SQL Library）**：将原全局共用 SQL 库升级为 **「我的 SQL（服务端个人私有隔离）」+「团队共享（管理员统一维护、按成员已获授权连接与库范围自动过滤可见性）」** 双空间架构，成员可直接运行团队标准脚本或一键另存副本至个人收藏夹。
+- **团队共享 AI + 个人自带模型双轨协同（Hybrid Team AI + Personal BYOK）**：支持成员直接使用管理员在服务端托管的 `[团队共享]` AI 模型（API Key 服务端零泄露脱敏，AI 发起的 SQL 与写操作二次确认严格受成员库级 5 动作 RBAC 与统一审计约束）；同时允许成员在浏览器本地配置 `[个人本地]` 专属模型与 API Key。
+- **存储过程调试开放与个人工作区全隔离（PL Debug & Per-User Workspace Isolation）**：向已获授权成员开放 PL/pgSQL 等存储过程调试能力（按用户会话隔离调试上下文），并实现个人 AI 对话历史、侧边栏布局、对象树置顶节点及连接级后台传输/任务记录的多租户隔离与删号级联清理。
+- **上游驱动与工作台基线同步（Upstream Baseline Sync）**：通过无历史三方合并平滑同步上游 `t8y2/dbx` 16 项驱动与工作台优化改进。
+
+## [v0.6.84-team.3] - 2026-12-23
+
+- **L2 企业级 Kubernetes 多副本双活高可用（Active-Active K8s HA Cluster Mode）**：新增双模存储架构，既保留零外部依赖的 L1 单机/单容器 SQLite 模式，也支持基于 `PostgreSQL + S3/MinIO` 的 L2 多活集群模式——包含全局串行 `audit_chain_head FOR UPDATE` 防篡改 SHA-256 审计哈希链与 Pod 级 `audit_inflight` 崩溃恢复、基于 `LISTEN / NOTIFY` 的跨 Pod 连接配置增量同步与连接池热驱逐、S3 跨节点导出与分布式租约选主定时备份、`/healthz` & `/readyz` 优雅摘流探针，以及生产级 Helm Chart（`deploy/helm/dbx-team`）与双副本高可用验证编排（`deploy/docker-compose.team-ha.yml`）。
+- **上游无历史三方同步机制（Clean Upstream Vendor Merge）**：新增 `scripts/sync-upstream.sh` 与 `.upstream-baseline`，支持无损预检与同步上游驱动演进，保持 `main` 提交历史独立整洁。
+
+## [v0.6.84-team.2] - 2026-12-22
+
+- **多租户 IAM 与三权分立角色模型（Built-in Team IAM）**：首发内置用户与用户组（Team Group）管理体系，支持 `admin`（管理员）、`auditor`（独立只读审计员）、`member`（普通成员）角色划分、首次登录强制改密、在线会话巡检与一键强制下线，以及连接密码/SSH 密钥全链路服务端托管脱敏。
+- **数据库级 5 动作 RBAC 矩阵与 Fail-Closed 审计网关（5-Action RBAC & SHA-256 Audit Chain）**：支持按「用户 / 用户组 × 数据库连接 × 指定库（或 `*`）」配置 `query / dml / ddl / export / admin` 精细化动作权限；内置 SQL / NoSQL 分类拦截器与独立 `audit.db` SHA-256 防篡改哈希链，审计落库失败自动 Fail-Closed 阻断执行，并提供在线哈希链完整性校验与审计报表导出。
+- **多租户 MCP AI 接入网关（Multi-Tenant `/mcp` Gateway）**：支持按用户或用户组独立分配 MCP 权限档位（`禁用` / `仅只读` / `跟随用户权限`），提供个人专属 `dbx_mcp_*` Bearer Token 自助签发与 Claude Code、Cursor、VS Code、Windsurf、OpenCode、Antigravity 一键接入配置模板，所有 `/mcp` 语句与工具调用均纳入库级 RBAC 与统一审计链。
