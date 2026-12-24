@@ -3,6 +3,10 @@
 All notable changes to **DBX Team Edition** (`Tiath/dbx-team`) are documented in this file.
 Versioning follows `v<upstream-baseline>-team.<revision>`, tracking the upstream [t8y2/dbx](https://github.com/t8y2/dbx) driver baseline alongside Team Edition multi-tenant releases.
 
+## [v0.6.84-team.5.2] - 2026-12-24
+
+- **文档引擎与搜索引擎路由网关鉴权修复（Elasticsearch / Document Store Route Gate Fix, #10）**：修复 Team 模式下 `route_gate.rs` 将 `/api/document-store/*` 路由前缀误写为 `"document/"` 触发 Default-Deny、导致包括管理员 `admin` 在内打开 Elasticsearch、Easysearch、MongoDB、DynamoDB、Meilisearch、Solr、CouchDB 及向量数据库时误报 `TEAM_PERMISSION_DENIED`（403）的问题；同步修正会话临时凭据接口路由匹配与 Team 模式 `session_id` 凭据归属键，并新增编译期全量挂载路由分类回归校验防止后续漏配。
+
 ## [v0.6.84-team.5.1] - 2026-12-24
 
 - **存量数据库无损升级迁移修复（Legacy SQLite & PostgreSQL Schema Upgrade Fix）**：修复旧版存量 `dbx.db` 升级时 `SCHEMA_STATEMENTS` 早于列迁移执行 `idx_task_runs_actor_created` 与 `idx_ai_conversations_owner_updated` 索引创建导致的启动报错，将新增索引统一延迟至补列完成后创建；为 PostgreSQL HA 集群模式 `team_users` / `team_groups` 补充 `mcp_mode` 幂等补列，并新增旧版存量库升级回归测试保障平滑升级。
