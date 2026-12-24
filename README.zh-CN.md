@@ -153,7 +153,7 @@
 | **MCP AI 接入管控** | 单一全局共享 Token，拥有全部连接完整权限 | 用户/组独立档位（禁用 / 仅只读 / 跟随权限）+ 个人专属 `dbx_mcp_*` Token + 库级隔离与 SQL 审计 |
 | **高可用与部署架构** | 单进程本地 SQLite | 双模架构：单容器零依赖 SQLite 或 L2 K8s 多副本双活高可用（`PostgreSQL` + `S3/MinIO` + Helm） |
 | **系统安全边界** | 全部设置模块对当前用户开放 | 成员端自动锁定驱动/插件/备份/隧道及全局 `/mcp` 监听配置等主机级模块 |
-| **版本命名** | `v0.6.84` | `v0.6.84-team.5`（清晰对齐上游驱动基线版本） |
+| **版本命名** | `v0.6.84` | `v0.6.84-team.6`（清晰对齐上游驱动基线版本） |
 
 ---
 
@@ -205,8 +205,8 @@ docker compose up -d
 从 [GitHub Releases](https://github.com/Tiath/dbx-team/releases) 下载对应架构的预编译包（已内嵌前端静态资源，单二进制即可运行）：
 
 ```bash
-tar -xzf dbx-team-v0.6.84-team.5-linux-x86_64.tar.gz
-cd dbx-team-v0.6.84-team.5-linux-x86_64
+tar -xzf dbx-team-v0.6.84-team.6-linux-x86_64.tar.gz
+cd dbx-team-v0.6.84-team.6-linux-x86_64
 DBX_ADMIN_PASSWORD='ChangeMe-StrongPassword!' ./dbx-team
 ```
 
@@ -299,7 +299,7 @@ DBX Team Edition 内置原生 Streamable HTTP MCP 服务端点（`/mcp`），让
 
 ## 版本命名与上游同步机制
 
-- **版本规范**：采用 `v<上游基线版本>-team.<修订号>`（例如 `v0.6.84-team.5`），既清晰标识对齐的上游数据库驱动基线版本，又独立追踪 Team 多租户特性的演进版本。
+- **版本规范**：采用 `v<上游基线版本>-team.<修订号>`（例如 `v0.6.84-team.6`），既清晰标识对齐的上游数据库驱动基线版本，又独立追踪 Team 多租户特性的演进版本。
 - **版本更新记录**：各版本的增量功能亮点与升级说明详见 [`CHANGELOG.md`](CHANGELOG.md) 与 [GitHub Releases](https://github.com/Tiath/dbx-team/releases)。
 - **分支模型**：
   - `main`：多租户与统一审计发行版主分支（仓库默认分支）。

@@ -135,7 +135,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && mkdir -p /app/data /app/audit /app/backups /app/static
 COPY --from=backend /out/${TARGETPLATFORM}/dbx-web /usr/local/bin/
 COPY --from=frontend /app/dist /app/static
-ARG DBX_TEAM_VERSION=0.6.84-team.5
+ARG DBX_TEAM_VERSION=0.6.84-team.6
 ENV DBX_TEAM_MODE=1
 ENV DBX_TEAM_VERSION=${DBX_TEAM_VERSION}
 ENV DBX_STATIC_DIR=/app/static
