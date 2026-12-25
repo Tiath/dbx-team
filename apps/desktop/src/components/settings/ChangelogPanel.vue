@@ -11,6 +11,7 @@ import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { formatAiInlineMarkdownFragment, handleAiMarkdownLinkClick } from "@/lib/ai/aiMarkdown";
 import {
+  CHANGELOG_MARKDOWN_CLASS,
   changelogLangFromLocale,
   changelogReleaseUrl,
   changelogWebsiteUrl,
@@ -19,6 +20,8 @@ import {
   displayChangelogTag,
   fetchChangelogIndex,
   fetchChangelogRelease,
+  renderChangelogMarkdownHtml,
+  resolveChangelogReleaseMarkdown,
   type ChangelogItem,
   type ChangelogLang,
   type ChangelogRelease,
@@ -124,6 +127,13 @@ function releaseFor(tag: string): ChangelogRelease | null {
 
 function releaseSections(tag: string) {
   return releaseDetails.value[tag]?.sections ?? [];
+}
+
+function releaseMarkdownHtml(tag: string): string {
+  const release = releaseFor(tag);
+  if (!release) return "";
+  const markdown = resolveChangelogReleaseMarkdown(release, isTeamMode.value);
+  return markdown ? renderChangelogMarkdownHtml(markdown) : "";
 }
 
 function isReleaseLoading(tag: string) {
@@ -277,13 +287,19 @@ watch(changelogLang, (lang) => {
 
         <div v-if="isExpanded(release.tag)" class="border-t border-border/60 px-3 py-3">
           <template v-if="releaseFor(release.tag)">
-            <template v-if="releaseSections(release.tag).length">
+            <div v-if="releaseMarkdownHtml(release.tag)" data-native-clipboard data-changelog-markdown :class="CHANGELOG_MARKDOWN_CLASS" v-html="releaseMarkdownHtml(release.tag)" @click="handleAiMarkdownLinkClick($event, openExternalUrl)" />
+            <template v-else-if="releaseSections(release.tag).length">
               <div v-for="(section, sectionIndex) in releaseSections(release.tag)" :key="`${release.tag}-${section.type}-${sectionIndex}`" :class="sectionIndex > 0 ? 'mt-3' : ''">
                 <div class="mb-1.5 text-xs font-semibold text-foreground">{{ sectionLabel(section.type, section.title) }}</div>
                 <ul class="space-y-1.5">
                   <li v-for="(item, itemIndex) in section.items" :key="itemIndex" class="flex gap-2 text-xs leading-relaxed text-muted-foreground">
                     <span class="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-muted-foreground/60" />
-                    <span class="min-w-0 [&_a]:text-primary [&_a]:underline [&_a]:underline-offset-2" v-html="formatChangelogItemHtml(item)" @click="handleAiMarkdownLinkClick($event, openExternalUrl)" />
+                    <span
+                      data-native-clipboard
+                      class="min-w-0 flex-1 select-text break-words [&_a]:text-primary [&_a]:underline [&_a]:underline-offset-2 [&_code]:rounded [&_code]:border [&_code]:border-border/70 [&_code]:bg-muted [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[11px] [&_code]:text-foreground [&_code]:break-words [&_strong]:font-semibold [&_strong]:text-foreground"
+                      v-html="formatChangelogItemHtml(item)"
+                      @click="handleAiMarkdownLinkClick($event, openExternalUrl)"
+                    />
                   </li>
                 </ul>
               </div>
