@@ -10,11 +10,11 @@ use uuid::Uuid;
 use super::cluster::{now_unix_secs, ClusterPgBridge};
 use super::iam::{
     decode_db_scope, encode_db_scope, hash_password, hash_session_token, normalize_masking_rule_input,
-    resolve_effective_mcp_mode, validate_username, verify_password_hash, AuthFailure, ConnectionGrant,
-    CreateTeamUserInput, DataMaskingRule, EffectiveConnectionAccess, GrantSubjectType, IssuedTeamMcpToken,
-    MaskingAlgorithm, SaveConnectionGrantInput, SaveDataMaskingRuleInput, SaveTeamGroupInput, ScopedAccessAccumulator,
-    TeamGroup, TeamMaskingPolicy, TeamMcpTokenInfo, TeamSessionInfo, TeamUser, UpdateTeamUserInput, DEFAULT_TENANT_ID,
-    LOGIN_LOCKOUT_SECS, MAX_LOGIN_ATTEMPTS, MAX_MCP_TOKENS_PER_USER,
+    resolve_effective_mcp_mode, split_column_patterns, validate_username, verify_password_hash, AuthFailure,
+    ConnectionGrant, CreateTeamUserInput, DataMaskingRule, EffectiveConnectionAccess, GrantSubjectType,
+    IssuedTeamMcpToken, MaskingAlgorithm, SaveConnectionGrantInput, SaveDataMaskingRuleInput, SaveTeamGroupInput,
+    ScopedAccessAccumulator, TeamGroup, TeamMaskingPolicy, TeamMcpTokenInfo, TeamSessionInfo, TeamUser,
+    UpdateTeamUserInput, DEFAULT_TENANT_ID, LOGIN_LOCKOUT_SECS, MAX_LOGIN_ATTEMPTS, MAX_MCP_TOKENS_PER_USER,
 };
 use super::principal::{PermSet, SensitivityLevel, TeamMcpMode, TeamRole};
 
@@ -1732,19 +1732,22 @@ impl PgTeamIamStore {
             };
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
+                let col_expr_raw: String = row.get(6);
                 let alg_raw: String = row.get(8);
+                let desc_raw: String = row.get(10);
+                let name = if desc_raw.trim().is_empty() { col_expr_raw.clone() } else { desc_raw };
                 out.push(DataMaskingRule {
                     id: row.get(0),
                     tenant_id: row.get(1),
+                    name,
                     connection_id: row.get(2),
-                    database_name: row.get(3),
-                    schema_name: row.get(4),
-                    table_name: row.get(5),
-                    column_expr: row.get(6),
+                    database_pattern: row.get(3),
+                    schema_pattern: row.get(4),
+                    table_pattern: row.get(5),
+                    column_patterns: split_column_patterns(&col_expr_raw),
                     sensitivity_level: SensitivityLevel::from_i64(row.get::<_, i64>(7)).max(SensitivityLevel::L2),
                     algorithm: MaskingAlgorithm::from_str_name(&alg_raw).unwrap_or(MaskingAlgorithm::Partial),
                     enabled: row.get::<_, i64>(9) != 0,
-                    description: row.get(10),
                     created_by: row.get(11),
                     created_at: row.get(12),
                     updated_at: row.get(13),
@@ -1783,7 +1786,13 @@ impl PgTeamIamStore {
                        AND LOWER(table_name) = LOWER($4)
                        AND LOWER(column_expr) = LOWER($5)
                      FOR UPDATE",
-                    &[&norm.connection_id, &norm.database_name, &norm.schema_name, &norm.table_name, &norm.column_expr],
+                    &[
+                        &norm.connection_id,
+                        &norm.database_pattern,
+                        &norm.schema_pattern,
+                        &norm.table_pattern,
+                        &norm.column_expr,
+                    ],
                 )
                 .await
                 .map_err(|e| e.to_string())?
@@ -1804,14 +1813,14 @@ impl PgTeamIamStore {
                          WHERE id = $11",
                         &[
                             &norm.connection_id,
-                            &norm.database_name,
-                            &norm.schema_name,
-                            &norm.table_name,
+                            &norm.database_pattern,
+                            &norm.schema_pattern,
+                            &norm.table_pattern,
                             &norm.column_expr,
                             &level_i64,
                             &alg_s,
                             &enabled_i64,
-                            &norm.description,
+                            &norm.name,
                             &now,
                             &existing_id,
                         ],
@@ -1831,14 +1840,14 @@ impl PgTeamIamStore {
                             &new_id,
                             &DEFAULT_TENANT_ID,
                             &norm.connection_id,
-                            &norm.database_name,
-                            &norm.schema_name,
-                            &norm.table_name,
+                            &norm.database_pattern,
+                            &norm.schema_pattern,
+                            &norm.table_pattern,
                             &norm.column_expr,
                             &level_i64,
                             &alg_s,
                             &enabled_i64,
-                            &norm.description,
+                            &norm.name,
                             &actor,
                             &now,
                         ],
@@ -1852,15 +1861,15 @@ impl PgTeamIamStore {
             Ok(DataMaskingRule {
                 id,
                 tenant_id: DEFAULT_TENANT_ID.to_string(),
+                name: norm.name,
                 connection_id: norm.connection_id,
-                database_name: norm.database_name,
-                schema_name: norm.schema_name,
-                table_name: norm.table_name,
-                column_expr: norm.column_expr,
+                database_pattern: norm.database_pattern,
+                schema_pattern: norm.schema_pattern,
+                table_pattern: norm.table_pattern,
+                column_patterns: norm.column_patterns,
                 sensitivity_level: norm.sensitivity_level,
                 algorithm: norm.algorithm,
                 enabled: norm.enabled,
-                description: norm.description,
                 created_by,
                 created_at,
                 updated_at: now,

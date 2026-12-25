@@ -239,15 +239,15 @@ fn default_rule_sensitivity_level() -> SensitivityLevel {
 pub struct DataMaskingRule {
     pub id: String,
     pub tenant_id: String,
+    pub name: String,
     pub connection_id: String,
-    pub database_name: String,
-    pub schema_name: String,
-    pub table_name: String,
-    pub column_expr: String,
+    pub database_pattern: String,
+    pub schema_pattern: String,
+    pub table_pattern: String,
+    pub column_patterns: Vec<String>,
     pub sensitivity_level: SensitivityLevel,
     pub algorithm: MaskingAlgorithm,
     pub enabled: bool,
-    pub description: String,
     pub created_by: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -259,35 +259,48 @@ pub struct SaveDataMaskingRuleInput {
     #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
+    pub name: String,
+    #[serde(default)]
     pub connection_id: String,
     #[serde(default)]
-    pub database_name: String,
+    pub database_pattern: String,
     #[serde(default)]
-    pub schema_name: String,
+    pub schema_pattern: String,
     #[serde(default)]
-    pub table_name: String,
-    pub column_expr: String,
+    pub table_pattern: String,
+    #[serde(default)]
+    pub column_patterns: Vec<String>,
     #[serde(default = "default_rule_sensitivity_level")]
     pub sensitivity_level: SensitivityLevel,
     #[serde(default)]
     pub algorithm: MaskingAlgorithm,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default)]
-    pub description: String,
 }
 
 pub(crate) struct NormalizedMaskingRuleInput {
     pub id: Option<String>,
+    pub name: String,
     pub connection_id: String,
-    pub database_name: String,
-    pub schema_name: String,
-    pub table_name: String,
+    pub database_pattern: String,
+    pub schema_pattern: String,
+    pub table_pattern: String,
+    pub column_patterns: Vec<String>,
     pub column_expr: String,
     pub sensitivity_level: SensitivityLevel,
     pub algorithm: MaskingAlgorithm,
     pub enabled: bool,
-    pub description: String,
+}
+
+pub(crate) fn split_column_patterns(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for piece in raw.split([';', ',', '\n']) {
+        let tok = piece.trim();
+        if !tok.is_empty() && !out.iter().any(|e| e.eq_ignore_ascii_case(tok)) {
+            out.push(tok.to_string());
+        }
+    }
+    out
 }
 
 pub(crate) fn normalize_masking_rule_input(
@@ -302,50 +315,58 @@ pub(crate) fn normalize_masking_rule_input(
         }
     };
     let connection_id = normalize_scope(&input.connection_id);
-    let database_name = normalize_scope(&input.database_name);
-    let schema_name = normalize_scope(&input.schema_name);
-    let table_name = normalize_scope(&input.table_name);
+    let database_pattern = normalize_scope(&input.database_pattern);
+    let schema_pattern = normalize_scope(&input.schema_pattern);
+    let table_pattern = normalize_scope(&input.table_pattern);
 
-    let mut patterns: Vec<String> = Vec::new();
-    for piece in input.column_expr.split(|c| c == ',' || c == '\n' || c == ';') {
-        let tok = piece.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        if tok.len() > 128 {
-            return Err("Column pattern must be at most 128 characters".to_string());
-        }
-        if !patterns.iter().any(|existing: &String| existing.eq_ignore_ascii_case(tok)) {
-            patterns.push(tok.to_string());
+    let mut column_patterns: Vec<String> = Vec::new();
+    for entry in &input.column_patterns {
+        for piece in entry.split([';', ',', '\n']) {
+            let tok = piece.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            if tok.len() > 128 {
+                return Err("Column pattern must be at most 128 characters".to_string());
+            }
+            if !column_patterns.iter().any(|existing: &String| existing.eq_ignore_ascii_case(tok)) {
+                column_patterns.push(tok.to_string());
+            }
         }
     }
-    if patterns.is_empty() {
+    if column_patterns.is_empty() {
         return Err("At least one column name or wildcard pattern is required".to_string());
     }
     if connection_id == "*"
-        && database_name == "*"
-        && schema_name == "*"
-        && table_name == "*"
-        && patterns.iter().any(|p| p == "*")
+        && database_pattern == "*"
+        && schema_pattern == "*"
+        && table_pattern == "*"
+        && column_patterns.iter().any(|p| p == "*")
     {
         return Err("Global rule (*.*.*) must specify explicit column names or patterns instead of '*'".to_string());
     }
-    let column_expr = patterns.join(", ");
+    let column_expr = column_patterns.join(", ");
     let sensitivity_level = input.sensitivity_level.max(SensitivityLevel::L2);
-    let description: String = input.description.trim().chars().take(160).collect();
+    let trimmed_name = input.name.trim();
+    let name: String = if trimmed_name.is_empty() {
+        column_expr.chars().take(160).collect()
+    } else {
+        trimmed_name.chars().take(160).collect()
+    };
     let id = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
 
     Ok(NormalizedMaskingRuleInput {
         id,
+        name,
         connection_id,
-        database_name,
-        schema_name,
-        table_name,
+        database_pattern,
+        schema_pattern,
+        table_pattern,
+        column_patterns,
         column_expr,
         sensitivity_level,
         algorithm: input.algorithm,
         enabled: input.enabled,
-        description,
     })
 }
 
@@ -2568,19 +2589,22 @@ impl TeamIamStore {
             };
             let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
             let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<DataMaskingRule> {
+                let col_expr_raw: String = row.get(6)?;
                 let alg_raw: String = row.get(8)?;
+                let desc_raw: String = row.get(10)?;
+                let name = if desc_raw.trim().is_empty() { col_expr_raw.clone() } else { desc_raw };
                 Ok(DataMaskingRule {
                     id: row.get(0)?,
                     tenant_id: row.get(1)?,
+                    name,
                     connection_id: row.get(2)?,
-                    database_name: row.get(3)?,
-                    schema_name: row.get(4)?,
-                    table_name: row.get(5)?,
-                    column_expr: row.get(6)?,
+                    database_pattern: row.get(3)?,
+                    schema_pattern: row.get(4)?,
+                    table_pattern: row.get(5)?,
+                    column_patterns: split_column_patterns(&col_expr_raw),
                     sensitivity_level: SensitivityLevel::from_i64(row.get::<_, i64>(7)?).max(SensitivityLevel::L2),
                     algorithm: MaskingAlgorithm::from_str_name(&alg_raw).unwrap_or(MaskingAlgorithm::Partial),
                     enabled: row.get::<_, i64>(9)? != 0,
-                    description: row.get(10)?,
                     created_by: row.get(11)?,
                     created_at: row.get(12)?,
                     updated_at: row.get(13)?,
@@ -2633,9 +2657,9 @@ impl TeamIamStore {
                        AND LOWER(column_expr) = LOWER(?5)",
                     params![
                         norm.connection_id,
-                        norm.database_name,
-                        norm.schema_name,
-                        norm.table_name,
+                        norm.database_pattern,
+                        norm.schema_pattern,
+                        norm.table_pattern,
                         norm.column_expr
                     ],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -2654,14 +2678,14 @@ impl TeamIamStore {
                          WHERE id = ?11",
                         params![
                             norm.connection_id,
-                            norm.database_name,
-                            norm.schema_name,
-                            norm.table_name,
+                            norm.database_pattern,
+                            norm.schema_pattern,
+                            norm.table_pattern,
                             norm.column_expr,
                             norm.sensitivity_level.as_i64(),
                             norm.algorithm.as_str(),
                             i64::from(norm.enabled),
-                            norm.description,
+                            norm.name,
                             now,
                             existing_id,
                         ],
@@ -2680,14 +2704,14 @@ impl TeamIamStore {
                             new_id,
                             DEFAULT_TENANT_ID,
                             norm.connection_id,
-                            norm.database_name,
-                            norm.schema_name,
-                            norm.table_name,
+                            norm.database_pattern,
+                            norm.schema_pattern,
+                            norm.table_pattern,
                             norm.column_expr,
                             norm.sensitivity_level.as_i64(),
                             norm.algorithm.as_str(),
                             i64::from(norm.enabled),
-                            norm.description,
+                            norm.name,
                             actor_username,
                             now,
                         ],
@@ -2700,15 +2724,15 @@ impl TeamIamStore {
             Ok(DataMaskingRule {
                 id,
                 tenant_id: DEFAULT_TENANT_ID.to_string(),
+                name: norm.name,
                 connection_id: norm.connection_id,
-                database_name: norm.database_name,
-                schema_name: norm.schema_name,
-                table_name: norm.table_name,
-                column_expr: norm.column_expr,
+                database_pattern: norm.database_pattern,
+                schema_pattern: norm.schema_pattern,
+                table_pattern: norm.table_pattern,
+                column_patterns: norm.column_patterns,
                 sensitivity_level: norm.sensitivity_level,
                 algorithm: norm.algorithm,
                 enabled: norm.enabled,
-                description: norm.description,
                 created_by,
                 created_at,
                 updated_at: now,

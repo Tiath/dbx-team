@@ -1585,14 +1585,14 @@ pub fn team_mask_document_query_result(
         for (idx, raw) in raw_docs.iter_mut().enumerate() {
             if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
                 let s = engine.mask_json_document(base_id, database, collection, clearance, &mut parsed);
-                if s.masked_columns > 0 {
+                if s.masked_count > 0 {
                     if let Ok(rewritten) = serde_json::to_string(&parsed) {
                         *raw = rewritten;
                     } else if let Some(fallback) = result.documents.get(idx) {
                         *raw = fallback.to_string();
                     }
                 }
-            } else if combined.masked_columns > 0 {
+            } else if combined.masked_count > 0 {
                 if let Some(fallback) = result.documents.get(idx) {
                     *raw = fallback.to_string();
                 }
@@ -1637,9 +1637,11 @@ pub fn team_mask_mongo_distinct_result(
     let matched = engine
         .match_column(base_id, database, None, Some(collection), field)
         .or_else(|| engine.match_column(base_id, database, None, Some(collection), leaf));
-    let Some((level, algo)) = matched else {
+    let Some(matched_rule) = matched else {
         return;
     };
+    let level = matched_rule.sensitivity_level;
+    let algo = matched_rule.algorithm;
     let mut summary = MaskingOutcomeSummary::default();
     if clearance.allows_plaintext(level) {
         summary.record_plaintext(level);

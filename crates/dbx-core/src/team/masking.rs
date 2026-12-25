@@ -140,9 +140,11 @@ impl CompiledRule {
             }
         };
         let mut patterns = Vec::new();
-        for piece in rule.column_expr.split(|c| c == ',' || c == '\n' || c == ';') {
-            if let Some(pat) = ColumnPattern::compile(piece) {
-                patterns.push(pat);
+        for entry in &rule.column_patterns {
+            for piece in entry.split([';', ',', '\n']) {
+                if let Some(pat) = ColumnPattern::compile(piece) {
+                    patterns.push(pat);
+                }
             }
         }
         if patterns.is_empty() {
@@ -150,9 +152,9 @@ impl CompiledRule {
         }
         Some(Self {
             connection_lower: norm_opt(&rule.connection_id),
-            database_lower: norm_opt(&rule.database_name),
-            schema_lower: norm_opt(&rule.schema_name),
-            table_lower: norm_opt(&rule.table_name),
+            database_lower: norm_opt(&rule.database_pattern),
+            schema_lower: norm_opt(&rule.schema_pattern),
+            table_lower: norm_opt(&rule.table_pattern),
             patterns,
             sensitivity_level: rule.sensitivity_level.max(SensitivityLevel::L2),
             algorithm: rule.algorithm,
@@ -1799,11 +1801,11 @@ impl MaskingOutcomeSummary {
 
     /// Canonical tamper-evident tag recorded in `audit_events.masking_tag`.
     /// Prioritizes recording plaintext views (`plaintext:N:L4`) when any sensitive column was
-    /// viewed unmasked, and appends `+masked:M:L4` if mixed in the same query!
+    /// viewed unmasked, and appends `,masked:M:L4` if mixed in the same query!
     pub fn to_audit_tag(&self) -> Option<String> {
         match ((self.plaintext_count, self.max_plaintext_level), (self.masked_count, self.max_masked_level)) {
             ((p, Some(pl)), (m, Some(ml))) if p > 0 && m > 0 => {
-                Some(format!("plaintext:{p}:{}+masked:{m}:{}", pl.as_str(), ml.as_str()))
+                Some(format!("plaintext:{p}:{},masked:{m}:{}", pl.as_str(), ml.as_str()))
             }
             ((p, Some(pl)), _) if p > 0 => Some(format!("plaintext:{p}:{}", pl.as_str())),
             (_, (m, Some(ml))) if m > 0 => Some(format!("masked:{m}:{}", ml.as_str())),
@@ -2380,9 +2382,7 @@ impl QueryScope {
 
 fn select_dialect(db_type: DatabaseType) -> Box<dyn Dialect> {
     match db_type {
-        DatabaseType::Mysql | DatabaseType::StarRocks | DatabaseType::Doris | DatabaseType::OceanbaseMysql => {
-            Box::new(MySqlDialect {})
-        }
+        DatabaseType::Mysql | DatabaseType::StarRocks | DatabaseType::Doris => Box::new(MySqlDialect {}),
         DatabaseType::Postgres | DatabaseType::OpenGauss | DatabaseType::Kingbase => Box::new(PostgreSqlDialect {}),
         DatabaseType::Sqlite => Box::new(SQLiteDialect {}),
         DatabaseType::SqlServer => Box::new(MsSqlDialect {}),
@@ -2918,15 +2918,15 @@ mod tests {
         DataMaskingRule {
             id: format!("{conn}-{db}-{table}-{cols}"),
             tenant_id: "default".to_string(),
+            name: cols.to_string(),
             connection_id: conn.to_string(),
-            database_name: db.to_string(),
-            schema_name: "*".to_string(),
-            table_name: table.to_string(),
-            column_expr: cols.to_string(),
+            database_pattern: db.to_string(),
+            schema_pattern: "*".to_string(),
+            table_pattern: table.to_string(),
+            column_patterns: cols.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             sensitivity_level: level,
             algorithm: alg,
             enabled: true,
-            description: String::new(),
             created_by: "admin".to_string(),
             created_at: 1,
             updated_at: 1,
@@ -3042,7 +3042,7 @@ mod tests {
         let (sum_l3, _) = plan_l3.apply_to_query_result("crm", &mut qr_l3);
         assert_eq!(qr_l3.rows[0][0], serde_json::json!("13812345678"));
         assert_eq!(qr_l3.rows[0][1], serde_json::json!("[REDACTED]"));
-        assert_eq!(sum_l3.to_audit_tag().as_deref(), Some("plaintext:1:L3+masked:1:L4"));
+        assert_eq!(sum_l3.to_audit_tag().as_deref(), Some("plaintext:1:L3,masked:1:L4"));
 
         // 3. Write-path plaintext laundering MUST be rejected!
         for laundering_sql in [

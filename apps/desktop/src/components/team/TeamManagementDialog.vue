@@ -4567,13 +4567,7 @@ async function handleChangeOwnPassword() {
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span class="font-semibold mr-1">{{ editingMaskingRuleId ? (isZh ? "编辑脱敏规则" : "Edit Masking Rule") : isZh ? "快速添加脱敏规则" : "Quick Add Masking Rule" }}</span>
                     <span class="text-muted-foreground">{{ isZh ? "一键填入常用模板：" : "Templates:" }}</span>
-                    <button
-                      v-for="preset in MASKING_QUICK_PRESETS"
-                      :key="preset.id"
-                      type="button"
-                      class="rounded-md border bg-muted/25 px-2 py-0.5 text-[11px] hover:bg-muted hover:text-foreground cursor-pointer transition-colors"
-                      @click="applyMaskingQuickPreset(preset)"
-                    >
+                    <button v-for="preset in MASKING_QUICK_PRESETS" :key="preset.id" type="button" class="rounded-md border bg-muted/25 px-2 py-0.5 text-[11px] hover:bg-muted hover:text-foreground cursor-pointer transition-colors" @click="applyMaskingQuickPreset(preset)">
                       {{ isZh ? preset.labelZh : preset.labelEn }}
                     </button>
                   </div>
@@ -4589,9 +4583,7 @@ async function handleChangeOwnPassword() {
                       <SelectTrigger :class="`h-8 w-full ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
                       <SelectContent>
                         <SelectItem value="*" class="text-xs font-medium">{{ isZh ? "* 全部连接 (全局通用)" : "* All Connections (Global)" }}</SelectItem>
-                        <SelectItem v-for="conn in connections" :key="`mr-conn-${conn.id}`" :value="conn.id" class="text-xs">
-                          {{ conn.name }} ({{ engineLabel(conn.dbType) }})
-                        </SelectItem>
+                        <SelectItem v-for="conn in connections" :key="`mr-conn-${conn.id}`" :value="conn.id" class="text-xs"> {{ conn.name }} ({{ engineLabel(conn.dbType) }}) </SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
@@ -4744,123 +4736,123 @@ async function handleChangeOwnPassword() {
 
             <!-- SUB-VIEW 2: SCREEN WATERMARK -->
             <div v-else class="flex-1 min-h-0 grid grid-cols-12 gap-4 overflow-auto">
-            <div class="col-span-12 lg:col-span-6 border rounded-lg p-4 space-y-4 bg-muted/10">
-              <div class="flex items-start justify-between gap-3 border-b pb-3">
-                <div class="space-y-1">
-                  <div class="text-sm font-semibold flex items-center gap-1.5">
-                    <Eye class="h-4 w-4 text-primary" />
-                    <span>{{ isZh ? "全局防截屏溯源明水印" : "Anti-Screenshot Screen Watermark" }}</span>
+              <div class="col-span-12 lg:col-span-6 border rounded-lg p-4 space-y-4 bg-muted/10">
+                <div class="flex items-start justify-between gap-3 border-b pb-3">
+                  <div class="space-y-1">
+                    <div class="text-sm font-semibold flex items-center gap-1.5">
+                      <Eye class="h-4 w-4 text-primary" />
+                      <span>{{ isZh ? "全局防截屏溯源明水印" : "Anti-Screenshot Screen Watermark" }}</span>
+                    </div>
+                    <p class="text-xs text-muted-foreground leading-relaxed">
+                      {{
+                        isZh
+                          ? "开启后，在所有已登录成员的 SQL 工作台、查询结果集与弹窗之上叠加防篡改身份明水印（内置 MutationObserver 抵抗浏览器 DevTools 节点删除与样式隐藏），降低拍照与截屏外泄风险。"
+                          : "Overlays a tamper-resistant identity watermark across editors, result grids, and dialogs for all signed-in team members."
+                      }}
+                    </p>
                   </div>
-                  <p class="text-xs text-muted-foreground leading-relaxed">
-                    {{
-                      isZh
-                        ? "开启后，在所有已登录成员的 SQL 工作台、查询结果集与弹窗之上叠加防篡改身份明水印（内置 MutationObserver 抵抗浏览器 DevTools 节点删除与样式隐藏），降低拍照与截屏外泄风险。"
-                        : "Overlays a tamper-resistant identity watermark across editors, result grids, and dialogs for all signed-in team members."
-                    }}
-                  </p>
-                </div>
-                <Switch id="team-watermark-enabled" v-model="watermarkDraft.enabled" />
-              </div>
-
-              <div class="space-y-3" :class="{ 'opacity-55 pointer-events-none': !watermarkDraft.enabled }">
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div class="flex items-center justify-between gap-2 rounded-md border bg-background px-3 py-2">
-                    <Label for="team-watermark-show-ip" class="text-xs font-normal cursor-pointer">{{ isZh ? "包含客户端来源 IP" : "Include Client IP" }}</Label>
-                    <Switch id="team-watermark-show-ip" v-model="watermarkDraft.showIp" size="sm" />
-                  </div>
-                  <div class="flex items-center justify-between gap-2 rounded-md border bg-background px-3 py-2">
-                    <Label for="team-watermark-show-time" class="text-xs font-normal cursor-pointer">{{ isZh ? "包含实时分钟时间戳" : "Include Live Timestamp" }}</Label>
-                    <Switch id="team-watermark-show-time" v-model="watermarkDraft.showTime" size="sm" />
-                  </div>
+                  <Switch id="team-watermark-enabled" v-model="watermarkDraft.enabled" />
                 </div>
 
-                <div class="space-y-1.5">
-                  <Label class="text-xs text-muted-foreground">{{ isZh ? "附加企业安全警示文案（可选，最多 64 字）" : "Custom Warning Text (optional, max 64 chars)" }}</Label>
-                  <Input v-model="watermarkDraft.customText" maxlength="64" class="h-8 text-xs bg-background" :placeholder="isZh ? '如：内部敏感数据 严禁外传' : 'e.g. Confidential - Internal Use Only'" />
-                  <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
-                    <span class="text-muted-foreground">{{ isZh ? "快捷填入：" : "Quick fill:" }}</span>
-                    <button type="button" class="rounded border bg-background px-2 py-0.5 hover:bg-muted cursor-pointer" @click="applyWatermarkCustomPreset(isZh ? '内部敏感数据 严禁外传' : 'Confidential · Do Not Distribute')">
-                      {{ isZh ? "内部敏感数据 严禁外传" : "Confidential" }}
-                    </button>
-                    <button type="button" class="rounded border bg-background px-2 py-0.5 hover:bg-muted cursor-pointer" @click="applyWatermarkCustomPreset(isZh ? '生产环境 严禁截屏拍照' : 'Prod Data · No Screenshots')">
-                      {{ isZh ? "生产环境 严禁截屏拍照" : "No Screenshots" }}
-                    </button>
-                    <button v-if="watermarkDraft.customText" type="button" class="text-muted-foreground hover:text-foreground hover:underline cursor-pointer ml-1" @click="applyWatermarkCustomPreset('')">
-                      {{ isZh ? "清空" : "Clear" }}
-                    </button>
+                <div class="space-y-3" :class="{ 'opacity-55 pointer-events-none': !watermarkDraft.enabled }">
+                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div class="flex items-center justify-between gap-2 rounded-md border bg-background px-3 py-2">
+                      <Label for="team-watermark-show-ip" class="text-xs font-normal cursor-pointer">{{ isZh ? "包含客户端来源 IP" : "Include Client IP" }}</Label>
+                      <Switch id="team-watermark-show-ip" v-model="watermarkDraft.showIp" size="sm" />
+                    </div>
+                    <div class="flex items-center justify-between gap-2 rounded-md border bg-background px-3 py-2">
+                      <Label for="team-watermark-show-time" class="text-xs font-normal cursor-pointer">{{ isZh ? "包含实时分钟时间戳" : "Include Live Timestamp" }}</Label>
+                      <Switch id="team-watermark-show-time" v-model="watermarkDraft.showTime" size="sm" />
+                    </div>
+                  </div>
+
+                  <div class="space-y-1.5">
+                    <Label class="text-xs text-muted-foreground">{{ isZh ? "附加企业安全警示文案（可选，最多 64 字）" : "Custom Warning Text (optional, max 64 chars)" }}</Label>
+                    <Input v-model="watermarkDraft.customText" maxlength="64" class="h-8 text-xs bg-background" :placeholder="isZh ? '如：内部敏感数据 严禁外传' : 'e.g. Confidential - Internal Use Only'" />
+                    <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
+                      <span class="text-muted-foreground">{{ isZh ? "快捷填入：" : "Quick fill:" }}</span>
+                      <button type="button" class="rounded border bg-background px-2 py-0.5 hover:bg-muted cursor-pointer" @click="applyWatermarkCustomPreset(isZh ? '内部敏感数据 严禁外传' : 'Confidential · Do Not Distribute')">
+                        {{ isZh ? "内部敏感数据 严禁外传" : "Confidential" }}
+                      </button>
+                      <button type="button" class="rounded border bg-background px-2 py-0.5 hover:bg-muted cursor-pointer" @click="applyWatermarkCustomPreset(isZh ? '生产环境 严禁截屏拍照' : 'Prod Data · No Screenshots')">
+                        {{ isZh ? "生产环境 严禁截屏拍照" : "No Screenshots" }}
+                      </button>
+                      <button v-if="watermarkDraft.customText" type="button" class="text-muted-foreground hover:text-foreground hover:underline cursor-pointer ml-1" @click="applyWatermarkCustomPreset('')">
+                        {{ isZh ? "清空" : "Clear" }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="space-y-1.5">
+                    <Label class="text-xs text-muted-foreground">{{ isZh ? "水印浓度与间距档位（自动适配深色/浅色主题）" : "Watermark Intensity & Density" }}</Label>
+                    <div class="grid grid-cols-3 gap-1.5 rounded-md border bg-muted/40 p-1 text-xs">
+                      <button type="button" class="h-7 rounded px-2 font-medium cursor-pointer transition-colors" :class="watermarkDraft.density === 'subtle' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'" @click="setWatermarkDensity('subtle')">
+                        {{ isZh ? "轻量 (推荐)" : "Subtle" }}
+                      </button>
+                      <button type="button" class="h-7 rounded px-2 font-medium cursor-pointer transition-colors" :class="watermarkDraft.density === 'medium' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'" @click="setWatermarkDensity('medium')">
+                        {{ isZh ? "标准" : "Medium" }}
+                      </button>
+                      <button type="button" class="h-7 rounded px-2 font-medium cursor-pointer transition-colors" :class="watermarkDraft.density === 'strong' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'" @click="setWatermarkDensity('strong')">
+                        {{ isZh ? "醒目" : "Strong" }}
+                      </button>
+                    </div>
                   </div>
                 </div>
 
-                <div class="space-y-1.5">
-                  <Label class="text-xs text-muted-foreground">{{ isZh ? "水印浓度与间距档位（自动适配深色/浅色主题）" : "Watermark Intensity & Density" }}</Label>
-                  <div class="grid grid-cols-3 gap-1.5 rounded-md border bg-muted/40 p-1 text-xs">
-                    <button type="button" class="h-7 rounded px-2 font-medium cursor-pointer transition-colors" :class="watermarkDraft.density === 'subtle' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'" @click="setWatermarkDensity('subtle')">
-                      {{ isZh ? "轻量 (推荐)" : "Subtle" }}
-                    </button>
-                    <button type="button" class="h-7 rounded px-2 font-medium cursor-pointer transition-colors" :class="watermarkDraft.density === 'medium' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'" @click="setWatermarkDensity('medium')">
-                      {{ isZh ? "标准" : "Medium" }}
-                    </button>
-                    <button type="button" class="h-7 rounded px-2 font-medium cursor-pointer transition-colors" :class="watermarkDraft.density === 'strong' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'" @click="setWatermarkDensity('strong')">
-                      {{ isZh ? "醒目" : "Strong" }}
-                    </button>
+                <div class="pt-1 flex items-center justify-end gap-2 border-t">
+                  <Button size="sm" class="h-8 px-4 text-xs" :disabled="watermarkSaving" @click="handleSaveWatermarkSettings">
+                    <Loader2 v-if="watermarkSaving" class="h-3.5 w-3.5 animate-spin mr-1.5" />
+                    <Sparkles v-else class="h-3.5 w-3.5 mr-1.5" />
+                    {{ isZh ? "保存并应用水印策略" : "Save Watermark Policy" }}
+                  </Button>
+                </div>
+              </div>
+
+              <div class="col-span-12 lg:col-span-6 border rounded-lg p-4 flex flex-col gap-2.5 bg-background">
+                <div class="flex items-center justify-between text-xs">
+                  <span class="font-semibold">{{ isZh ? "实时效果预览" : "Live Watermark Preview" }}</span>
+                  <Badge variant="secondary" class="rounded px-2 py-0.5 text-[11px]" :class="watermarkDraft.enabled ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-muted text-muted-foreground'">
+                    {{ watermarkDraft.enabled ? (isZh ? "水印开启中" : "Watermark Active") : isZh ? "水印已关闭" : "Watermark Off" }}
+                  </Badge>
+                </div>
+                <div class="relative flex-1 min-h-[240px] overflow-hidden rounded-md border bg-background p-3.5 font-mono text-xs space-y-3">
+                  <div class="space-y-1 text-[11px]">
+                    <div class="text-sky-600 dark:text-sky-400">SELECT user_id, phone, total_amount, created_at</div>
+                    <div class="text-sky-600 dark:text-sky-400">FROM prod_orders.t_payment_records LIMIT 3;</div>
                   </div>
+                  <table class="w-full border-collapse border text-[11px]">
+                    <thead class="bg-muted/60 text-left text-muted-foreground">
+                      <tr>
+                        <th class="border px-2 py-1">user_id</th>
+                        <th class="border px-2 py-1">phone</th>
+                        <th class="border px-2 py-1">total_amount</th>
+                        <th class="border px-2 py-1">created_at</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td class="border px-2 py-1">104920</td>
+                        <td class="border px-2 py-1">13810928841</td>
+                        <td class="border px-2 py-1">12,480.00</td>
+                        <td class="border px-2 py-1">2026-12-24 09:42:11</td>
+                      </tr>
+                      <tr>
+                        <td class="border px-2 py-1">104921</td>
+                        <td class="border px-2 py-1">13900157723</td>
+                        <td class="border px-2 py-1">5,960.00</td>
+                        <td class="border px-2 py-1">2026-12-24 09:45:03</td>
+                      </tr>
+                      <tr>
+                        <td class="border px-2 py-1">104922</td>
+                        <td class="border px-2 py-1">18621049918</td>
+                        <td class="border px-2 py-1">39,200.00</td>
+                        <td class="border px-2 py-1">2026-12-24 09:51:47</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                  <TeamScreenWatermark preview-only :user="currentUser" :client-ip="clientIp || '10.24.8.15'" :settings="watermarkDraft" />
                 </div>
               </div>
-
-              <div class="pt-1 flex items-center justify-end gap-2 border-t">
-                <Button size="sm" class="h-8 px-4 text-xs" :disabled="watermarkSaving" @click="handleSaveWatermarkSettings">
-                  <Loader2 v-if="watermarkSaving" class="h-3.5 w-3.5 animate-spin mr-1.5" />
-                  <Sparkles v-else class="h-3.5 w-3.5 mr-1.5" />
-                  {{ isZh ? "保存并应用水印策略" : "Save Watermark Policy" }}
-                </Button>
-              </div>
-            </div>
-
-            <div class="col-span-12 lg:col-span-6 border rounded-lg p-4 flex flex-col gap-2.5 bg-background">
-              <div class="flex items-center justify-between text-xs">
-                <span class="font-semibold">{{ isZh ? "实时效果预览" : "Live Watermark Preview" }}</span>
-                <Badge variant="secondary" class="rounded px-2 py-0.5 text-[11px]" :class="watermarkDraft.enabled ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-muted text-muted-foreground'">
-                  {{ watermarkDraft.enabled ? (isZh ? "水印开启中" : "Watermark Active") : isZh ? "水印已关闭" : "Watermark Off" }}
-                </Badge>
-              </div>
-              <div class="relative flex-1 min-h-[240px] overflow-hidden rounded-md border bg-background p-3.5 font-mono text-xs space-y-3">
-                <div class="space-y-1 text-[11px]">
-                  <div class="text-sky-600 dark:text-sky-400">SELECT user_id, phone, total_amount, created_at</div>
-                  <div class="text-sky-600 dark:text-sky-400">FROM prod_orders.t_payment_records LIMIT 3;</div>
-                </div>
-                <table class="w-full border-collapse border text-[11px]">
-                  <thead class="bg-muted/60 text-left text-muted-foreground">
-                    <tr>
-                      <th class="border px-2 py-1">user_id</th>
-                      <th class="border px-2 py-1">phone</th>
-                      <th class="border px-2 py-1">total_amount</th>
-                      <th class="border px-2 py-1">created_at</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr>
-                      <td class="border px-2 py-1">104920</td>
-                      <td class="border px-2 py-1">13810928841</td>
-                      <td class="border px-2 py-1">12,480.00</td>
-                      <td class="border px-2 py-1">2026-12-24 09:42:11</td>
-                    </tr>
-                    <tr>
-                      <td class="border px-2 py-1">104921</td>
-                      <td class="border px-2 py-1">13900157723</td>
-                      <td class="border px-2 py-1">5,960.00</td>
-                      <td class="border px-2 py-1">2026-12-24 09:45:03</td>
-                    </tr>
-                    <tr>
-                      <td class="border px-2 py-1">104922</td>
-                      <td class="border px-2 py-1">18621049918</td>
-                      <td class="border px-2 py-1">39,200.00</td>
-                      <td class="border px-2 py-1">2026-12-24 09:51:47</td>
-                    </tr>
-                  </tbody>
-                </table>
-                <TeamScreenWatermark preview-only :user="currentUser" :client-ip="clientIp || '10.24.8.15'" :settings="watermarkDraft" />
-              </div>
-            </div>
             </div>
           </div>
 
