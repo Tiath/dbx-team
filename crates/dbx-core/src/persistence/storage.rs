@@ -12288,7 +12288,7 @@ mod tests {
     #[cfg(feature = "mq-admin")]
     use crate::mqtt::types::{MqttMessage, MqttMessageDirection};
     use crate::persistence::secret_codec::{managed_key_path, SecretCodec, SecretKeyPolicy};
-    use crate::saved_sql::{SavedSqlFile, SavedSqlFolder, SavedSqlLibrary, SavedSqlScope, SavedSqlTargetUpdate};
+    use crate::saved_sql::{SavedSqlFile, SavedSqlFolder, SavedSqlLibrary, SavedSqlTargetUpdate};
     use rusqlite::{Connection, TransactionBehavior};
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18119,6 +18119,7 @@ mod tests {
                     opened_at: None,
                     created_at: "created".into(),
                     updated_at: "updated".into(),
+                    scope: None,
                 })
                 .await
                 .unwrap();
