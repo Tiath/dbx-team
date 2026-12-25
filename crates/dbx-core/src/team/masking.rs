@@ -839,7 +839,7 @@ impl CompiledMaskingEngine {
                     &HashMap::new(),
                     &mut target_scope,
                 );
-                for extra in &update.from {
+                if let Some(extra) = &update.from {
                     register_update_from_tables(
                         extra,
                         default_database,

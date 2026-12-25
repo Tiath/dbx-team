@@ -42,7 +42,7 @@ pub async fn collect_snapshot(
     Json(request): Json<DocsSnapshotRequest>,
 ) -> Result<Json<SchemaSnapshot>, AppError> {
     let connection = load_connection(&state, &request.connection_id).await?;
-    let db_opt = request.database.as_deref().filter(|s| !s.trim().is_empty());
+    let db_opt = (!request.database.trim().is_empty()).then_some(request.database.trim());
     let ticket = dbx_core::team::team_begin_operation(
         &state.app,
         &request.connection_id,
