@@ -3804,12 +3804,21 @@ async function handleChangeOwnPassword() {
                       </div>
 
                       <!-- Matrix Table -->
-                      <div class="flex-1 min-h-0 border rounded-lg overflow-auto">
-                        <table class="w-full min-w-[740px] text-xs">
+                      <div class="flex-1 min-h-0 border rounded-lg overflow-auto [scrollbar-gutter:stable]">
+                        <table class="w-full min-w-[880px] table-fixed text-xs">
+                          <colgroup>
+                            <col />
+                            <col v-for="col in matrixPermColumns" :key="`usr-col-${col.key}`" class="w-[58px]" />
+                            <col class="w-[122px]" />
+                            <col class="w-[180px]" />
+                            <col class="w-[114px]" />
+                          </colgroup>
                           <thead class="sticky top-0 z-10 bg-muted/90 backdrop-blur border-b text-muted-foreground">
                             <tr>
-                              <th class="px-3 py-2 text-left font-medium whitespace-nowrap">{{ isZh ? `数据库 (${activeConnectionMap.get(matrixConnectionId)?.name || ""})` : "Database" }}</th>
-                              <th v-for="col in matrixPermColumns" :key="col.key" class="px-2 py-2 text-center font-medium whitespace-nowrap">
+                              <th class="px-3 py-2 text-left font-medium whitespace-nowrap">
+                                <div class="truncate" :title="isZh ? `数据库 (${activeConnectionMap.get(matrixConnectionId)?.name || ''})` : 'Database'">{{ isZh ? `数据库 (${activeConnectionMap.get(matrixConnectionId)?.name || ""})` : "Database" }}</div>
+                              </th>
+                              <th v-for="col in matrixPermColumns" :key="col.key" class="px-1.5 py-2 text-center font-medium whitespace-nowrap">
                                 <div>{{ col.label }}</div>
                                 <div class="font-mono text-[10px] font-normal opacity-75">{{ col.code }}</div>
                               </th>
@@ -3818,70 +3827,79 @@ async function handleChangeOwnPassword() {
                                   <span class="underline decoration-dotted cursor-help">{{ isZh ? "明文许可" : "Clearance" }}</span>
                                 </LightTooltip>
                               </th>
-                              <th class="px-2.5 py-2 text-center font-medium whitespace-nowrap">{{ isZh ? "有效期" : "Validity" }}</th>
+                              <th class="px-2 py-2 text-center font-medium whitespace-nowrap">{{ isZh ? "有效期" : "Validity" }}</th>
                               <th class="px-3 py-2 text-right font-medium whitespace-nowrap">{{ isZh ? "快捷预设" : "Presets" }}</th>
                             </tr>
                           </thead>
                           <tbody>
                             <!-- Wildcard (*) Row -->
                             <tr class="border-b bg-muted/30">
-                              <td class="px-3 py-2.5">
-                                <div class="flex items-center gap-1.5">
-                                  <span class="font-semibold">{{ isZh ? "* 全部数据库 (连接级通配)" : "* All Databases (Wildcard)" }}</span>
+                              <td class="px-3 py-2 align-middle">
+                                <div class="flex h-6 min-w-0 items-center gap-1.5">
+                                  <span class="truncate font-semibold" :title="isZh ? '* 全部数据库 (连接级通配)' : '* All Databases (Wildcard)'">{{ isZh ? "* 全部数据库 (连接级通配)" : "* All Databases (Wildcard)" }}</span>
                                   <LightTooltip v-if="inheritedTooltipForWildcard()" :text="isZh ? `用户组已继承: ${inheritedTooltipForWildcard()}` : `Inherited from group: ${inheritedTooltipForWildcard()}`">
-                                    <Badge variant="outline" class="rounded px-1.5 py-0 text-[10px] text-muted-foreground">{{ isZh ? "含组继承" : "Group" }}</Badge>
+                                    <Badge variant="outline" class="shrink-0 rounded px-1.5 py-0 text-[10px] text-muted-foreground">{{ isZh ? "含组继承" : "Group" }}</Badge>
                                   </LightTooltip>
                                 </div>
                               </td>
-                              <td v-for="col in matrixPermColumns" :key="`wc-${col.key}`" class="px-2 py-2.5 text-center">
-                                <Switch :model-value="matrixWildcardPerms[col.key]" size="sm" @update:model-value="(val) => setMatrixWildcardCell(col.key, Boolean(val))" />
+                              <td v-for="col in matrixPermColumns" :key="`wc-${col.key}`" class="px-1.5 py-2 text-center align-middle">
+                                <div class="flex h-6 items-center justify-center">
+                                  <Switch :model-value="matrixWildcardPerms[col.key]" size="sm" @update:model-value="(val) => setMatrixWildcardCell(col.key, Boolean(val))" />
+                                </div>
                               </td>
-                              <td class="px-2 py-2 text-center whitespace-nowrap">
-                                <Select v-if="hasAnyPerm(matrixWildcardPerms)" :model-value="matrixWildcardClearance" @update:model-value="(val) => setMatrixRowClearance('wildcard', val)">
-                                  <SelectTrigger size="sm" :class="`h-6 w-[106px] mx-auto px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
-                                  <SelectContent>
-                                    <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
-                                    <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
-                                    <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
-                                    <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
-                                  </SelectContent>
-                                </Select>
-                                <span v-else class="text-muted-foreground/50">-</span>
+                              <td class="px-2 py-2 text-center align-middle whitespace-nowrap">
+                                <div class="flex h-6 items-center justify-center">
+                                  <Select v-if="hasAnyPerm(matrixWildcardPerms)" :model-value="matrixWildcardClearance" @update:model-value="(val) => setMatrixRowClearance('wildcard', val)">
+                                    <SelectTrigger size="sm" :class="`h-6 data-[size=sm]:h-6 w-[106px] py-0 px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                                    <SelectContent>
+                                      <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
+                                      <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
+                                      <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
+                                      <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
+                                    </SelectContent>
+                                  </Select>
+                                  <span v-else class="inline-flex h-6 w-[106px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                                </div>
                               </td>
-                              <td class="px-2.5 py-2 text-center whitespace-nowrap">
-                                <TeamGrantDeadlinePicker
-                                  v-if="hasAnyPerm(matrixWildcardPerms)"
-                                  :now-unix-sec="nowUnixSec"
-                                  :is-zh="isZh"
-                                  :locale="String(locale)"
-                                  align="center"
-                                  show-preset-bar
-                                  :active-preset="rowValidityActivePreset(matrixWildcardValidity)"
-                                  :current-expires-at="rowValidityCurrentExpiresAt(matrixWildcardValidity)"
-                                  :model-value="rowValidityCurrentExpiresAt(matrixWildcardValidity)"
-                                  @select-preset="(preset) => setMatrixRowPreset('wildcard', preset)"
-                                  @extend="(secs) => extendMatrixRowValidity('wildcard', secs)"
-                                  @apply="(ts) => setMatrixRowCustomTimestamp('wildcard', ts)"
-                                >
-                                  <template #trigger="{ open }">
-                                    <button
-                                      type="button"
-                                      class="inline-flex h-6 min-w-[128px] max-w-[196px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] transition-colors cursor-pointer"
-                                      :class="isRowValidityTemporary(matrixWildcardValidity) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
-                                    >
-                                      <span class="truncate">{{ rowValidityDisplayText(matrixWildcardValidity) }}</span>
-                                      <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
-                                    </button>
-                                  </template>
-                                </TeamGrantDeadlinePicker>
-                                <span v-else class="text-muted-foreground/50">-</span>
+                              <td class="px-2 py-2 text-center align-middle whitespace-nowrap">
+                                <div class="flex h-6 items-center justify-center">
+                                  <TeamGrantDeadlinePicker
+                                    v-if="hasAnyPerm(matrixWildcardPerms)"
+                                    :now-unix-sec="nowUnixSec"
+                                    :is-zh="isZh"
+                                    :locale="String(locale)"
+                                    align="center"
+                                    show-preset-bar
+                                    :active-preset="rowValidityActivePreset(matrixWildcardValidity)"
+                                    :current-expires-at="rowValidityCurrentExpiresAt(matrixWildcardValidity)"
+                                    :model-value="rowValidityCurrentExpiresAt(matrixWildcardValidity)"
+                                    @select-preset="(preset) => setMatrixRowPreset('wildcard', preset)"
+                                    @extend="(secs) => extendMatrixRowValidity('wildcard', secs)"
+                                    @apply="(ts) => setMatrixRowCustomTimestamp('wildcard', ts)"
+                                  >
+                                    <template #trigger="{ open }">
+                                      <button
+                                        type="button"
+                                        :title="rowValidityDisplayText(matrixWildcardValidity)"
+                                        class="inline-flex h-6 w-[164px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] tabular-nums transition-colors cursor-pointer"
+                                        :class="isRowValidityTemporary(matrixWildcardValidity) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
+                                      >
+                                        <span class="truncate">{{ rowValidityDisplayText(matrixWildcardValidity) }}</span>
+                                        <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
+                                      </button>
+                                    </template>
+                                  </TeamGrantDeadlinePicker>
+                                  <span v-else class="inline-flex h-6 w-[164px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                                </div>
                               </td>
-                              <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
-                                <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
-                                <span class="text-muted-foreground/40">·</span>
-                                <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
-                                <span class="text-muted-foreground/40">·</span>
-                                <button type="button" class="text-[11px] text-muted-foreground hover:text-foreground hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'clear')">{{ isZh ? "清空" : "Clear" }}</button>
+                              <td class="px-3 py-2 text-right align-middle whitespace-nowrap">
+                                <div class="flex h-6 items-center justify-end gap-1">
+                                  <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
+                                  <span class="text-muted-foreground/40">·</span>
+                                  <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
+                                  <span class="text-muted-foreground/40">·</span>
+                                  <button type="button" class="text-[11px] text-muted-foreground hover:text-foreground hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'clear')">{{ isZh ? "清空" : "Clear" }}</button>
+                                </div>
                               </td>
                             </tr>
 
@@ -3898,63 +3916,72 @@ async function handleChangeOwnPassword() {
                             </tr>
 
                             <tr v-for="dbName in visibleMatrixDatabases" :key="dbName" class="border-b last:border-b-0 hover:bg-muted/30">
-                              <td class="px-3 py-2">
-                                <div class="flex items-center gap-1.5">
-                                  <span class="font-mono font-medium">{{ dbName }}</span>
+                              <td class="px-3 py-1.5 align-middle">
+                                <div class="flex h-6 min-w-0 items-center gap-1.5">
+                                  <span class="truncate font-mono font-medium" :title="dbName">{{ dbName }}</span>
                                   <LightTooltip v-if="inheritedTooltipForDb(dbName)" :text="isZh ? `用户组继承权限: ${inheritedTooltipForDb(dbName)}` : `Group inherited: ${inheritedTooltipForDb(dbName)}`">
-                                    <Badge variant="outline" class="rounded px-1.5 py-0 text-[10px] text-muted-foreground">{{ isZh ? "组继承" : "Group" }}</Badge>
+                                    <Badge variant="outline" class="shrink-0 rounded px-1.5 py-0 text-[10px] text-muted-foreground">{{ isZh ? "组继承" : "Group" }}</Badge>
                                   </LightTooltip>
                                 </div>
                               </td>
-                              <td v-for="col in matrixPermColumns" :key="`${dbName}-${col.key}`" class="px-2 py-2 text-center">
-                                <Switch :model-value="getMatrixDbCell(dbName, col.key)" size="sm" @update:model-value="(val) => setMatrixDbCell(dbName, col.key, Boolean(val))" />
+                              <td v-for="col in matrixPermColumns" :key="`${dbName}-${col.key}`" class="px-1.5 py-1.5 text-center align-middle">
+                                <div class="flex h-6 items-center justify-center">
+                                  <Switch :model-value="getMatrixDbCell(dbName, col.key)" size="sm" @update:model-value="(val) => setMatrixDbCell(dbName, col.key, Boolean(val))" />
+                                </div>
                               </td>
-                              <td class="px-2 py-2 text-center whitespace-nowrap">
-                                <Select v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])" :model-value="getMatrixDbClearance(dbName)" @update:model-value="(val) => setMatrixRowClearance(dbName, val)">
-                                  <SelectTrigger size="sm" :class="`h-6 w-[106px] mx-auto px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
-                                  <SelectContent>
-                                    <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
-                                    <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
-                                    <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
-                                    <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
-                                  </SelectContent>
-                                </Select>
-                                <span v-else class="text-muted-foreground/50">-</span>
+                              <td class="px-2 py-1.5 text-center align-middle whitespace-nowrap">
+                                <div class="flex h-6 items-center justify-center">
+                                  <Select v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])" :model-value="getMatrixDbClearance(dbName)" @update:model-value="(val) => setMatrixRowClearance(dbName, val)">
+                                    <SelectTrigger size="sm" :class="`h-6 data-[size=sm]:h-6 w-[106px] py-0 px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                                    <SelectContent>
+                                      <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
+                                      <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
+                                      <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
+                                      <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
+                                    </SelectContent>
+                                  </Select>
+                                  <span v-else class="inline-flex h-6 w-[106px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                                </div>
                               </td>
-                              <td class="px-2.5 py-2 text-center whitespace-nowrap">
-                                <TeamGrantDeadlinePicker
-                                  v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])"
-                                  :now-unix-sec="nowUnixSec"
-                                  :is-zh="isZh"
-                                  :locale="String(locale)"
-                                  align="center"
-                                  show-preset-bar
-                                  :active-preset="rowValidityActivePreset(getMatrixDbValidity(dbName))"
-                                  :current-expires-at="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
-                                  :model-value="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
-                                  @select-preset="(preset) => setMatrixRowPreset(dbName, preset)"
-                                  @extend="(secs) => extendMatrixRowValidity(dbName, secs)"
-                                  @apply="(ts) => setMatrixRowCustomTimestamp(dbName, ts)"
-                                >
-                                  <template #trigger="{ open }">
-                                    <button
-                                      type="button"
-                                      class="inline-flex h-6 min-w-[128px] max-w-[196px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] transition-colors cursor-pointer"
-                                      :class="isRowValidityTemporary(getMatrixDbValidity(dbName)) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
-                                    >
-                                      <span class="truncate">{{ rowValidityDisplayText(getMatrixDbValidity(dbName)) }}</span>
-                                      <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
-                                    </button>
-                                  </template>
-                                </TeamGrantDeadlinePicker>
-                                <span v-else class="text-muted-foreground/50">-</span>
+                              <td class="px-2 py-1.5 text-center align-middle whitespace-nowrap">
+                                <div class="flex h-6 items-center justify-center">
+                                  <TeamGrantDeadlinePicker
+                                    v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])"
+                                    :now-unix-sec="nowUnixSec"
+                                    :is-zh="isZh"
+                                    :locale="String(locale)"
+                                    align="center"
+                                    show-preset-bar
+                                    :active-preset="rowValidityActivePreset(getMatrixDbValidity(dbName))"
+                                    :current-expires-at="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
+                                    :model-value="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
+                                    @select-preset="(preset) => setMatrixRowPreset(dbName, preset)"
+                                    @extend="(secs) => extendMatrixRowValidity(dbName, secs)"
+                                    @apply="(ts) => setMatrixRowCustomTimestamp(dbName, ts)"
+                                  >
+                                    <template #trigger="{ open }">
+                                      <button
+                                        type="button"
+                                        :title="rowValidityDisplayText(getMatrixDbValidity(dbName))"
+                                        class="inline-flex h-6 w-[164px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] tabular-nums transition-colors cursor-pointer"
+                                        :class="isRowValidityTemporary(getMatrixDbValidity(dbName)) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
+                                      >
+                                        <span class="truncate">{{ rowValidityDisplayText(getMatrixDbValidity(dbName)) }}</span>
+                                        <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
+                                      </button>
+                                    </template>
+                                  </TeamGrantDeadlinePicker>
+                                  <span v-else class="inline-flex h-6 w-[164px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                                </div>
                               </td>
-                              <td class="px-3 py-2 text-right whitespace-nowrap space-x-1">
-                                <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
-                                <span class="text-muted-foreground/40">·</span>
-                                <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
-                                <span class="text-muted-foreground/40">·</span>
-                                <button type="button" class="text-[11px] text-muted-foreground hover:text-foreground hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'clear')">{{ isZh ? "清空" : "Clear" }}</button>
+                              <td class="px-3 py-1.5 text-right align-middle whitespace-nowrap">
+                                <div class="flex h-6 items-center justify-end gap-1">
+                                  <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
+                                  <span class="text-muted-foreground/40">·</span>
+                                  <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
+                                  <span class="text-muted-foreground/40">·</span>
+                                  <button type="button" class="text-[11px] text-muted-foreground hover:text-foreground hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'clear')">{{ isZh ? "清空" : "Clear" }}</button>
+                                </div>
                               </td>
                             </tr>
                           </tbody>
@@ -4209,72 +4236,98 @@ async function handleChangeOwnPassword() {
                       {{ isZh ? `提示：自动枚举目标连接库列表失败（${databaseDiscoveryError}），您仍可在上方手动输入库名添加授权行。` : `Auto-discovery unavailable (${databaseDiscoveryError}); add database names manually above.` }}
                     </div>
 
-                    <div class="flex-1 min-h-0 border rounded-lg overflow-auto">
-                      <table class="w-full min-w-[740px] text-xs">
+                    <div class="flex-1 min-h-0 border rounded-lg overflow-auto [scrollbar-gutter:stable]">
+                      <table class="w-full min-w-[880px] table-fixed text-xs">
+                        <colgroup>
+                          <col />
+                          <col v-for="col in matrixPermColumns" :key="`grp-col-${col.key}`" class="w-[58px]" />
+                          <col class="w-[122px]" />
+                          <col class="w-[180px]" />
+                          <col class="w-[114px]" />
+                        </colgroup>
                         <thead class="sticky top-0 z-10 bg-muted/90 backdrop-blur border-b text-muted-foreground">
                           <tr>
-                            <th class="px-3 py-2 text-left font-medium whitespace-nowrap">{{ isZh ? `数据库 (${activeConnectionMap.get(matrixConnectionId)?.name || ""})` : "Database" }}</th>
-                            <th v-for="col in matrixPermColumns" :key="col.key" class="px-2 py-2 text-center font-medium whitespace-nowrap">
+                            <th class="px-3 py-2 text-left font-medium whitespace-nowrap">
+                              <div class="truncate" :title="isZh ? `数据库 (${activeConnectionMap.get(matrixConnectionId)?.name || ''})` : 'Database'">{{ isZh ? `数据库 (${activeConnectionMap.get(matrixConnectionId)?.name || ""})` : "Database" }}</div>
+                            </th>
+                            <th v-for="col in matrixPermColumns" :key="col.key" class="px-1.5 py-2 text-center font-medium whitespace-nowrap">
                               <div>{{ col.label }}</div>
                               <div class="font-mono text-[10px] font-normal opacity-75">{{ col.code }}</div>
                             </th>
-                            <th class="px-2 py-2 text-center font-medium whitespace-nowrap">{{ isZh ? "明文许可" : "Clearance" }}</th>
-                            <th class="px-2.5 py-2 text-center font-medium whitespace-nowrap">{{ isZh ? "有效期" : "Validity" }}</th>
+                            <th class="px-2 py-2 text-center font-medium whitespace-nowrap">
+                              <LightTooltip :text="isZh ? '敏感字段访问等级：默认 L1 仅看动态脱敏值；临时排障可搭配右侧限时有效期授予 L2~L4 明文许可，到期秒级自动回落 L1' : 'Plaintext clearance for masked columns (L1 = masked only; L2~L4 = plaintext up to level)'">
+                                <span class="underline decoration-dotted cursor-help">{{ isZh ? "明文许可" : "Clearance" }}</span>
+                              </LightTooltip>
+                            </th>
+                            <th class="px-2 py-2 text-center font-medium whitespace-nowrap">{{ isZh ? "有效期" : "Validity" }}</th>
                             <th class="px-3 py-2 text-right font-medium whitespace-nowrap">{{ isZh ? "快捷预设" : "Presets" }}</th>
                           </tr>
                         </thead>
                         <tbody>
                           <tr class="border-b bg-muted/30">
-                            <td class="px-3 py-2.5 font-semibold">{{ isZh ? "* 全部数据库 (连接级通配)" : "* All Databases (Wildcard)" }}</td>
-                            <td v-for="col in matrixPermColumns" :key="`gwc-${col.key}`" class="px-2 py-2.5 text-center">
-                              <Switch :model-value="matrixWildcardPerms[col.key]" size="sm" @update:model-value="(val) => setMatrixWildcardCell(col.key, Boolean(val))" />
+                            <td class="px-3 py-2 align-middle">
+                              <div class="flex h-6 min-w-0 items-center">
+                                <span class="truncate font-semibold" :title="isZh ? '* 全部数据库 (连接级通配)' : '* All Databases (Wildcard)'">{{ isZh ? "* 全部数据库 (连接级通配)" : "* All Databases (Wildcard)" }}</span>
+                              </div>
                             </td>
-                            <td class="px-2 py-2 text-center whitespace-nowrap">
-                              <Select v-if="hasAnyPerm(matrixWildcardPerms)" :model-value="matrixWildcardClearance" @update:model-value="(val) => setMatrixRowClearance('wildcard', val)">
-                                <SelectTrigger size="sm" :class="`h-6 w-[106px] mx-auto px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
-                                <SelectContent>
-                                  <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
-                                  <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
-                                  <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
-                                  <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
-                                </SelectContent>
-                              </Select>
-                              <span v-else class="text-muted-foreground/50">-</span>
+                            <td v-for="col in matrixPermColumns" :key="`gwc-${col.key}`" class="px-1.5 py-2 text-center align-middle">
+                              <div class="flex h-6 items-center justify-center">
+                                <Switch :model-value="matrixWildcardPerms[col.key]" size="sm" @update:model-value="(val) => setMatrixWildcardCell(col.key, Boolean(val))" />
+                              </div>
                             </td>
-                            <td class="px-2.5 py-2 text-center whitespace-nowrap">
-                              <TeamGrantDeadlinePicker
-                                v-if="hasAnyPerm(matrixWildcardPerms)"
-                                :now-unix-sec="nowUnixSec"
-                                :is-zh="isZh"
-                                :locale="String(locale)"
-                                align="center"
-                                show-preset-bar
-                                :active-preset="rowValidityActivePreset(matrixWildcardValidity)"
-                                :current-expires-at="rowValidityCurrentExpiresAt(matrixWildcardValidity)"
-                                :model-value="rowValidityCurrentExpiresAt(matrixWildcardValidity)"
-                                @select-preset="(preset) => setMatrixRowPreset('wildcard', preset)"
-                                @extend="(secs) => extendMatrixRowValidity('wildcard', secs)"
-                                @apply="(ts) => setMatrixRowCustomTimestamp('wildcard', ts)"
-                              >
-                                <template #trigger="{ open }">
-                                  <button
-                                    type="button"
-                                    class="inline-flex h-6 min-w-[128px] max-w-[196px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] transition-colors cursor-pointer"
-                                    :class="isRowValidityTemporary(matrixWildcardValidity) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
-                                  >
-                                    <span class="truncate">{{ rowValidityDisplayText(matrixWildcardValidity) }}</span>
-                                    <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
-                                  </button>
-                                </template>
-                              </TeamGrantDeadlinePicker>
-                              <span v-else class="text-muted-foreground/50">-</span>
+                            <td class="px-2 py-2 text-center align-middle whitespace-nowrap">
+                              <div class="flex h-6 items-center justify-center">
+                                <Select v-if="hasAnyPerm(matrixWildcardPerms)" :model-value="matrixWildcardClearance" @update:model-value="(val) => setMatrixRowClearance('wildcard', val)">
+                                  <SelectTrigger size="sm" :class="`h-6 data-[size=sm]:h-6 w-[106px] py-0 px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
+                                    <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
+                                    <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
+                                    <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                                <span v-else class="inline-flex h-6 w-[106px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                              </div>
                             </td>
-                            <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
-                              <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
-                              <span class="text-muted-foreground/40">·</span>
-                              <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
-                              <span class="text-muted-foreground/40">·</span>
-                              <button type="button" class="text-[11px] text-muted-foreground hover:text-foreground hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'clear')">{{ isZh ? "清空" : "Clear" }}</button>
+                            <td class="px-2 py-2 text-center align-middle whitespace-nowrap">
+                              <div class="flex h-6 items-center justify-center">
+                                <TeamGrantDeadlinePicker
+                                  v-if="hasAnyPerm(matrixWildcardPerms)"
+                                  :now-unix-sec="nowUnixSec"
+                                  :is-zh="isZh"
+                                  :locale="String(locale)"
+                                  align="center"
+                                  show-preset-bar
+                                  :active-preset="rowValidityActivePreset(matrixWildcardValidity)"
+                                  :current-expires-at="rowValidityCurrentExpiresAt(matrixWildcardValidity)"
+                                  :model-value="rowValidityCurrentExpiresAt(matrixWildcardValidity)"
+                                  @select-preset="(preset) => setMatrixRowPreset('wildcard', preset)"
+                                  @extend="(secs) => extendMatrixRowValidity('wildcard', secs)"
+                                  @apply="(ts) => setMatrixRowCustomTimestamp('wildcard', ts)"
+                                >
+                                  <template #trigger="{ open }">
+                                    <button
+                                      type="button"
+                                      :title="rowValidityDisplayText(matrixWildcardValidity)"
+                                      class="inline-flex h-6 w-[164px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] tabular-nums transition-colors cursor-pointer"
+                                      :class="isRowValidityTemporary(matrixWildcardValidity) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
+                                    >
+                                      <span class="truncate">{{ rowValidityDisplayText(matrixWildcardValidity) }}</span>
+                                      <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
+                                    </button>
+                                  </template>
+                                </TeamGrantDeadlinePicker>
+                                <span v-else class="inline-flex h-6 w-[164px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                              </div>
+                            </td>
+                            <td class="px-3 py-2 text-right align-middle whitespace-nowrap">
+                              <div class="flex h-6 items-center justify-end gap-1">
+                                <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
+                                <span class="text-muted-foreground/40">·</span>
+                                <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
+                                <span class="text-muted-foreground/40">·</span>
+                                <button type="button" class="text-[11px] text-muted-foreground hover:text-foreground hover:underline cursor-pointer" @click="applyRowPreset('wildcard', 'clear')">{{ isZh ? "清空" : "Clear" }}</button>
+                              </div>
                             </td>
                           </tr>
 
@@ -4291,56 +4344,69 @@ async function handleChangeOwnPassword() {
                           </tr>
 
                           <tr v-for="dbName in visibleMatrixDatabases" :key="`grp-${dbName}`" class="border-b last:border-b-0 hover:bg-muted/30">
-                            <td class="px-3 py-2 font-mono font-medium">{{ dbName }}</td>
-                            <td v-for="col in matrixPermColumns" :key="`grp-${dbName}-${col.key}`" class="px-2 py-2 text-center">
-                              <Switch :model-value="getMatrixDbCell(dbName, col.key)" size="sm" @update:model-value="(val) => setMatrixDbCell(dbName, col.key, Boolean(val))" />
+                            <td class="px-3 py-1.5 align-middle">
+                              <div class="flex h-6 min-w-0 items-center">
+                                <span class="truncate font-mono font-medium" :title="dbName">{{ dbName }}</span>
+                              </div>
                             </td>
-                            <td class="px-2 py-2 text-center whitespace-nowrap">
-                              <Select v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])" :model-value="getMatrixDbClearance(dbName)" @update:model-value="(val) => setMatrixRowClearance(dbName, val)">
-                                <SelectTrigger size="sm" :class="`h-6 w-[106px] mx-auto px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
-                                <SelectContent>
-                                  <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
-                                  <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
-                                  <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
-                                  <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
-                                </SelectContent>
-                              </Select>
-                              <span v-else class="text-muted-foreground/50">-</span>
+                            <td v-for="col in matrixPermColumns" :key="`grp-${dbName}-${col.key}`" class="px-1.5 py-1.5 text-center align-middle">
+                              <div class="flex h-6 items-center justify-center">
+                                <Switch :model-value="getMatrixDbCell(dbName, col.key)" size="sm" @update:model-value="(val) => setMatrixDbCell(dbName, col.key, Boolean(val))" />
+                              </div>
                             </td>
-                            <td class="px-2.5 py-2 text-center whitespace-nowrap">
-                              <TeamGrantDeadlinePicker
-                                v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])"
-                                :now-unix-sec="nowUnixSec"
-                                :is-zh="isZh"
-                                :locale="String(locale)"
-                                align="center"
-                                show-preset-bar
-                                :active-preset="rowValidityActivePreset(getMatrixDbValidity(dbName))"
-                                :current-expires-at="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
-                                :model-value="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
-                                @select-preset="(preset) => setMatrixRowPreset(dbName, preset)"
-                                @extend="(secs) => extendMatrixRowValidity(dbName, secs)"
-                                @apply="(ts) => setMatrixRowCustomTimestamp(dbName, ts)"
-                              >
-                                <template #trigger="{ open }">
-                                  <button
-                                    type="button"
-                                    class="inline-flex h-6 min-w-[128px] max-w-[196px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] transition-colors cursor-pointer"
-                                    :class="isRowValidityTemporary(getMatrixDbValidity(dbName)) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
-                                  >
-                                    <span class="truncate">{{ rowValidityDisplayText(getMatrixDbValidity(dbName)) }}</span>
-                                    <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
-                                  </button>
-                                </template>
-                              </TeamGrantDeadlinePicker>
-                              <span v-else class="text-muted-foreground/50">-</span>
+                            <td class="px-2 py-1.5 text-center align-middle whitespace-nowrap">
+                              <div class="flex h-6 items-center justify-center">
+                                <Select v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])" :model-value="getMatrixDbClearance(dbName)" @update:model-value="(val) => setMatrixRowClearance(dbName, val)">
+                                  <SelectTrigger size="sm" :class="`h-6 data-[size=sm]:h-6 w-[106px] py-0 px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
+                                    <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
+                                    <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
+                                    <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                                <span v-else class="inline-flex h-6 w-[106px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                              </div>
                             </td>
-                            <td class="px-3 py-2 text-right whitespace-nowrap space-x-1">
-                              <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
-                              <span class="text-muted-foreground/40">·</span>
-                              <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
-                              <span class="text-muted-foreground/40">·</span>
-                              <button type="button" class="text-[11px] text-muted-foreground hover:text-foreground hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'clear')">{{ isZh ? "清空" : "Clear" }}</button>
+                            <td class="px-2 py-1.5 text-center align-middle whitespace-nowrap">
+                              <div class="flex h-6 items-center justify-center">
+                                <TeamGrantDeadlinePicker
+                                  v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])"
+                                  :now-unix-sec="nowUnixSec"
+                                  :is-zh="isZh"
+                                  :locale="String(locale)"
+                                  align="center"
+                                  show-preset-bar
+                                  :active-preset="rowValidityActivePreset(getMatrixDbValidity(dbName))"
+                                  :current-expires-at="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
+                                  :model-value="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
+                                  @select-preset="(preset) => setMatrixRowPreset(dbName, preset)"
+                                  @extend="(secs) => extendMatrixRowValidity(dbName, secs)"
+                                  @apply="(ts) => setMatrixRowCustomTimestamp(dbName, ts)"
+                                >
+                                  <template #trigger="{ open }">
+                                    <button
+                                      type="button"
+                                      :title="rowValidityDisplayText(getMatrixDbValidity(dbName))"
+                                      class="inline-flex h-6 w-[164px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] tabular-nums transition-colors cursor-pointer"
+                                      :class="isRowValidityTemporary(getMatrixDbValidity(dbName)) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
+                                    >
+                                      <span class="truncate">{{ rowValidityDisplayText(getMatrixDbValidity(dbName)) }}</span>
+                                      <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
+                                    </button>
+                                  </template>
+                                </TeamGrantDeadlinePicker>
+                                <span v-else class="inline-flex h-6 w-[164px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                              </div>
+                            </td>
+                            <td class="px-3 py-1.5 text-right align-middle whitespace-nowrap">
+                              <div class="flex h-6 items-center justify-end gap-1">
+                                <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
+                                <span class="text-muted-foreground/40">·</span>
+                                <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
+                                <span class="text-muted-foreground/40">·</span>
+                                <button type="button" class="text-[11px] text-muted-foreground hover:text-foreground hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'clear')">{{ isZh ? "清空" : "Clear" }}</button>
+                              </div>
                             </td>
                           </tr>
                         </tbody>
