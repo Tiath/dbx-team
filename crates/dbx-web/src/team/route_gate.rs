@@ -67,6 +67,7 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
             _ if path.starts_with("team/users")
                 || path.starts_with("team/groups")
                 || path.starts_with("team/grants")
+                || path.starts_with("team/masking/")
                 || path.starts_with("team/sessions")
                 || path.starts_with("team/mcp/tokens")
                 || path.starts_with("team/connections/") =>
@@ -280,9 +281,72 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
     None
 }
 
+/// Explicit Data-Masking Security Policy for every HTTP API route in `dbx-web`.
+/// Any route returning `None` is rejected `403 Forbidden` Fail-Closed in Team Mode,
+/// ensuring newly added future endpoints can never silently bypass dynamic data masking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteDataPolicy {
+    /// Route handles only auth, IAM, audit logs, schema DDL metadata, configuration, or task/session state (no business table/document values).
+    NoBusinessData,
+    /// Route reads or exports business rows, LOBs, or JSON documents that pass through `dbx-core` dynamic masking & AST lineage gates.
+    MaskedAtCore,
+    /// Route executes opaque native dumps, whole-table diff/transfer, or procedural debuggers that Fail-Closed when sensitive rules apply above clearance.
+    RequiresFullClearanceWhenSensitive,
+}
+
+pub fn classify_route_data_policy(method: &Method, suffix: &str) -> Option<RouteDataPolicy> {
+    let path = suffix.trim_matches('/');
+    // First require a valid registered RouteCapability (unknown routes remain None -> Fail-Closed 403).
+    let cap = classify_api_route(method, path)?;
+
+    // 1. Opaque native dumps, whole-table transfers/diffs, and interactive procedural debuggers
+    //    cannot perform SQL AST projection masking and MUST enforce Fail-Closed full clearance when sensitive rules apply.
+    if path.starts_with("database-export/")
+        || path.starts_with("mongo/dump")
+        || path.starts_with("mongo/export")
+        || path == "document-store/download-gridfs-file"
+        || path.starts_with("data-compare/")
+        || path.starts_with("transfer/")
+        || path.starts_with("pl-debug/")
+    {
+        return Some(RouteDataPolicy::RequiresFullClearanceWhenSensitive);
+    }
+
+    // 2. Business data read / query / export / AI tool / KV & MQ endpoints whose payloads
+    //    funnel through `dbx-core` dynamic masking, LOB handle tracking, or JSON document masking.
+    if path.starts_with("query/")
+        || path.starts_with("table-export/")
+        || path.starts_with("query-result-export/")
+        || path.starts_with("export/")
+        || path.starts_with("text-export/")
+        || path.starts_with("mongo/")
+        || path.starts_with("document-store/")
+        || path.starts_with("document/")
+        || path.starts_with("vector/")
+        || path.starts_with("redis/")
+        || path.starts_with("consul/")
+        || path.starts_with("etcd/")
+        || path.starts_with("zookeeper/")
+        || path.starts_with("hbase/")
+        || path.starts_with("nacos/")
+        || path.starts_with("mq/")
+        || path.starts_with("import/")
+        || path.starts_with("table-import/")
+        || path.starts_with("sql-file/")
+        || path == "plugin/data/query"
+        || path.starts_with("tab-runtime-cache")
+        || (path.starts_with("ai/") && cap == RouteCapability::DatabaseMember)
+    {
+        return Some(RouteDataPolicy::MaskedAtCore);
+    }
+
+    // 3. Remaining authenticated/public/admin/schema/DDL/task-metadata endpoints carry no business table rows.
+    Some(RouteDataPolicy::NoBusinessData)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{classify_api_route, RouteCapability};
+    use super::{classify_api_route, classify_route_data_policy, RouteCapability, RouteDataPolicy};
     use axum::http::Method;
     use dbx_core::team::TeamRole;
 
@@ -310,6 +374,11 @@ mod tests {
             (Method::GET, "update/check"),
             (Method::POST, "team/users"),
             (Method::POST, "team/grants"),
+            (Method::GET, "team/masking/policy"),
+            (Method::PUT, "team/masking/policy"),
+            (Method::GET, "team/masking/rules"),
+            (Method::POST, "team/masking/rules"),
+            (Method::DELETE, "team/masking/rules/rule-1"),
             (Method::GET, "team/mcp/tokens"),
             (Method::DELETE, "team/mcp/tokens/tok-1"),
             (Method::GET, "team/connections/conn-1/databases"),
@@ -511,12 +580,16 @@ mod tests {
         ];
         let mut checked = 0usize;
         let mut unclassified = Vec::new();
+        let mut unclassified_data_policy = Vec::new();
         for (file, src) in sources {
             for (method, raw_path) in extract_mounted_routes(src) {
                 let sample_path = sample_path_from_route_pattern(&raw_path);
                 checked += 1;
                 if classify_api_route(&method, &sample_path).is_none() {
                     unclassified.push(format!("[{file}] {method} {raw_path} (tested as '{sample_path}')"));
+                }
+                if classify_route_data_policy(&method, &sample_path).is_none() {
+                    unclassified_data_policy.push(format!("[{file}] {method} {raw_path} (tested as '{sample_path}')"));
                 }
             }
         }
@@ -527,6 +600,35 @@ mod tests {
             unclassified.len(),
             unclassified.join("\n")
         );
+        assert!(
+            unclassified_data_policy.is_empty(),
+            "Found {} mounted web API route(s) missing from classify_route_data_policy:\n{}",
+            unclassified_data_policy.len(),
+            unclassified_data_policy.join("\n")
+        );
+
+        assert_eq!(classify_route_data_policy(&Method::POST, "query/execute"), Some(RouteDataPolicy::MaskedAtCore));
+        assert_eq!(
+            classify_route_data_policy(&Method::POST, "table-export/start"),
+            Some(RouteDataPolicy::MaskedAtCore)
+        );
+        assert_eq!(
+            classify_route_data_policy(&Method::POST, "database-export/start"),
+            Some(RouteDataPolicy::RequiresFullClearanceWhenSensitive)
+        );
+        assert_eq!(
+            classify_route_data_policy(&Method::POST, "transfer/start"),
+            Some(RouteDataPolicy::RequiresFullClearanceWhenSensitive)
+        );
+        assert_eq!(
+            classify_route_data_policy(&Method::POST, "data-compare/prepare-from-tables"),
+            Some(RouteDataPolicy::RequiresFullClearanceWhenSensitive)
+        );
+        assert_eq!(
+            classify_route_data_policy(&Method::GET, "team/masking/policy"),
+            Some(RouteDataPolicy::NoBusinessData)
+        );
+        assert_eq!(classify_route_data_policy(&Method::POST, "unknown/unregistered"), None);
     }
 
     #[test]

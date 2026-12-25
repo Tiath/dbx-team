@@ -787,6 +787,30 @@ pub async fn execute_tool_scoped(
     db_type: &DatabaseType,
     sql_permissions: AgentSqlPermissions,
 ) -> ToolResult {
+    crate::team::with_ai_masking_channel_active(execute_tool_scoped_inner(
+        tool_call,
+        state,
+        connection_id,
+        database,
+        database_scope,
+        default_schema,
+        db_type,
+        sql_permissions,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_tool_scoped_inner(
+    tool_call: &ToolCall,
+    state: &Arc<AppState>,
+    connection_id: &str,
+    database: &str,
+    database_scope: &[String],
+    default_schema: Option<&str>,
+    db_type: &DatabaseType,
+    sql_permissions: AgentSqlPermissions,
+) -> ToolResult {
     // Agent loops for different conversations may share a physical connection.
     // Lock only the database tool future; model generation and non-DB tools stay
     // concurrent. Dropping a cancelled future releases either the waiter or the
@@ -1294,7 +1318,7 @@ pub async fn execute_query_tool_with_result(
     // Same database-tool lock as `execute_tool_scoped`: agent loops may share
     // one physical connection, so only one database tool future runs at a time.
     let _connection_guard = connection_tool_lock(connection_id).lock_owned().await;
-    match execute_execute_query_with_result(
+    match crate::team::with_ai_masking_channel_active(execute_execute_query_with_result(
         tool_call,
         state,
         connection_id,
@@ -1302,7 +1326,7 @@ pub async fn execute_query_tool_with_result(
         default_schema,
         db_type,
         sql_permissions,
-    )
+    ))
     .await
     {
         Ok((content, result)) => (
@@ -1644,11 +1668,15 @@ fn format_query_string_cell(value: &str, window: QueryCellWindow) -> String {
 /// Append server messages in the same style as the MCP `format_query_result`
 /// renderer: a `Server messages:` section with `- SEVERITY: message` lines.
 fn append_server_messages(mut output: String, messages: &[QueryMessage]) -> String {
-    if messages.is_empty() {
+    let visible: Vec<&QueryMessage> = messages
+        .iter()
+        .filter(|m| m.code.as_deref() != Some(dbx_types::types::INTERNAL_MASKING_MESSAGE_CODE))
+        .collect();
+    if visible.is_empty() {
         return output;
     }
     output.push_str("\n\nServer messages:");
-    for message in messages {
+    for message in visible {
         output.push_str(&format!("\n- {}", message.format_line()));
     }
     output

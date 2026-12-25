@@ -46,10 +46,38 @@ pub async fn write_snapshot_export_reported(
 
 async fn write_snapshot_export_internal(
     state: &AppState,
-    request: SnapshotExportRequest,
+    mut request: SnapshotExportRequest,
     output: &mut std::fs::File,
     report_completion: bool,
 ) -> Result<(), LargeValueOperationError> {
+    if let Some(masker) = crate::team::team_resolve_snapshot_masker(
+        state,
+        &request.context.connection_id,
+        &request.context.database,
+        &request.columns,
+    )
+    .map_err(LargeValueOperationError::from)?
+    {
+        if masker.has_masked_columns() {
+            let masked_indices: std::collections::HashSet<usize> =
+                masker.masked_column_metas().into_iter().map(|m| m.index).collect();
+            for row in &mut request.rows {
+                masker.mask_row_in_place(row);
+            }
+            request.cells.retain(|cell| {
+                if masked_indices.contains(&cell.column_index) {
+                    if let Some(row) = request.rows.get_mut(cell.row_index) {
+                        if let Some(val) = row.get_mut(cell.column_index) {
+                            *val = Value::String("[REDACTED]".to_string());
+                        }
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
     let registered = request.context.execution_id.as_ref().map(|id| {
         state.running_queries.register_task(
             id.clone(),

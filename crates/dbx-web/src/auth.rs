@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::captcha::CAPTCHA_TTL;
 use crate::state::WebState;
-use crate::team::route_gate::classify_api_route;
+use crate::team::route_gate::{classify_api_route, classify_route_data_policy};
 use crate::team::{extract_client_ip, extract_client_ip_from_request, extract_user_agent};
 
 #[derive(Deserialize)]
@@ -767,8 +767,9 @@ pub async fn auth_middleware(
             mcp_mode: None,
         });
 
-        let allowed_route =
-            classify_api_route(req.method(), &suffix).is_some_and(|cap| cap.allows_role(principal.role));
+        let allowed_route = classify_api_route(req.method(), &suffix)
+            .is_some_and(|cap| cap.allows_role(principal.role))
+            && classify_route_data_policy(req.method(), &suffix).is_some();
         if !allowed_route {
             let reason =
                 format!("Role '{}' is not allowed to call '{} {}'", principal.role.as_str(), req.method(), suffix);

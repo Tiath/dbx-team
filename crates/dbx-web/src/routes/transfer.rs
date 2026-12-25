@@ -85,6 +85,96 @@ pub struct PreviewTransferOwnershipRequest {
     pub request: TransferRequest,
 }
 
+async fn enforce_team_transfer_policy(state: &WebState, req: &TransferRequest) -> Result<(), AppError> {
+    let Some(team) = state.app.team_runtime() else {
+        return Ok(());
+    };
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    if actor.is_system {
+        return Ok(());
+    }
+    let transfers_data = !matches!(req.content, transfer::TransferContent::StructureOnly);
+    let src_db_opt = (!req.source_database.trim().is_empty()).then_some(req.source_database.trim());
+    let dst_db_opt = (!req.target_database.trim().is_empty()).then_some(req.target_database.trim());
+
+    if !actor.role.is_admin() {
+        let src_base = dbx_core::team::base_connection_id(&req.source_connection_id);
+        let src_access = team.iam.effective_access(&actor.user_id, actor.role, src_base).map_err(AppError::internal)?;
+        if !src_access.allows_operation(src_db_opt, dbx_core::team::OperationPerm::Query) {
+            return Err(AppError::forbidden(format!(
+                "Permission denied: query permission is required on source database '{}'",
+                req.source_database
+            )));
+        }
+        if transfers_data && !src_access.allows_operation(src_db_opt, dbx_core::team::OperationPerm::Export) {
+            return Err(AppError::forbidden(format!(
+                "Permission denied: export permission is required to transfer table data from '{}'",
+                req.source_database
+            )));
+        }
+
+        let dst_base = dbx_core::team::base_connection_id(&req.target_connection_id);
+        let dst_access = team.iam.effective_access(&actor.user_id, actor.role, dst_base).map_err(AppError::internal)?;
+        if req.create_table && !dst_access.allows_operation(dst_db_opt, dbx_core::team::OperationPerm::Ddl) {
+            return Err(AppError::forbidden(format!(
+                "Permission denied: ddl permission is required on target database '{}'",
+                req.target_database
+            )));
+        }
+        if transfers_data && !dst_access.allows_operation(dst_db_opt, dbx_core::team::OperationPerm::Dml) {
+            return Err(AppError::forbidden(format!(
+                "Permission denied: dml permission is required on target database '{}'",
+                req.target_database
+            )));
+        }
+    }
+
+    if transfers_data {
+        let src_base = dbx_core::team::base_connection_id(&req.source_connection_id);
+        let engine = team.masking_engine_for(&actor);
+        if engine.is_active_for_connection(src_base) {
+            let clearance = team.effective_clearance_for(&actor, src_base, src_db_opt).map_err(AppError::forbidden)?;
+            if req.tables.is_empty() {
+                if let Some(req_lvl) = engine.database_restricted_level(src_base, &req.source_database, clearance) {
+                    return Err(AppError::forbidden(format!(
+                        "Data masking protection: bulk data transfer from database '{}' is blocked because sensitive field rules apply (requires {} plaintext clearance, current {})",
+                        req.source_database,
+                        req_lvl.as_str(),
+                        clearance.as_str()
+                    )));
+                }
+            } else {
+                let src_schema = (!req.source_schema.trim().is_empty()).then_some(req.source_schema.trim());
+                for tbl in &req.tables {
+                    dbx_core::team::team_check_table_or_collection_laundering(
+                        &state.app,
+                        &req.source_connection_id,
+                        &req.source_database,
+                        src_schema,
+                        tbl,
+                        "data transfer",
+                    )
+                    .map_err(AppError::forbidden)?;
+                }
+            }
+        }
+        let dst_schema = (!req.target_schema.trim().is_empty()).then_some(req.target_schema.trim());
+        for tbl in &req.tables {
+            let target_tbl = req.target_table_names.get(tbl).map(String::as_str).unwrap_or(tbl.as_str());
+            dbx_core::team::team_check_table_or_collection_laundering(
+                &state.app,
+                &req.target_connection_id,
+                &req.target_database,
+                dst_schema,
+                target_tbl,
+                "data transfer target",
+            )
+            .map_err(AppError::forbidden)?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn start_transfer(
     State(state): State<Arc<WebState>>,
     Json(body): Json<StartTransferRequest>,
@@ -92,6 +182,7 @@ pub async fn start_transfer(
     let operation_timeout_secs = body.operation_timeout_secs;
     let skip_target_foreign_key_checks = body.skip_target_foreign_key_checks;
     let req = body.request;
+    enforce_team_transfer_policy(&state, &req).await?;
     transfer::check_data_charset_transfer(&state.app, &req).await.map_err(AppError::from)?;
     transfer::validate_transfer_request(&req).map_err(AppError::from)?;
     transfer::validate_transfer_operation_timeout(operation_timeout_secs).map_err(AppError::from)?;
@@ -251,6 +342,7 @@ pub async fn preview_transfer_ownership(
     Json(body): Json<PreviewTransferOwnershipRequest>,
 ) -> Result<Json<dbx_core::transfer::TransferOwnershipPreview>, AppError> {
     let req = body.request;
+    enforce_team_transfer_policy(&state, &req).await?;
     transfer::validate_transfer_request(&req).map_err(AppError::from)?;
     let source_db_type = transfer::get_db_type(&state.app, &req.source_connection_id).await.map_err(AppError::from)?;
     let target_db_type = transfer::get_db_type(&state.app, &req.target_connection_id).await.map_err(AppError::from)?;

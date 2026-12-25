@@ -187,6 +187,113 @@ impl QueryExecutionError {
             | Self::Legacy(_) => None,
         }
     }
+
+    pub fn sanitize_with(&mut self, mut f: impl FnMut(&str) -> String) {
+        match self {
+            Self::Agent(err) => match err {
+                AgentCallError::Structured { message, .. }
+                | AgentCallError::Legacy { message, .. }
+                | AgentCallError::ContractViolation { message, .. }
+                | AgentCallError::Transport { message } => {
+                    *message = f(message);
+                }
+                AgentCallError::Timeout { .. } | AgentCallError::Canceled { .. } => {}
+            },
+            Self::DuckDb { message, .. } | Self::SqlWithPosition { message, .. } => {
+                *message = f(message);
+            }
+            Self::Timeout(error) | Self::Sql(error) | Self::Legacy(error) => {
+                *error = f(error);
+            }
+            Self::Canceled { .. } => {}
+        }
+    }
+}
+
+fn postprocess_execute_multi_item_with_plan(
+    team: &crate::team::TeamRuntime,
+    state: &AppState,
+    base_conn_id: &str,
+    database: &str,
+    plan: &crate::team::SqlMaskingPlan,
+    item: &mut ExecuteMultiResult,
+) -> crate::team::MaskingOutcomeSummary {
+    if item.execution_error {
+        if let Some(err) = item.error.as_mut() {
+            err.sanitize_detail_with(|msg| crate::team::team_sanitize_error_string(state, base_conn_id, database, msg));
+        }
+        for row in &mut item.result.rows {
+            for cell in row.iter_mut() {
+                if let serde_json::Value::String(s) = cell {
+                    *s = crate::team::team_sanitize_error_string(state, base_conn_id, database, s);
+                }
+            }
+        }
+        return crate::team::MaskingOutcomeSummary::default();
+    }
+    if item.server_message {
+        return crate::team::MaskingOutcomeSummary::default();
+    }
+    let (summary, mut stripped_lobs) = plan.apply_to_query_result(database, &mut item.result);
+    if !item.large_value_cells.is_empty() {
+        let masked_indices: std::collections::HashSet<usize> =
+            item.result.masked_columns().into_iter().map(|m| m.index).collect();
+        if !masked_indices.is_empty() {
+            item.large_value_cells.retain(|cell| {
+                if masked_indices.contains(&cell.column_index) {
+                    if let Some(ref vref) = cell.value_ref {
+                        stripped_lobs.push(vref.clone());
+                    }
+                    if let Some(row) = item.result.rows.get_mut(cell.row_index) {
+                        if let Some(val) = row.get_mut(cell.column_index) {
+                            *val = serde_json::Value::String("[REDACTED]".to_string());
+                        }
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+    team.register_masked_lob_refs(stripped_lobs);
+    summary
+}
+
+async fn plan_sql_batch_merged(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    schema: Option<&str>,
+    statements: &[String],
+) -> crate::team::SqlMaskingPlan {
+    let mut merged = crate::team::SqlMaskingPlan::passthrough();
+    for stmt in statements {
+        if let Ok(next) = crate::team::team_plan_sql_masking(state, connection_id, database, schema, stmt, "user").await
+        {
+            merged = merged.merge_sequential(next);
+        }
+    }
+    merged
+}
+
+fn sanitize_manual_txn_error_string(state: &AppState, connection_id: &str, database: &str, err: &str) -> String {
+    const MARKER: &str = "DBX_MANUAL_TRANSACTION_ERROR:";
+    if let Some(json_str) = err.strip_prefix(MARKER) {
+        if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(json_str) {
+            if let Some(detail) = val.get("detail").and_then(|d| d.as_str()).map(str::to_string) {
+                let sanitized = crate::team::team_sanitize_error_string(state, connection_id, database, &detail);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("detail".to_string(), serde_json::Value::String(sanitized));
+                }
+                if let Ok(reencoded) = serde_json::to_string(&val) {
+                    return format!("{MARKER}{reencoded}");
+                }
+            }
+            return err.to_string();
+        }
+    }
+    crate::team::team_sanitize_error_string(state, connection_id, database, err)
 }
 
 impl std::fmt::Display for QueryExecutionError {
@@ -3492,7 +3599,7 @@ pub(crate) async fn execute_sql_statement_with_options_typed_with_outcome(
     // The token is consumed by the inner call; keep a clone so a cancelled
     // statement can be reported as such instead of as a generic error.
     let cancel_token_for_observation = cancel_token.clone();
-    let result = crate::team::with_sql_audit_active(execute_sql_statement_with_options_typed_inner(
+    let mut result = crate::team::with_sql_audit_active(execute_sql_statement_with_options_typed_inner(
         state,
         connection_id,
         database,
@@ -3502,6 +3609,16 @@ pub(crate) async fn execute_sql_statement_with_options_typed_with_outcome(
         options,
         &mut transaction,
     ))
+    .await;
+    crate::team::team_postprocess_sql_outcome(
+        state,
+        connection_id,
+        database,
+        schema,
+        sql,
+        team_ticket.as_ref(),
+        &mut result,
+    )
     .await;
     crate::team::team_finish_result(state, team_ticket, &result, is_canceled(&cancel_token_for_observation), |qr| {
         (Some(qr.affected_rows), Some(qr.rows.len() as u64))
@@ -3997,6 +4114,12 @@ async fn request_large_value_internal(
 ) -> Result<serde_json::Value, LargeValueOperationError> {
     if request.value_ref.len() > 128 || (!release && (request.limit == 0 || request.limit > 4096)) {
         return Err("Invalid LOB chunk request".into());
+    }
+    if !release {
+        if let Some(team) = state.team_runtime() {
+            team.check_large_value_access(&request.connection_id, &request.database, &request.value_ref)
+                .map_err(LargeValueOperationError::from)?;
+        }
     }
     let method = if release { "release_large_value" } else { "read_large_value_chunk" };
     let params = serde_json::json!({ "valueRef": request.value_ref, "offset": request.offset, "limit": request.limit });
@@ -4852,7 +4975,7 @@ async fn execute_multi_core_with_options_for_client_and_progress_typed_inner(
             Err(err) => Err(err),
             Ok(team_tickets) => {
                 // Read-only check for MySQL batch path
-                let batch_outcome: Result<Vec<ExecuteMultiResult>, QueryExecutionError> =
+                let mut batch_outcome: Result<Vec<ExecuteMultiResult>, QueryExecutionError> =
                     match check_read_only_for_connection_multi(state, &pool_key, &statements).await {
                         Err(error) => Err(error.into()),
                         Ok(()) => {
@@ -4918,6 +5041,41 @@ async fn execute_multi_core_with_options_for_client_and_progress_typed_inner(
                         }
                     };
                 if let Some(team) = state.team_runtime() {
+                    let base_id = crate::team::base_connection_id(connection_id);
+                    if team.is_masking_active_for_current_principal(base_id) {
+                        match &mut batch_outcome {
+                            Ok(items) => {
+                                let mut stmt_plans = Vec::with_capacity(statements.len());
+                                let mut merged_plan = crate::team::SqlMaskingPlan::passthrough();
+                                for stmt in &statements {
+                                    let p = crate::team::team_plan_sql_masking(
+                                        state, base_id, database, schema, stmt, "user",
+                                    )
+                                    .await
+                                    .unwrap_or_else(|_| crate::team::SqlMaskingPlan::passthrough());
+                                    merged_plan = merged_plan.merge_sequential(p.clone());
+                                    stmt_plans.push(p);
+                                }
+                                for (pos, item) in items.iter_mut().enumerate() {
+                                    let target_idx = item.statement_index.unwrap_or(pos);
+                                    let plan = stmt_plans.get(target_idx).unwrap_or(&merged_plan);
+                                    let summary = postprocess_execute_multi_item_with_plan(
+                                        team, state, base_id, database, plan, item,
+                                    );
+                                    if let Some(tag) = summary.to_audit_tag() {
+                                        if let Some(Some(ticket)) = team_tickets.get(target_idx) {
+                                            ticket.set_masking_tag(tag);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(qerr) => {
+                                qerr.sanitize_with(|msg| {
+                                    crate::team::team_sanitize_error_string(state, base_id, database, msg)
+                                });
+                            }
+                        }
+                    }
                     let cancelled = is_canceled(&cancel_token_for_observation);
                     for (idx, ticket) in team_tickets.into_iter().enumerate() {
                         let Some(ticket) = ticket else { continue };
@@ -4994,16 +5152,74 @@ async fn execute_multi_core_with_options_for_client_and_progress_typed_inner(
                 (database, schema)
             };
             let execution = if complete_sqlserver_agent_batch {
-                Box::pin(sqlserver_agent_batch::execute(
+                let team_ticket = crate::team::team_begin_sql(
                     state,
-                    &pool_key,
+                    connection_id,
                     stmt_database,
-                    stmt,
                     stmt_schema,
-                    cancel_token.clone(),
-                    statement_options.clone(),
-                ))
+                    stmt,
+                    "sql_batch",
+                    "user",
+                    statement_options.execution_id.as_deref(),
+                )
                 .await
+                .map_err(QueryExecutionError::from);
+                match team_ticket {
+                    Err(err) => Err(err),
+                    Ok(ticket) => {
+                        let mut batch_res =
+                            crate::team::with_sql_audit_active(Box::pin(sqlserver_agent_batch::execute(
+                                state,
+                                &pool_key,
+                                stmt_database,
+                                stmt,
+                                stmt_schema,
+                                cancel_token.clone(),
+                                statement_options.clone(),
+                            )))
+                            .await;
+                        if let Some(team) = state.team_runtime() {
+                            let base_id = crate::team::base_connection_id(connection_id);
+                            if team.is_masking_active_for_current_principal(base_id) {
+                                match &mut batch_res {
+                                    Ok(qrs) => {
+                                        if let Ok(plan) = crate::team::team_plan_sql_masking(
+                                            state,
+                                            base_id,
+                                            stmt_database,
+                                            stmt_schema,
+                                            stmt,
+                                            "user",
+                                        )
+                                        .await
+                                        {
+                                            let mut combined = crate::team::MaskingOutcomeSummary::default();
+                                            for qr in qrs.iter_mut() {
+                                                let (s, lobs) = plan.apply_to_query_result(stmt_database, qr);
+                                                team.register_masked_lob_refs(lobs);
+                                                combined.merge(&s);
+                                            }
+                                            if let (Some(t), Some(tag)) = (ticket.as_ref(), combined.to_audit_tag()) {
+                                                t.set_masking_tag(tag);
+                                            }
+                                        }
+                                    }
+                                    Err(qerr) => {
+                                        qerr.sanitize_with(|msg| {
+                                            crate::team::team_sanitize_error_string(state, base_id, stmt_database, msg)
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        crate::team::team_finish_result(state, ticket, &batch_res, is_canceled(&cancel_token), |qrs| {
+                            let affected: u64 = qrs.iter().map(|q| q.affected_rows).sum();
+                            let returned: u64 = qrs.iter().map(|q| q.rows.len() as u64).sum();
+                            (Some(affected), Some(returned))
+                        });
+                        batch_res
+                    }
+                }
             } else {
                 execute_sql_statement_with_options_typed(
                     state,
@@ -6213,7 +6429,7 @@ pub async fn execute_statements(
         crate::team::team_begin_sql_batch(state, connection_id, database, schema, statements, "statements", None)
             .await?;
     let db_type = connection_database_type(state, connection_id).await;
-    let result = crate::team::with_sql_audit_active(execute_statements_inner(
+    let mut result = crate::team::with_sql_audit_active(execute_statements_inner(
         state,
         connection_id,
         database,
@@ -6222,6 +6438,24 @@ pub async fn execute_statements(
         timeout_secs,
     ))
     .await;
+    if let Some(team) = state.team_runtime() {
+        let base_id = crate::team::base_connection_id(connection_id);
+        if team.is_masking_active_for_current_principal(base_id) {
+            match &mut result {
+                Ok(qr) => {
+                    let plan = plan_sql_batch_merged(state, base_id, database, schema, statements).await;
+                    let (summary, stripped_lobs) = plan.apply_to_query_result(database, qr);
+                    team.register_masked_lob_refs(stripped_lobs);
+                    if let (Some(Some(t)), Some(tag)) = (team_tickets.last(), summary.to_audit_tag()) {
+                        t.set_masking_tag(tag);
+                    }
+                }
+                Err(err_str) => {
+                    *err_str = crate::team::team_sanitize_error_string(state, base_id, database, err_str);
+                }
+            }
+        }
+    }
     crate::team::team_finish_batch_tickets(
         state,
         team_tickets,
@@ -6911,7 +7145,7 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
         crate::team::team_begin_sql_batch(state, connection_id, database, schema, statements, "transaction", None)
             .await
             .map_err(QueryExecutionError::from)?;
-    let tx_outcome = crate::team::with_sql_audit_active(async {
+    let mut tx_outcome = crate::team::with_sql_audit_active(async {
         let db_type = connection_database_type(state, connection_id).await;
 
         // Read-only check: intercept all transaction paths before dispatching
@@ -6990,6 +7224,24 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
         result
     })
     .await;
+    if let Some(team) = state.team_runtime() {
+        let base_id = crate::team::base_connection_id(connection_id);
+        if team.is_masking_active_for_current_principal(base_id) {
+            match &mut tx_outcome {
+                Ok(qr) => {
+                    let plan = plan_sql_batch_merged(state, base_id, database, schema, statements).await;
+                    let (summary, stripped_lobs) = plan.apply_to_query_result(database, qr);
+                    team.register_masked_lob_refs(stripped_lobs);
+                    if let (Some(Some(t)), Some(tag)) = (team_tickets.last(), summary.to_audit_tag()) {
+                        t.set_masking_tag(tag);
+                    }
+                }
+                Err(qerr) => {
+                    qerr.sanitize_with(|msg| crate::team::team_sanitize_error_string(state, base_id, database, msg));
+                }
+            }
+        }
+    }
     crate::team::team_finish_batch_tickets(
         state,
         team_tickets,
@@ -8219,7 +8471,7 @@ pub async fn execute_in_manual_transaction_with_options(
         }
         None => None,
     };
-    let outcome = crate::team::with_sql_audit_active(execute_in_manual_transaction_with_options_inner(
+    let mut outcome = crate::team::with_sql_audit_active(execute_in_manual_transaction_with_options_inner(
         state,
         txn_session_id,
         sql,
@@ -8228,6 +8480,29 @@ pub async fn execute_in_manual_transaction_with_options(
         options,
     ))
     .await;
+    if let (Some(team), Some(cid)) = (state.team_runtime(), txn_conn_id.as_deref()) {
+        let base_id = crate::team::base_connection_id(cid);
+        if team.is_masking_active_for_current_principal(base_id) {
+            match &mut outcome {
+                Ok(items) => {
+                    let plan = crate::team::team_plan_sql_masking(state, base_id, database, schema, sql, "user")
+                        .await
+                        .unwrap_or_else(|_| crate::team::SqlMaskingPlan::passthrough());
+                    let mut combined = crate::team::MaskingOutcomeSummary::default();
+                    for item in items.iter_mut() {
+                        let s = postprocess_execute_multi_item_with_plan(team, state, base_id, database, &plan, item);
+                        combined.merge(&s);
+                    }
+                    if let (Some(t), Some(tag)) = (team_ticket.as_ref(), combined.to_audit_tag()) {
+                        t.set_masking_tag(tag);
+                    }
+                }
+                Err(err_str) => {
+                    *err_str = sanitize_manual_txn_error_string(state, base_id, database, err_str);
+                }
+            }
+        }
+    }
     if let (Some(team), Some(ticket)) = (state.team_runtime(), team_ticket) {
         let finish = match &outcome {
             Ok(items) => {

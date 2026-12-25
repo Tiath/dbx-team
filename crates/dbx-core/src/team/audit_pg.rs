@@ -23,6 +23,7 @@ use super::audit::{
 use super::cluster::ClusterPgBridge;
 
 const DEFAULT_CHAIN_ID: &str = "default";
+const PG_AUDIT_SCHEMA_MIGRATION_LOCK_ID: i64 = 728_194_003;
 
 #[derive(Clone)]
 pub struct PgTeamAuditStore {
@@ -43,9 +44,18 @@ impl PgTeamAuditStore {
         let init_pod_prefix = pod_prefix.clone();
         pg.run_async(move |pool| async move {
             let mut client = pool.get().await.map_err(|e| format!("Audit PostgreSQL checkout failed: {e}"))?;
-            client
-                .batch_execute(
-                    "CREATE TABLE IF NOT EXISTS audit_chain_head (
+            {
+                let ddl_tx = client
+                    .transaction()
+                    .await
+                    .map_err(|e| format!("Failed to start PostgreSQL audit migration transaction: {e}"))?;
+                ddl_tx
+                    .execute("SELECT pg_advisory_xact_lock($1)", &[&PG_AUDIT_SCHEMA_MIGRATION_LOCK_ID])
+                    .await
+                    .map_err(|e| format!("Failed to acquire PostgreSQL audit migration lock: {e}"))?;
+                ddl_tx
+                    .batch_execute(
+                        "CREATE TABLE IF NOT EXISTS audit_chain_head (
                          chain_id TEXT PRIMARY KEY,
                          last_seq BIGINT NOT NULL,
                          last_hash TEXT NOT NULL
@@ -113,8 +123,10 @@ impl PgTeamAuditStore {
                          error_message TEXT,
                          affected_rows BIGINT,
                          returned_rows BIGINT,
-                         execution_id TEXT
+                         execution_id TEXT,
+                         masking_tag TEXT NOT NULL DEFAULT ''
                      );
+                     ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS masking_tag TEXT NOT NULL DEFAULT '';
                      CREATE INDEX IF NOT EXISTS idx_audit_events_ts
                          ON audit_events(ts_start_ms DESC);
                      CREATE INDEX IF NOT EXISTS idx_audit_events_user
@@ -123,9 +135,14 @@ impl PgTeamAuditStore {
                          ON audit_events(connection_id, ts_start_ms DESC);
                      CREATE INDEX IF NOT EXISTS idx_audit_events_dbtype
                          ON audit_events(LOWER(db_type), ts_start_ms DESC);",
-                )
-                .await
-                .map_err(|e| format!("Failed to initialize PostgreSQL audit schema: {e}"))?;
+                    )
+                    .await
+                    .map_err(|e| format!("Failed to initialize PostgreSQL audit schema: {e}"))?;
+                ddl_tx
+                    .commit()
+                    .await
+                    .map_err(|e| format!("Failed to commit PostgreSQL audit schema migration: {e}"))?;
+            }
 
             client
                 .execute(
@@ -226,12 +243,21 @@ impl PgTeamAuditStore {
         })?;
 
         crate::team::principal::mark_mcp_audit_recorded();
-        Ok(AuditTicket { ticket_id, ts_start_ms, start, redacted_statement, statement_truncated, statement_hash })
+        Ok(AuditTicket {
+            ticket_id,
+            ts_start_ms,
+            start,
+            redacted_statement,
+            statement_truncated,
+            statement_hash,
+            masking_tag: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        })
     }
 
     pub fn finish_execution(&self, ticket: AuditTicket, finish: AuditFinishInput) -> Result<(), String> {
         let ts_end_ms = now_unix_ms().max(ticket.ts_start_ms);
         let duration_ms = finish.duration_ms_override.unwrap_or_else(|| ts_end_ms.saturating_sub(ticket.ts_start_ms));
+        let masking_tag = ticket.current_masking_tag();
 
         self.pg.run_sync(move |pool| async move {
             let mut client = pool.get().await.map_err(|e| format!("Audit finalize checkout failed: {e}"))?;
@@ -272,6 +298,7 @@ impl PgTeamAuditStore {
                 finish.affected_rows.map(|v| v as i64),
                 finish.returned_rows.map(|v| v as i64),
                 ticket.start.execution_id.as_deref(),
+                &masking_tag,
             )
             .await?;
             tx.commit().await.map_err(|e| format!("Audit finalize commit failed: {e}"))
@@ -329,6 +356,7 @@ impl PgTeamAuditStore {
                 None,
                 None,
                 start.execution_id.as_deref(),
+                "",
             )
             .await?;
             tx.commit().await.map_err(|e| format!("Audit gateway write failed (fail-closed): {e}"))
@@ -364,7 +392,8 @@ impl PgTeamAuditStore {
                         user_id, username, role, session_id, client_ip, category, source, origin,
                         connection_id, connection_name, db_type, db_host, database_name, schema_name,
                         operation_perm, statement_type, statement_text, statement_truncated, statement_hash,
-                        decision, deny_reason, status, error_message, affected_rows, returned_rows, execution_id
+                        decision, deny_reason, status, error_message, affected_rows, returned_rows, execution_id,
+                        COALESCE(masking_tag, '')
                  FROM audit_events
                  {where_sql}
                  ORDER BY seq DESC
@@ -491,7 +520,7 @@ impl PgTeamAuditStore {
                 .query(
                     "SELECT seq, event_id, prev_hash, event_hash, ts_start_ms, ts_end_ms,
                             user_id, username, category, connection_id, db_type, database_name,
-                            operation_perm, statement_hash, decision, status
+                            operation_perm, statement_hash, decision, status, COALESCE(masking_tag, '')
                      FROM audit_events
                      ORDER BY seq ASC
                      LIMIT $1",
@@ -521,6 +550,7 @@ impl PgTeamAuditStore {
                 let stmt_hash: String = row.get(13);
                 let decision: String = row.get(14);
                 let status: String = row.get(15);
+                let masking_tag: String = row.get(16);
 
                 if seq != expected_seq {
                     return Ok(AuditChainVerifyResult {
@@ -553,6 +583,7 @@ impl PgTeamAuditStore {
                     &stmt_hash,
                     &decision,
                     &status,
+                    &masking_tag,
                 );
                 if recomputed != event_hash {
                     return Ok(AuditChainVerifyResult {
@@ -610,6 +641,7 @@ async fn append_event_pg_tx(
     affected_rows: Option<i64>,
     returned_rows: Option<i64>,
     execution_id: Option<&str>,
+    masking_tag: &str,
 ) -> Result<(), String> {
     let head_row = tx
         .query_one(
@@ -637,6 +669,7 @@ async fn append_event_pg_tx(
         statement_hash,
         decision,
         status,
+        masking_tag,
     );
     let trunc_i = i64::from(statement_truncated);
 
@@ -646,13 +679,15 @@ async fn append_event_pg_tx(
             user_id, username, role, session_id, client_ip, category, source, origin,
             connection_id, connection_name, db_type, db_host, database_name, schema_name,
             operation_perm, statement_type, statement_text, statement_truncated, statement_hash,
-            decision, deny_reason, status, error_message, affected_rows, returned_rows, execution_id
+            decision, deny_reason, status, error_message, affected_rows, returned_rows, execution_id,
+            masking_tag
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7,
             $8, $9, $10, $11, $12, $13, $14, $15,
             $16, $17, $18, $19, $20, $21,
             $22, $23, $24, $25, $26,
-            $27, $28, $29, $30, $31, $32, $33
+            $27, $28, $29, $30, $31, $32, $33,
+            $34
         )",
         &[
             &next_seq,
@@ -688,6 +723,7 @@ async fn append_event_pg_tx(
             &affected_rows,
             &returned_rows,
             &execution_id,
+            &masking_tag,
         ],
     )
     .await
@@ -770,6 +806,7 @@ async fn recover_stale_inflight_pg_tx(
             None,
             None,
             r.get::<_, Option<String>>(21).as_deref(),
+            "",
         )
         .await?;
         tx.execute("DELETE FROM audit_inflight WHERE ticket_id = $1", &[&ticket_id])
@@ -825,6 +862,14 @@ fn build_pg_filter_where_clause(filter: &AuditQueryFilter) -> (String, Vec<Boxed
     if let Some(ref st) = filter.status.as_ref().filter(|s| !s.trim().is_empty()) {
         let idx = push_text(st.trim().to_string());
         clauses.push(format!("status = ${idx}"));
+    }
+    if let Some(ref mm) = filter.masking_mode.as_ref().filter(|s| !s.trim().is_empty()) {
+        match mm.trim().to_ascii_lowercase().as_str() {
+            "plaintext" => clauses.push("COALESCE(masking_tag, '') LIKE '%plaintext:%'".to_string()),
+            "masked" => clauses.push("COALESCE(masking_tag, '') LIKE '%masked:%'".to_string()),
+            "any" => clauses.push("COALESCE(masking_tag, '') != ''".to_string()),
+            _ => {}
+        }
     }
     if let Some(from_ts) = filter.from_ts_ms {
         params.push(Box::new(from_ts));
@@ -888,5 +933,13 @@ fn map_pg_audit_event_row(row: &Row) -> AuditEvent {
         affected_rows: row.get(30),
         returned_rows: row.get(31),
         execution_id: row.get(32),
+        masking_tag: {
+            let tag: String = row.get(33);
+            if tag.is_empty() {
+                None
+            } else {
+                Some(tag)
+            }
+        },
     }
 }

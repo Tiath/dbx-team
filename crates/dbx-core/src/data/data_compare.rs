@@ -394,6 +394,22 @@ pub async fn prepare_data_compare_from_tables(
     ensure_data_compare_supported(target_database_type, "target")?;
     options.source_schema = compare_table_schema(source_database_type, &options.source_database, options.source_schema);
     options.target_schema = compare_table_schema(target_database_type, &options.target_database, options.target_schema);
+    crate::team::team_check_table_or_collection_laundering(
+        state,
+        &options.source_connection_id,
+        &options.source_database,
+        Some(&options.source_schema),
+        &options.source_table,
+        "data compare",
+    )?;
+    crate::team::team_check_table_or_collection_laundering(
+        state,
+        &options.target_connection_id,
+        &options.target_database,
+        Some(&options.target_schema),
+        &options.target_table,
+        "data compare",
+    )?;
     let fetch_batch_size = options.fetch_batch_size.unwrap_or(DEFAULT_FETCH_BATCH_SIZE).max(1);
 
     let source_count_sql =
@@ -591,6 +607,22 @@ pub async fn prepare_data_compare_missing_target(
     ensure_data_compare_supported(target_database_type, "target")?;
     options.source_schema = compare_table_schema(source_database_type, &options.source_database, options.source_schema);
     options.target_schema = compare_table_schema(target_database_type, &options.target_database, options.target_schema);
+    crate::team::team_check_table_or_collection_laundering(
+        state,
+        &options.source_connection_id,
+        &options.source_database,
+        Some(&options.source_schema),
+        &options.source_table,
+        "data compare",
+    )?;
+    crate::team::team_check_table_or_collection_laundering(
+        state,
+        &options.target_connection_id,
+        &options.target_database,
+        Some(&options.target_schema),
+        &options.target_table,
+        "data compare",
+    )?;
     let fetch_batch_size = options.fetch_batch_size.unwrap_or(DEFAULT_FETCH_BATCH_SIZE).max(1);
     let source_columns = get_columns_core(
         state,

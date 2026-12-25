@@ -9,15 +9,18 @@ use uuid::Uuid;
 
 use super::cluster::{now_unix_secs, ClusterPgBridge};
 use super::iam::{
-    decode_db_scope, encode_db_scope, hash_password, hash_session_token, resolve_effective_mcp_mode, validate_username,
-    verify_password_hash, AuthFailure, ConnectionGrant, CreateTeamUserInput, EffectiveConnectionAccess,
-    GrantSubjectType, IssuedTeamMcpToken, SaveConnectionGrantInput, SaveTeamGroupInput, ScopedAccessAccumulator,
-    TeamGroup, TeamMcpTokenInfo, TeamSessionInfo, TeamUser, UpdateTeamUserInput, DEFAULT_TENANT_ID, LOGIN_LOCKOUT_SECS,
+    decode_db_scope, decode_target_users_json, encode_db_scope, hash_password, hash_session_token,
+    normalize_masking_rule_input, resolve_effective_mcp_mode, split_column_patterns, validate_username,
+    verify_password_hash, AuthFailure, ConnectionGrant, CreateTeamUserInput, DataMaskingRule,
+    EffectiveConnectionAccess, GrantSubjectType, IssuedTeamMcpToken, MaskingAlgorithm, SaveConnectionGrantInput,
+    SaveDataMaskingRuleInput, SaveTeamGroupInput, ScopedAccessAccumulator, TeamGroup, TeamMaskingPolicy,
+    TeamMcpTokenInfo, TeamSessionInfo, TeamUser, UpdateTeamUserInput, DEFAULT_TENANT_ID, LOGIN_LOCKOUT_SECS,
     MAX_LOGIN_ATTEMPTS, MAX_MCP_TOKENS_PER_USER,
 };
-use super::principal::{PermSet, TeamMcpMode, TeamRole};
+use super::principal::{PermSet, SensitivityLevel, TeamMcpMode, TeamRole};
 
 const PG_IAM_BOOTSTRAP_LOCK_ID: i64 = 728_194_001;
+const PG_IAM_SCHEMA_MIGRATION_LOCK_ID: i64 = 728_194_002;
 
 #[derive(Clone)]
 pub struct PgTeamIamStore {
@@ -27,9 +30,15 @@ pub struct PgTeamIamStore {
 impl PgTeamIamStore {
     pub async fn open(pg: ClusterPgBridge) -> Result<Self, String> {
         pg.run_async(|pool| async move {
-            let client = pool.get().await.map_err(|e| format!("IAM PostgreSQL checkout failed: {e}"))?;
-            client
-                .batch_execute(
+            let mut client = pool.get().await.map_err(|e| format!("IAM PostgreSQL checkout failed: {e}"))?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| format!("Failed to start IAM PostgreSQL migration transaction: {e}"))?;
+            tx.execute("SELECT pg_advisory_xact_lock($1)", &[&PG_IAM_SCHEMA_MIGRATION_LOCK_ID])
+                .await
+                .map_err(|e| format!("Failed to acquire IAM PostgreSQL migration lock: {e}"))?;
+            tx.batch_execute(
                     "CREATE TABLE IF NOT EXISTS team_users (
                          id TEXT PRIMARY KEY,
                          tenant_id TEXT NOT NULL DEFAULT 'default',
@@ -81,12 +90,14 @@ impl PgTeamIamStore {
                          can_ddl BIGINT NOT NULL DEFAULT 0,
                          can_export BIGINT NOT NULL DEFAULT 0,
                          can_admin BIGINT NOT NULL DEFAULT 0,
+                         clearance_level BIGINT NOT NULL DEFAULT 1,
                          expires_at BIGINT,
                          created_by TEXT NOT NULL DEFAULT '',
                          created_at BIGINT NOT NULL,
                          updated_at BIGINT NOT NULL
                      );
                      ALTER TABLE team_connection_grants ADD COLUMN IF NOT EXISTS expires_at BIGINT;
+                     ALTER TABLE team_connection_grants ADD COLUMN IF NOT EXISTS clearance_level BIGINT NOT NULL DEFAULT 1;
                      CREATE INDEX IF NOT EXISTS idx_team_grants_subject
                          ON team_connection_grants(subject_type, subject_id);
                      CREATE INDEX IF NOT EXISTS idx_team_grants_conn
@@ -128,10 +139,41 @@ impl PgTeamIamStore {
                          expires_at BIGINT
                      );
                      CREATE INDEX IF NOT EXISTS idx_team_mcp_tokens_user
-                         ON team_mcp_tokens(user_id);",
+                         ON team_mcp_tokens(user_id);
+
+                     CREATE TABLE IF NOT EXISTS team_masking_rules (
+                         id TEXT PRIMARY KEY,
+                         tenant_id TEXT NOT NULL DEFAULT 'default',
+                         connection_id TEXT NOT NULL DEFAULT '*',
+                         database_name TEXT NOT NULL DEFAULT '*',
+                         schema_name TEXT NOT NULL DEFAULT '*',
+                         table_name TEXT NOT NULL DEFAULT '*',
+                         column_expr TEXT NOT NULL,
+                         target_users_json TEXT NOT NULL DEFAULT '[]',
+                         sensitivity_level BIGINT NOT NULL DEFAULT 3,
+                         algorithm TEXT NOT NULL DEFAULT 'partial',
+                         enabled BIGINT NOT NULL DEFAULT 1,
+                         description TEXT NOT NULL DEFAULT '',
+                         created_by TEXT NOT NULL DEFAULT '',
+                         created_at BIGINT NOT NULL,
+                         updated_at BIGINT NOT NULL
+                     );
+                     ALTER TABLE team_masking_rules
+                         ADD COLUMN IF NOT EXISTS target_users_json TEXT NOT NULL DEFAULT '[]';
+                     CREATE INDEX IF NOT EXISTS idx_team_masking_rules_conn
+                         ON team_masking_rules(connection_id);
+
+                     CREATE TABLE IF NOT EXISTS team_kv_settings (
+                         key TEXT PRIMARY KEY,
+                         value_text TEXT NOT NULL,
+                         updated_at BIGINT NOT NULL
+                     );",
                 )
                 .await
                 .map_err(|e| format!("Failed to initialize PostgreSQL IAM schema: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("Failed to commit PostgreSQL IAM schema migration: {e}"))?;
             Ok(())
         })
         .await?;
@@ -1026,7 +1068,7 @@ impl PgTeamIamStore {
                 client
                     .query(
                         "SELECT id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-                                can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at
+                                can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at, COALESCE(clearance_level, 1)
                          FROM team_connection_grants WHERE connection_id = $1 ORDER BY updated_at DESC",
                         &[cid],
                     )
@@ -1036,7 +1078,7 @@ impl PgTeamIamStore {
                 client
                     .query(
                         "SELECT id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-                                can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at
+                                can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at, COALESCE(clearance_level, 1)
                          FROM team_connection_grants ORDER BY updated_at DESC",
                         &[],
                     )
@@ -1063,6 +1105,7 @@ impl PgTeamIamStore {
                         can_export: row.get::<_, i64>(9) != 0,
                         can_admin: row.get::<_, i64>(10) != 0,
                     },
+                    clearance_level: SensitivityLevel::from_i64(row.get::<_, i64>(15)),
                     expires_at: row.get(14),
                     created_by: row.get(11),
                     created_at: row.get(12),
@@ -1096,6 +1139,8 @@ impl PgTeamIamStore {
         let subject_type = input.subject_type;
         let subject_type_s = subject_type.as_str().to_string();
         let perms = input.perms;
+        let clearance_level = input.clearance_level;
+        let clearance_i64 = clearance_level.as_i64();
         let now = now_unix_secs();
         let expires_at = input.expires_at;
         if let Some(exp) = expires_at {
@@ -1145,8 +1190,8 @@ impl PgTeamIamStore {
                         "UPDATE team_connection_grants
                          SET connection_id = $1, subject_type = $2, subject_id = $3, db_scope_json = $4,
                              can_query = $5, can_dml = $6, can_ddl = $7, can_export = $8, can_admin = $9,
-                             expires_at = $10, updated_at = $11
-                         WHERE id = $12",
+                             expires_at = $10, clearance_level = $11, updated_at = $12
+                         WHERE id = $13",
                         &[
                             &cid,
                             &subject_type_s,
@@ -1158,6 +1203,7 @@ impl PgTeamIamStore {
                             &pex,
                             &pad,
                             &expires_at,
+                            &clearance_i64,
                             &now,
                             &existing_id,
                         ],
@@ -1179,9 +1225,9 @@ impl PgTeamIamStore {
                     tx.execute(
                         "INSERT INTO team_connection_grants
                          (id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-                          can_query, can_dml, can_ddl, can_export, can_admin, expires_at,
+                          can_query, can_dml, can_ddl, can_export, can_admin, expires_at, clearance_level,
                           created_by, created_at, updated_at)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)",
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)",
                         &[
                             &new_id,
                             &DEFAULT_TENANT_ID,
@@ -1195,6 +1241,7 @@ impl PgTeamIamStore {
                             &pex,
                             &pad,
                             &expires_at,
+                            &clearance_i64,
                             &actor,
                             &now,
                         ],
@@ -1215,6 +1262,7 @@ impl PgTeamIamStore {
                 all_databases,
                 databases,
                 perms,
+                clearance_level,
                 expires_at,
                 created_by: actor,
                 created_at,
@@ -1268,7 +1316,7 @@ impl PgTeamIamStore {
             let client = pool.get().await.map_err(|e| e.to_string())?;
             let rows = client
                 .query(
-                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at
+                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at, COALESCE(clearance_level, 1)
                      FROM team_connection_grants
                      WHERE connection_id = $1
                        AND (expires_at IS NULL OR expires_at > $3)
@@ -1291,9 +1339,54 @@ impl PgTeamIamStore {
                     can_admin: row.get::<_, i64>(5) != 0,
                 };
                 let exp: Option<i64> = row.get(6);
-                agg.ingest(&scope_raw, p, exp);
+                let clearance = SensitivityLevel::from_i64(row.get::<_, i64>(7));
+                agg.ingest(&scope_raw, p, clearance, exp);
             }
             Ok(agg.build(&cid))
+        })
+    }
+
+    pub fn effective_grant_clearance_at(
+        &self,
+        user_id: &str,
+        connection_id: &str,
+        database: Option<&str>,
+        now_secs: i64,
+    ) -> Result<SensitivityLevel, String> {
+        let uid = user_id.to_string();
+        let cid = connection_id.to_string();
+        let db_opt = database.map(str::to_string);
+        self.pg.run_sync(move |pool| async move {
+            let client = pool.get().await.map_err(|e| e.to_string())?;
+            let rows = client
+                .query(
+                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at, COALESCE(clearance_level, 1)
+                     FROM team_connection_grants
+                     WHERE connection_id = $1
+                       AND (expires_at IS NULL OR expires_at > $3)
+                       AND ((subject_type = 'user' AND subject_id = $2)
+                            OR (subject_type = 'group' AND subject_id IN (
+                                SELECT group_id FROM team_group_members WHERE user_id = $2
+                            )))",
+                    &[&cid, &uid, &now_secs],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut agg = ScopedAccessAccumulator::default();
+            for row in rows {
+                let scope_raw: String = row.get(0);
+                let p = PermSet {
+                    can_query: row.get::<_, i64>(1) != 0,
+                    can_dml: row.get::<_, i64>(2) != 0,
+                    can_ddl: row.get::<_, i64>(3) != 0,
+                    can_export: row.get::<_, i64>(4) != 0,
+                    can_admin: row.get::<_, i64>(5) != 0,
+                };
+                let exp: Option<i64> = row.get(6);
+                let clearance = SensitivityLevel::from_i64(row.get::<_, i64>(7));
+                agg.ingest(&scope_raw, p, clearance, exp);
+            }
+            Ok(agg.build(&cid).clearance_for_database(db_opt.as_deref()))
         })
     }
 
@@ -1311,7 +1404,7 @@ impl PgTeamIamStore {
             let client = pool.get().await.map_err(|e| e.to_string())?;
             let rows = client
                 .query(
-                    "SELECT connection_id, db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at
+                    "SELECT connection_id, db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at, COALESCE(clearance_level, 1)
                      FROM team_connection_grants
                      WHERE (expires_at IS NULL OR expires_at > $2)
                        AND ((subject_type = 'user' AND subject_id = $1)
@@ -1334,7 +1427,8 @@ impl PgTeamIamStore {
                     can_admin: row.get::<_, i64>(6) != 0,
                 };
                 let exp: Option<i64> = row.get(7);
-                acc.entry(cid).or_default().ingest(&scope_raw, p, exp);
+                let clearance = SensitivityLevel::from_i64(row.get::<_, i64>(8));
+                acc.entry(cid).or_default().ingest(&scope_raw, p, clearance, exp);
             }
             let mut result = HashMap::new();
             for (cid, agg) in acc {
@@ -1550,6 +1644,261 @@ impl PgTeamIamStore {
                 expires_at,
             };
             Ok(Some((user, info)))
+        })
+    }
+
+    pub fn get_or_init_kv_setting(&self, key: &str, candidate_value: &str) -> Result<String, String> {
+        let k = key.to_string();
+        let val = candidate_value.to_string();
+        let now = now_unix_secs();
+        self.pg.run_sync(move |pool| async move {
+            let client = pool.get().await.map_err(|e| e.to_string())?;
+            client
+                .execute(
+                    "INSERT INTO team_kv_settings (key, value_text, updated_at)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT (key) DO NOTHING",
+                    &[&k, &val, &now],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let row = client
+                .query_one("SELECT value_text FROM team_kv_settings WHERE key = $1", &[&k])
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(row.get(0))
+        })
+    }
+
+    pub fn get_masking_policy(&self) -> Result<TeamMaskingPolicy, String> {
+        self.pg.run_sync(|pool| async move {
+            let client = pool.get().await.map_err(|e| e.to_string())?;
+            let row = client
+                .query_opt("SELECT value_text FROM team_kv_settings WHERE key = 'masking_policy'", &[])
+                .await
+                .map_err(|e| e.to_string())?;
+            match row {
+                Some(r) => {
+                    let text: String = r.get(0);
+                    serde_json::from_str(&text).map_err(|e| format!("Corrupted masking policy JSON: {e}"))
+                }
+                None => Ok(TeamMaskingPolicy::default()),
+            }
+        })
+    }
+
+    pub fn save_masking_policy(&self, policy: &TeamMaskingPolicy) -> Result<TeamMaskingPolicy, String> {
+        let json = serde_json::to_string(policy).map_err(|e| e.to_string())?;
+        let cloned = policy.clone();
+        let now = now_unix_secs();
+        self.pg.run_sync(move |pool| async move {
+            let client = pool.get().await.map_err(|e| e.to_string())?;
+            client
+                .execute(
+                    "INSERT INTO team_kv_settings (key, value_text, updated_at)
+                     VALUES ('masking_policy', $1, $2)
+                     ON CONFLICT (key) DO UPDATE SET value_text = EXCLUDED.value_text, updated_at = EXCLUDED.updated_at",
+                    &[&json, &now],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(cloned)
+        })
+    }
+
+    pub fn list_masking_rules(&self, connection_id: Option<&str>) -> Result<Vec<DataMaskingRule>, String> {
+        let cid_opt = connection_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        self.pg.run_sync(move |pool| async move {
+            let client = pool.get().await.map_err(|e| e.to_string())?;
+            let rows = if let Some(ref cid) = cid_opt {
+                client
+                    .query(
+                        "SELECT id, tenant_id, connection_id, database_name, schema_name, table_name, column_expr,
+                                sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at,
+                                COALESCE(target_users_json, '[]')
+                         FROM team_masking_rules
+                         WHERE connection_id = $1
+                         ORDER BY updated_at DESC, id ASC",
+                        &[cid],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?
+            } else {
+                client
+                    .query(
+                        "SELECT id, tenant_id, connection_id, database_name, schema_name, table_name, column_expr,
+                                sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at,
+                                COALESCE(target_users_json, '[]')
+                         FROM team_masking_rules
+                         ORDER BY CASE WHEN connection_id = '*' THEN 0 ELSE 1 END, updated_at DESC, id ASC",
+                        &[],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let col_expr_raw: String = row.get(6);
+                let alg_raw: String = row.get(8);
+                let desc_raw: String = row.get(10);
+                let target_users_raw: String = row.get(14);
+                let name = if desc_raw.trim().is_empty() { col_expr_raw.clone() } else { desc_raw };
+                out.push(DataMaskingRule {
+                    id: row.get(0),
+                    tenant_id: row.get(1),
+                    name,
+                    connection_id: row.get(2),
+                    database_pattern: row.get(3),
+                    schema_pattern: row.get(4),
+                    table_pattern: row.get(5),
+                    column_patterns: split_column_patterns(&col_expr_raw),
+                    target_user_ids: decode_target_users_json(&target_users_raw),
+                    sensitivity_level: SensitivityLevel::from_i64(row.get::<_, i64>(7)).max(SensitivityLevel::L2),
+                    algorithm: MaskingAlgorithm::from_str_name(&alg_raw).unwrap_or(MaskingAlgorithm::Partial),
+                    enabled: row.get::<_, i64>(9) != 0,
+                    created_by: row.get(11),
+                    created_at: row.get(12),
+                    updated_at: row.get(13),
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_masking_rule(
+        &self,
+        input: SaveDataMaskingRuleInput,
+        actor_username: &str,
+    ) -> Result<DataMaskingRule, String> {
+        let norm = normalize_masking_rule_input(input)?;
+        let actor = actor_username.to_string();
+        let now = now_unix_secs();
+        self.pg.run_sync(move |pool| async move {
+            let mut client = pool.get().await.map_err(|e| e.to_string())?;
+            let tx = client.transaction().await.map_err(|e| e.to_string())?;
+
+            let existing = if let Some(ref edit_id) = norm.id {
+                tx.query_opt(
+                    "SELECT id, created_by, created_at FROM team_masking_rules WHERE id = $1 FOR UPDATE",
+                    &[edit_id],
+                )
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1), r.get::<_, i64>(2)))
+            } else {
+                tx.query_opt(
+                    "SELECT id, created_by, created_at FROM team_masking_rules
+                     WHERE connection_id = $1
+                       AND LOWER(database_name) = LOWER($2)
+                       AND LOWER(schema_name) = LOWER($3)
+                       AND LOWER(table_name) = LOWER($4)
+                       AND LOWER(column_expr) = LOWER($5)
+                       AND COALESCE(target_users_json, '[]') = $6
+                     FOR UPDATE",
+                    &[
+                        &norm.connection_id,
+                        &norm.database_pattern,
+                        &norm.schema_pattern,
+                        &norm.table_pattern,
+                        &norm.column_expr,
+                        &norm.target_users_json,
+                    ],
+                )
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1), r.get::<_, i64>(2)))
+            };
+
+            let level_i64 = norm.sensitivity_level.as_i64();
+            let alg_s = norm.algorithm.as_str();
+            let enabled_i64 = i64::from(norm.enabled);
+
+            let (id, created_by, created_at) = match existing {
+                Some((existing_id, orig_creator, orig_created_at)) => {
+                    tx.execute(
+                        "UPDATE team_masking_rules
+                         SET connection_id = $1, database_name = $2, schema_name = $3, table_name = $4,
+                             column_expr = $5, target_users_json = $6, sensitivity_level = $7, algorithm = $8,
+                             enabled = $9, description = $10, updated_at = $11
+                         WHERE id = $12",
+                        &[
+                            &norm.connection_id,
+                            &norm.database_pattern,
+                            &norm.schema_pattern,
+                            &norm.table_pattern,
+                            &norm.column_expr,
+                            &norm.target_users_json,
+                            &level_i64,
+                            &alg_s,
+                            &enabled_i64,
+                            &norm.name,
+                            &now,
+                            &existing_id,
+                        ],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    (existing_id, orig_creator, orig_created_at)
+                }
+                None => {
+                    let new_id = norm.id.unwrap_or_else(|| Uuid::new_v4().to_string());
+                    tx.execute(
+                        "INSERT INTO team_masking_rules
+                         (id, tenant_id, connection_id, database_name, schema_name, table_name, column_expr,
+                          target_users_json, sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)",
+                        &[
+                            &new_id,
+                            &DEFAULT_TENANT_ID,
+                            &norm.connection_id,
+                            &norm.database_pattern,
+                            &norm.schema_pattern,
+                            &norm.table_pattern,
+                            &norm.column_expr,
+                            &norm.target_users_json,
+                            &level_i64,
+                            &alg_s,
+                            &enabled_i64,
+                            &norm.name,
+                            &actor,
+                            &now,
+                        ],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    (new_id, actor, now)
+                }
+            };
+            tx.commit().await.map_err(|e| e.to_string())?;
+            Ok(DataMaskingRule {
+                id,
+                tenant_id: DEFAULT_TENANT_ID.to_string(),
+                name: norm.name,
+                connection_id: norm.connection_id,
+                database_pattern: norm.database_pattern,
+                schema_pattern: norm.schema_pattern,
+                table_pattern: norm.table_pattern,
+                column_patterns: norm.column_patterns,
+                target_user_ids: norm.target_user_ids,
+                sensitivity_level: norm.sensitivity_level,
+                algorithm: norm.algorithm,
+                enabled: norm.enabled,
+                created_by,
+                created_at,
+                updated_at: now,
+            })
+        })
+    }
+
+    pub fn delete_masking_rule(&self, rule_id: &str) -> Result<bool, String> {
+        let rid = rule_id.to_string();
+        self.pg.run_sync(move |pool| async move {
+            let client = pool.get().await.map_err(|e| e.to_string())?;
+            let deleted = client
+                .execute("DELETE FROM team_masking_rules WHERE id = $1", &[&rid])
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(deleted > 0)
         })
     }
 }

@@ -39,10 +39,11 @@ pub struct LoadTabRuntimeCacheResponse {
 }
 
 fn team_scoped_cache_prefix(state: &WebState) -> Option<String> {
-    if !state.is_team_mode() {
-        return None;
-    }
-    dbx_core::team::current_principal().map(|p| format!("team_u:{}:", p.user_id))
+    let team = state.app.team_runtime()?;
+    dbx_core::team::current_principal().map(|p| {
+        let epoch = team.cache_masking_epoch_tag(&p);
+        format!("team_u:{}:{epoch}:", p.user_id)
+    })
 }
 
 fn scope_key(state: &WebState, key: &str) -> String {

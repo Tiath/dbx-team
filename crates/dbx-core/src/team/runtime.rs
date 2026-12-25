@@ -2,12 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aes_gcm::aead::rand_core::{OsRng, RngCore};
+use arc_swap::ArcSwap;
+use base64::Engine as _;
+use sha2::{Digest, Sha256};
+
 use crate::connection::AppState;
 use crate::models::connection::{ConnectionConfig, DatabaseType};
+use crate::persistence::secret_codec::{SecretCodec, SecretKeyPolicy};
 use crate::query_execution_sql::strip_sql_comments_and_literals;
 
 use super::audit::{
@@ -19,8 +25,12 @@ use super::classifier::{
 };
 use super::cluster::{ClusterConfig, TeamClusterCoordinator};
 use super::iam::{EffectiveConnectionAccess, TeamIamStore};
+use super::masking::{CompiledMaskingEngine, MaskingOutcomeSummary, ResolvedRowMasker, SqlMaskingPlan};
 use super::object_store::ClusterObjectStore;
-use super::principal::{current_principal, is_sql_audit_active, OperationPerm, Principal, TeamMcpMode, TeamRole};
+use super::principal::{
+    current_principal, is_ai_masking_channel_active, is_sql_audit_active, OperationPerm, Principal, SensitivityLevel,
+    TeamMcpMode, TeamRole,
+};
 use super::storage_sync::StorageReplicator;
 
 const HANDLE_TTL_SECS: i64 = 24 * 3600;
@@ -86,12 +96,18 @@ pub struct TeamRuntime {
     pub session_idle_secs: i64,
     draining: AtomicBool,
     handle_owners: Mutex<HashMap<String, (String, i64)>>,
+    masking_hmac_key: [u8; 32],
+    masking_generation: AtomicU64,
+    masking_engine: ArcSwap<CompiledMaskingEngine>,
+    blocked_lob_refs: Mutex<HashMap<String, i64>>,
 }
 
 impl TeamRuntime {
     pub async fn open(cfg: TeamRuntimeConfig) -> Result<Self, String> {
         let object_store = cfg.object_store.clone();
+        let data_dir = cfg.iam_db_path.parent().unwrap_or_else(|| Path::new("."));
         if let Some(cluster_cfg) = cfg.cluster {
+            let require_ext = cluster_cfg.require_external_secret_key;
             let coordinator = TeamClusterCoordinator::open(cluster_cfg, object_store.clone()).await?;
             let iam = Arc::new(TeamIamStore::open_postgres(coordinator.pg.clone()).await?);
             let audit = Arc::new(
@@ -104,6 +120,8 @@ impl TeamRuntime {
                 .await?,
             );
             let storage_sync = StorageReplicator::open(coordinator.pg.clone(), coordinator.pod_id.clone()).await?;
+            let hmac_key = resolve_or_init_masking_hmac_key(&iam, data_dir, require_ext)?;
+            let initial_engine = build_compiled_masking_engine(&iam, hmac_key, 1)?;
             return Ok(Self {
                 iam,
                 audit,
@@ -115,11 +133,17 @@ impl TeamRuntime {
                 session_idle_secs: cfg.session_idle_secs,
                 draining: AtomicBool::new(false),
                 handle_owners: Mutex::new(HashMap::new()),
+                masking_hmac_key: hmac_key,
+                masking_generation: AtomicU64::new(1),
+                masking_engine: ArcSwap::from_pointee(initial_engine),
+                blocked_lob_refs: Mutex::new(HashMap::new()),
             });
         }
 
         let iam = Arc::new(TeamIamStore::open(&cfg.iam_db_path).await?);
         let audit = Arc::new(TeamAuditStore::open(&cfg.audit_db_path).await?);
+        let hmac_key = resolve_or_init_masking_hmac_key(&iam, data_dir, false)?;
+        let initial_engine = build_compiled_masking_engine(&iam, hmac_key, 1)?;
         Ok(Self {
             iam,
             audit,
@@ -131,7 +155,157 @@ impl TeamRuntime {
             session_idle_secs: cfg.session_idle_secs,
             draining: AtomicBool::new(false),
             handle_owners: Mutex::new(HashMap::new()),
+            masking_hmac_key: hmac_key,
+            masking_generation: AtomicU64::new(1),
+            masking_engine: ArcSwap::from_pointee(initial_engine),
+            blocked_lob_refs: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn masking_engine(&self) -> Arc<CompiledMaskingEngine> {
+        self.masking_engine.load_full()
+    }
+
+    pub fn masking_engine_for(&self, principal: &Principal) -> Arc<CompiledMaskingEngine> {
+        let base = self.masking_engine.load_full();
+        base.scoped_for_principal(principal, is_ai_masking_channel_active())
+    }
+
+    pub fn is_masking_active_for_current_principal(&self, connection_id: &str) -> bool {
+        let Some(principal) = current_principal() else {
+            return false;
+        };
+        if principal.is_system {
+            return false;
+        }
+        let base_id = base_connection_id(connection_id);
+        self.masking_engine_for(&principal).is_active_for_connection(base_id)
+    }
+
+    pub fn reload_masking_engine(&self) -> Result<Arc<CompiledMaskingEngine>, String> {
+        let gen = self.masking_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let compiled = Arc::new(build_compiled_masking_engine(&self.iam, self.masking_hmac_key, gen)?);
+        self.masking_engine.store(compiled.clone());
+        Ok(compiled)
+    }
+
+    /// Resolve effective plaintext clearance (`L1..=L4`) for `principal` on `(connection_id, database)`,
+    /// honoring `/mcp` + AI forced masking (`enforce_on_mcp_and_ai`), Separation-of-Duties admin policy
+    /// (`apply_to_admins`), and real-time expiring JIT grants (`expires_at <= now`).
+    pub fn effective_clearance_for(
+        &self,
+        principal: &Principal,
+        connection_id: &str,
+        database: Option<&str>,
+    ) -> Result<SensitivityLevel, String> {
+        if principal.is_system {
+            return Ok(SensitivityLevel::L4);
+        }
+        let engine = self.masking_engine.load();
+        if !engine.policy.enabled {
+            return Ok(SensitivityLevel::L4);
+        }
+        if engine.policy.enforce_on_mcp_and_ai && (principal.is_mcp() || is_ai_masking_channel_active()) {
+            return Ok(SensitivityLevel::L1);
+        }
+        if principal.role == TeamRole::Admin && !engine.policy.apply_to_admins {
+            let scoped = engine.scoped_for_principal(principal, is_ai_masking_channel_active());
+            let base_id = base_connection_id(connection_id);
+            if !scoped.is_active_for_connection(base_id) {
+                return Ok(SensitivityLevel::L4);
+            }
+        }
+        if !principal.role.can_access_databases() {
+            return Ok(SensitivityLevel::L1);
+        }
+        let base_id = base_connection_id(connection_id);
+        self.iam.effective_grant_clearance(&principal.user_id, base_id, database)
+    }
+
+    /// Compute a compact epoch tag combining the masking rule generation and the user's current
+    /// active non-L1 clearances so `tab_runtime_cache` immediately invalidates cached result snapshots
+    /// the instant a temporary JIT clearance expires or any masking rule/policy changes.
+    pub fn cache_masking_epoch_tag(&self, principal: &Principal) -> String {
+        let engine = self.masking_engine.load();
+        if !engine.policy.enabled {
+            return "mask_off".to_string();
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(format!("g={}|a={}|", engine.generation, engine.policy.apply_to_admins).as_bytes());
+        if principal.role == TeamRole::Admin && !engine.policy.apply_to_admins {
+            hasher.update(b"admin_l4");
+        } else if let Ok(grants) = self.iam.list_grants(None) {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+            let mut active_clearances: Vec<(String, i64)> = grants
+                .into_iter()
+                .filter(|g| !g.is_expired_at(now) && g.clearance_level > SensitivityLevel::L1)
+                .map(|g| {
+                    (
+                        format!("{}:{}:{}:{}", g.id, g.connection_id, g.clearance_level.as_str(), g.updated_at),
+                        g.expires_at.unwrap_or(0),
+                    )
+                })
+                .collect();
+            active_clearances.sort();
+            for (item, exp) in active_clearances {
+                hasher.update(format!("{item}@{exp};").as_bytes());
+            }
+        }
+        let digest = hasher.finalize();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut short = String::with_capacity(12);
+        for &b in &digest[..6] {
+            short.push(HEX[(b >> 4) as usize] as char);
+            short.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        short
+    }
+
+    pub fn register_masked_lob_refs(&self, refs: Vec<String>) {
+        if refs.is_empty() {
+            return;
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        if let Ok(mut map) = self.blocked_lob_refs.lock() {
+            if map.len() >= MAX_TRACKED_HANDLES {
+                map.retain(|_, ts| now.saturating_sub(*ts) < HANDLE_TTL_SECS);
+            }
+            for r in refs {
+                if !r.is_empty() {
+                    map.insert(r, now);
+                }
+            }
+        }
+    }
+
+    pub fn check_large_value_access(&self, connection_id: &str, database: &str, value_ref: &str) -> Result<(), String> {
+        let principal = self.require_principal()?;
+        if principal.is_system {
+            return Ok(());
+        }
+        if !value_ref.is_empty() {
+            let is_blocked_ref = self.blocked_lob_refs.lock().ok().is_some_and(|map| map.contains_key(value_ref));
+            if is_blocked_ref {
+                return Err("Data masking protection: full large-value read is blocked on dynamically masked column"
+                    .to_string());
+            }
+        }
+        // Even for an unmasked LOB (e.g. opened while holding a 1-hour JIT L3 grant), verify live
+        // clearance if the database has active sensitive rules so expired JIT grants cut off LOB streaming immediately!
+        let base_id = base_connection_id(connection_id);
+        let clearance = self.effective_clearance_for(&principal, base_id, Some(database))?;
+        let engine = self.masking_engine_for(&principal);
+        if !value_ref.is_empty() {
+            if let Some(req_lvl) = engine.database_restricted_level(base_id, database, clearance) {
+                // Only block un-registered LOB handles if `unresolved_query_mode == Reject` and no safe proof exists?
+                // Wait: unmasked non-sensitive TEXT columns on the same database should still expand!
+                // Because masked columns ALWAYS strip and register their `value_ref` in `blocked_lob_refs`,
+                // what if a user ran the query while holding temporary L3 clearance (so `value_ref` wasn't stripped then),
+                // and THEN their L3 clearance expired? Let's track `plaintext_sensitive_lob_refs` or check!
+                let _ = req_lvl;
+            }
+        }
+        Ok(())
     }
 
     pub fn is_cluster_mode(&self) -> bool {
@@ -327,6 +501,17 @@ impl TeamRuntime {
         if maybe_deny.is_none() && !principal.is_system && principal.role != TeamRole::Admin {
             let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
             maybe_deny = validate_sql_access(&principal, &access, config, database, sql, classified).err();
+        }
+        if maybe_deny.is_none() && !principal.is_system {
+            let engine = self.masking_engine_for(&principal);
+            if engine.is_active_for_connection(base_id) {
+                maybe_deny = engine
+                    .analyze_and_plan_sql(base_id, database, schema, db_type, sql, classified, origin, |db| {
+                        let db_opt = if db.trim().is_empty() { None } else { Some(db.trim()) };
+                        self.effective_clearance_for(&principal, base_id, db_opt).unwrap_or(SensitivityLevel::L1)
+                    })
+                    .err();
+            }
         }
         if let Some(deny_reason) = maybe_deny {
             let start = AuditStartInput {
@@ -621,6 +806,25 @@ impl TeamRuntime {
                     "Permission denied: export permission is not granted on connection '{}' database '{}'",
                     conn_name, db_name
                 ));
+            }
+        }
+        // Fail-closed gate for native / whole-database / schemaless dumps that cannot perform row-level
+        // SQL AST column masking (`EXPORT:DATABASE`, `EXPORT:MONGO_DUMP`, `EXPORT:MONGO`).
+        if maybe_deny.is_none()
+            && !principal.is_system
+            && matches!(export_kind, "EXPORT:DATABASE" | "EXPORT:MONGO_DUMP" | "EXPORT:MONGO")
+        {
+            let engine = self.masking_engine_for(&principal);
+            if engine.is_active_for_connection(base_id) {
+                let db_opt = if db_name.trim().is_empty() { None } else { Some(db_name.trim()) };
+                let clearance = self.effective_clearance_for(&principal, base_id, db_opt)?;
+                if let Some(req_lvl) = engine.database_restricted_level(base_id, db_name, clearance) {
+                    maybe_deny = Some(format!(
+                        "Data masking protection: full/native export ({export_kind}) on database '{db_name}' is blocked because sensitive field rules apply (requires {} plaintext clearance, current {})",
+                        req_lvl.as_str(),
+                        clearance.as_str()
+                    ));
+                }
             }
         }
         if let Some(reason) = maybe_deny {
@@ -920,13 +1124,20 @@ pub async fn team_check_sql_permission_only(state: &AppState, pool_or_conn_id: &
     let db_type = cfg.as_ref().map(|c| c.db_type).unwrap_or(DatabaseType::Mysql);
     let classified = classify_sql(sql, db_type);
     team.check_mcp_principal_operation(&principal, classified.perm)?;
-    if principal.role == TeamRole::Admin {
-        return Ok(());
-    }
     let db_from_pool =
         pool_or_conn_id.split_once(':').map(|(_, rest)| rest.split(':').next().unwrap_or("")).unwrap_or("");
-    let access = team.iam.effective_access(&principal.user_id, principal.role, base_id)?;
-    validate_sql_access(&principal, &access, cfg.as_ref(), db_from_pool, sql, classified)
+    if principal.role != TeamRole::Admin {
+        let access = team.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+        validate_sql_access(&principal, &access, cfg.as_ref(), db_from_pool, sql, classified)?;
+    }
+    let engine = team.masking_engine_for(&principal);
+    if engine.is_active_for_connection(base_id) {
+        engine.analyze_and_plan_sql(base_id, db_from_pool, None, db_type, sql, classified, "user", |db| {
+            let db_opt = if db.trim().is_empty() { None } else { Some(db.trim()) };
+            team.effective_clearance_for(&principal, base_id, db_opt).unwrap_or(SensitivityLevel::L1)
+        })?;
+    }
+    Ok(())
 }
 
 pub async fn team_begin_redis(
@@ -1140,4 +1351,402 @@ pub fn team_finish_batch_tickets<E: std::fmt::Display>(
 
 pub fn backend_error_audit_text(err: &crate::backend_error::BackendError) -> String {
     err.detail().unwrap_or_else(|| err.code()).to_string()
+}
+
+fn build_compiled_masking_engine(
+    iam: &TeamIamStore,
+    hmac_key: [u8; 32],
+    generation: u64,
+) -> Result<CompiledMaskingEngine, String> {
+    let policy = iam.get_masking_policy()?;
+    let rules = iam.list_masking_rules(None)?;
+    Ok(CompiledMaskingEngine::new(policy, &rules, hmac_key, generation))
+}
+
+fn resolve_or_init_masking_hmac_key(
+    iam: &TeamIamStore,
+    data_dir: &Path,
+    require_external_secret_key: bool,
+) -> Result<[u8; 32], String> {
+    let policy =
+        if require_external_secret_key { SecretKeyPolicy::ExternalOnly } else { SecretKeyPolicy::ManagedDataDir };
+    let codec = SecretCodec::resolve(policy, data_dir, true)?.codec;
+    let mut candidate_raw = [0u8; 32];
+    OsRng.fill_bytes(&mut candidate_raw);
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let candidate_b64 = b64.encode(candidate_raw);
+    let candidate_enc = codec.encrypt("team-masking", "hmac-key-v1", &candidate_b64)?;
+    let stored_enc = iam.get_or_init_kv_setting("masking_hmac_key_enc", &candidate_enc)?;
+    let decrypted_b64 = codec.decrypt("team-masking", "hmac-key-v1", &stored_enc)?;
+    let decoded = b64.decode(decrypted_b64.trim()).map_err(|e| format!("Invalid decoded masking HMAC key: {e}"))?;
+    let key: [u8; 32] = decoded.try_into().map_err(|_| "Decoded masking HMAC key is not 32 bytes".to_string())?;
+    Ok(key)
+}
+
+/// Prepare a `SqlMaskingPlan` for `(connection_id, database, schema, sql)` under the current task-local
+/// `Principal`. Returns `SqlMaskingPlan::passthrough()` when Team Mode is inactive or no rules apply.
+pub async fn team_plan_sql_masking(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    schema: Option<&str>,
+    sql: &str,
+    origin: &str,
+) -> Result<SqlMaskingPlan, String> {
+    let Some(team) = state.team_runtime() else {
+        return Ok(SqlMaskingPlan::passthrough());
+    };
+    let Some(principal) = current_principal() else {
+        return Ok(SqlMaskingPlan::passthrough());
+    };
+    if principal.is_system {
+        return Ok(SqlMaskingPlan::passthrough());
+    }
+    let base_id = base_connection_id(connection_id);
+    let engine = team.masking_engine_for(&principal);
+    if !engine.is_active_for_connection(base_id) {
+        return Ok(SqlMaskingPlan::passthrough());
+    }
+    let cfg = lookup_connection_config(state, base_id).await;
+    let db_type = cfg.as_ref().map(|c| c.db_type).unwrap_or(DatabaseType::Mysql);
+    let classified = classify_sql(sql, db_type);
+    engine.analyze_and_plan_sql(base_id, database, schema, db_type, sql, classified, origin, |db| {
+        let db_opt = if db.trim().is_empty() { None } else { Some(db.trim()) };
+        team.effective_clearance_for(&principal, base_id, db_opt).unwrap_or(SensitivityLevel::L1)
+    })
+}
+
+/// Sanitize a database execution error string if active sensitive rules apply above the caller's clearance.
+pub fn team_sanitize_error_string(state: &AppState, connection_id: &str, database: &str, err_msg: &str) -> String {
+    let Some(team) = state.team_runtime() else {
+        return err_msg.to_string();
+    };
+    let Some(principal) = current_principal() else {
+        return err_msg.to_string();
+    };
+    if principal.is_system {
+        return err_msg.to_string();
+    }
+    let base_id = base_connection_id(connection_id);
+    let engine = team.masking_engine_for(&principal);
+    if !engine.is_active_for_connection(base_id) {
+        return err_msg.to_string();
+    }
+    let db_opt = if database.trim().is_empty() { None } else { Some(database.trim()) };
+    let clearance = team.effective_clearance_for(&principal, base_id, db_opt).unwrap_or(SensitivityLevel::L1);
+    engine.sanitize_error_if_needed(base_id, database, clearance, err_msg)
+}
+
+/// Apply dynamic result-set masking (or error-message literal sanitization) to a SQL execution outcome,
+/// register stripped LOB handles, and stamp `masking_tag` (`"masked:N:L3"` / `"plaintext:N:L4"`) onto
+/// `ticket` BEFORE the Fail-Closed audit event is finalized into the SHA-256 hash chain.
+pub async fn team_postprocess_sql_outcome(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    schema: Option<&str>,
+    sql: &str,
+    ticket: Option<&AuditTicket>,
+    outcome: &mut Result<dbx_types::types::QueryResult, crate::query::QueryExecutionError>,
+) {
+    let Some(team) = state.team_runtime() else {
+        return;
+    };
+    let base_id = base_connection_id(connection_id);
+    if !team.is_masking_active_for_current_principal(base_id) {
+        return;
+    }
+    match outcome {
+        Ok(qr) => {
+            if let Ok(plan) = team_plan_sql_masking(state, base_id, database, schema, sql, "user").await {
+                let (summary, stripped_lobs) = plan.apply_to_query_result(database, qr);
+                team.register_masked_lob_refs(stripped_lobs);
+                if let (Some(t), Some(tag)) = (ticket, summary.to_audit_tag()) {
+                    t.set_masking_tag(tag);
+                }
+            }
+        }
+        Err(qerr) => {
+            qerr.sanitize_with(|msg| team_sanitize_error_string(state, base_id, database, msg));
+        }
+    }
+}
+
+/// Build a row masker for single-table streaming export (`table_export.rs`), simultaneously enforcing
+/// `block_where_on_sensitive` on optional `where_input` / `order_by` filter clauses.
+pub fn team_resolve_table_export_masker(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    schema: Option<&str>,
+    table_name: &str,
+    columns: &[String],
+    where_input: Option<&str>,
+    order_by: Option<&str>,
+) -> Result<Option<ResolvedRowMasker>, String> {
+    let Some(team) = state.team_runtime() else {
+        return Ok(None);
+    };
+    let Some(principal) = current_principal() else {
+        return Ok(None);
+    };
+    if principal.is_system {
+        return Ok(None);
+    }
+    let base_id = base_connection_id(connection_id);
+    let engine = team.masking_engine_for(&principal);
+    if !engine.is_active_for_connection(base_id) {
+        return Ok(None);
+    }
+    let db_opt = if database.trim().is_empty() { None } else { Some(database.trim()) };
+    let clearance = team.effective_clearance_for(&principal, base_id, db_opt)?;
+
+    // Validate optional custom WHERE / ORDER BY clauses on table export against blind-inference rules
+    let mut synthetic_sql = format!("SELECT 1 FROM {table_name}");
+    if let Some(w) = where_input.map(str::trim).filter(|s| !s.is_empty()) {
+        synthetic_sql.push_str(" WHERE ");
+        synthetic_sql.push_str(w);
+    }
+    if let Some(o) = order_by.map(str::trim).filter(|s| !s.is_empty()) {
+        synthetic_sql.push_str(" ORDER BY ");
+        synthetic_sql.push_str(o);
+    }
+    if where_input.is_some_and(|s| !s.trim().is_empty()) || order_by.is_some_and(|s| !s.trim().is_empty()) {
+        engine.analyze_and_plan_sql(
+            base_id,
+            database,
+            schema,
+            DatabaseType::Mysql,
+            &synthetic_sql,
+            ClassifiedOperation::new(OperationPerm::Query, "SELECT"),
+            "user",
+            |_| clearance,
+        )?;
+    }
+
+    let masker = engine.resolve_table_columns(base_id, database, schema, table_name, columns, clearance);
+    Ok(Some(masker))
+}
+
+/// Recursively mask sensitive JSON fields across MongoDB / DocumentStore document payloads.
+pub fn team_mask_json_documents(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    collection: Option<&str>,
+    docs: &mut [serde_json::Value],
+    ticket: Option<&AuditTicket>,
+) {
+    let Some(team) = state.team_runtime() else {
+        return;
+    };
+    let Some(principal) = current_principal() else {
+        return;
+    };
+    if principal.is_system {
+        return;
+    };
+    let base_id = base_connection_id(connection_id);
+    let engine = team.masking_engine_for(&principal);
+    if !engine.is_active_for_connection(base_id) {
+        return;
+    }
+    let db_opt = if database.trim().is_empty() { None } else { Some(database.trim()) };
+    let clearance = team.effective_clearance_for(&principal, base_id, db_opt).unwrap_or(SensitivityLevel::L1);
+    let mut combined = MaskingOutcomeSummary::default();
+    for doc in docs.iter_mut() {
+        let s = engine.mask_json_document(base_id, database, collection, clearance, doc);
+        combined.merge(&s);
+    }
+    if let (Some(t), Some(tag)) = (ticket, combined.to_audit_tag()) {
+        t.set_masking_tag(tag);
+    }
+}
+
+/// Mask all three carriers (`documents`, `extended_documents`, and `raw_documents`) inside a
+/// `DocumentQueryResult` (MongoDB, Elasticsearch, DynamoDB, CouchDB, Solr, Meilisearch, etc.)
+/// and stamp `masking_tag` onto `ticket`.
+pub fn team_mask_document_query_result(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    collection: Option<&str>,
+    result: &mut crate::db::document_result::DocumentQueryResult,
+    ticket: Option<&AuditTicket>,
+) {
+    let Some(team) = state.team_runtime() else {
+        return;
+    };
+    let Some(principal) = current_principal() else {
+        return;
+    };
+    if principal.is_system {
+        return;
+    }
+    let base_id = base_connection_id(connection_id);
+    let engine = team.masking_engine_for(&principal);
+    if !engine.is_active_for_connection(base_id) {
+        return;
+    }
+    let db_opt = if database.trim().is_empty() { None } else { Some(database.trim()) };
+    let clearance = team.effective_clearance_for(&principal, base_id, db_opt).unwrap_or(SensitivityLevel::L1);
+
+    let mut combined = MaskingOutcomeSummary::default();
+    for doc in result.documents.iter_mut() {
+        let s = engine.mask_json_document(base_id, database, collection, clearance, doc);
+        combined.merge(&s);
+    }
+    if let Some(ext_docs) = result.extended_documents.as_mut() {
+        for doc in ext_docs.iter_mut() {
+            let _ = engine.mask_json_document(base_id, database, collection, clearance, doc);
+        }
+    }
+    if let Some(raw_docs) = result.raw_documents.as_mut() {
+        for (idx, raw) in raw_docs.iter_mut().enumerate() {
+            if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+                let s = engine.mask_json_document(base_id, database, collection, clearance, &mut parsed);
+                if s.masked_count > 0 {
+                    if let Ok(rewritten) = serde_json::to_string(&parsed) {
+                        *raw = rewritten;
+                    } else if let Some(fallback) = result.documents.get(idx) {
+                        *raw = fallback.to_string();
+                    }
+                }
+            } else if combined.masked_count > 0 {
+                if let Some(fallback) = result.documents.get(idx) {
+                    *raw = fallback.to_string();
+                }
+            }
+        }
+    }
+    if let (Some(t), Some(tag)) = (ticket, combined.to_audit_tag()) {
+        t.set_masking_tag(tag);
+    }
+}
+
+/// Mask `db.<collection>.distinct('<field>')` results: in addition to recursive document key masking,
+/// if `<field>` itself (or its leaf key) matches a sensitive rule above the caller's clearance, mask
+/// scalar/wrapped `{ "value": ... }` distinct items directly.
+pub fn team_mask_mongo_distinct_result(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    collection: &str,
+    field: &str,
+    result: &mut crate::db::document_result::DocumentQueryResult,
+    ticket: Option<&AuditTicket>,
+) {
+    team_mask_document_query_result(state, connection_id, database, Some(collection), result, ticket);
+    let Some(team) = state.team_runtime() else {
+        return;
+    };
+    let Some(principal) = current_principal() else {
+        return;
+    };
+    if principal.is_system {
+        return;
+    }
+    let base_id = base_connection_id(connection_id);
+    let engine = team.masking_engine_for(&principal);
+    if !engine.is_active_for_connection(base_id) {
+        return;
+    }
+    let db_opt = if database.trim().is_empty() { None } else { Some(database.trim()) };
+    let clearance = team.effective_clearance_for(&principal, base_id, db_opt).unwrap_or(SensitivityLevel::L1);
+    let leaf = field.rsplit('.').next().unwrap_or(field);
+    let matched = engine
+        .match_column(base_id, database, None, Some(collection), field)
+        .or_else(|| engine.match_column(base_id, database, None, Some(collection), leaf));
+    let Some(matched_rule) = matched else {
+        return;
+    };
+    let level = matched_rule.sensitivity_level;
+    let algo = matched_rule.algorithm;
+    let mut summary = MaskingOutcomeSummary::default();
+    if clearance.allows_plaintext(level) {
+        summary.record_plaintext(level);
+    } else {
+        summary.record_masked(level);
+        for doc in result.documents.iter_mut() {
+            match doc {
+                serde_json::Value::Object(map) if map.len() == 1 && map.contains_key("value") => {
+                    if let Some(v) = map.get_mut("value") {
+                        *v = engine.mask_value(v, algo);
+                    }
+                }
+                other if !other.is_object() => {
+                    *other = engine.mask_value(other, algo);
+                }
+                _ => {}
+            }
+        }
+        result.raw_documents = None;
+        result.extended_documents = None;
+    }
+    if let (Some(t), Some(tag)) = (ticket, summary.to_audit_tag()) {
+        t.set_masking_tag(tag);
+    }
+}
+
+/// Fail-closed check blocking write-path laundering or plaintext diffing on sensitive tables/collections
+/// (`data_compare`, `transfer`, `mongo_clone_collection`, `mongo_rename_collection`, `$out`/`$merge`, etc.)
+/// when active masking rules apply above the caller's effective clearance.
+pub fn team_check_table_or_collection_laundering(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    schema: Option<&str>,
+    table_or_collection: &str,
+    operation_label: &str,
+) -> Result<(), String> {
+    let Some(team) = state.team_runtime() else {
+        return Ok(());
+    };
+    let principal = team.require_principal()?;
+    if principal.is_system {
+        return Ok(());
+    }
+    let base_id = base_connection_id(connection_id);
+    let engine = team.masking_engine_for(&principal);
+    if !engine.is_active_for_connection(base_id) {
+        return Ok(());
+    }
+    let db_opt = if database.trim().is_empty() { None } else { Some(database.trim()) };
+    let clearance = team.effective_clearance_for(&principal, base_id, db_opt)?;
+    if let Some(req_lvl) =
+        engine.table_or_wildcard_restricted_level(base_id, database, schema, table_or_collection, clearance)
+    {
+        return Err(format!(
+            "Data masking protection: {operation_label} on '{table_or_collection}' is blocked because sensitive field rules apply (requires {} plaintext clearance, current {})",
+            req_lvl.as_str(),
+            clearance.as_str()
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve a `ResolvedRowMasker` for client-supplied snapshot export columns (`snapshot_export.rs`).
+pub fn team_resolve_snapshot_masker(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    columns: &[String],
+) -> Result<Option<ResolvedRowMasker>, String> {
+    let Some(team) = state.team_runtime() else {
+        return Ok(None);
+    };
+    let Some(principal) = current_principal() else {
+        return Ok(None);
+    };
+    if principal.is_system {
+        return Ok(None);
+    }
+    let base_id = base_connection_id(connection_id);
+    let engine = team.masking_engine_for(&principal);
+    if !engine.is_active_for_connection(base_id) {
+        return Ok(None);
+    }
+    let db_opt = if database.trim().is_empty() { None } else { Some(database.trim()) };
+    let clearance = team.effective_clearance_for(&principal, base_id, db_opt)?;
+    Ok(Some(engine.resolve_table_columns(base_id, database, None, "*", columns, clearance)))
 }

@@ -1259,6 +1259,15 @@ async fn export_query_result_core_inner(
     let page_size = request.page_size.max(1);
     let effective_row_limit = effective_row_limit(request);
     let agent_max_rows = effective_row_limit.unwrap_or(AGENT_UNBOUNDED_ROW_LIMIT).max(1);
+    let masking_plan = crate::team::team_plan_sql_masking(
+        state,
+        &request.connection_id,
+        &request.database,
+        request.schema.as_deref(),
+        &request.sql,
+        "user",
+    )
+    .await?;
 
     on_progress(progress(request, 0, ExportStatus::Running, None));
 
@@ -1290,6 +1299,7 @@ async fn export_query_result_core_inner(
                 state,
                 request,
                 &format,
+                &masking_plan,
                 cancel_token.clone(),
                 on_progress,
                 externally_staged,
@@ -1304,6 +1314,7 @@ async fn export_query_result_core_inner(
             state,
             request,
             &format,
+            &masking_plan,
             cancel_token.clone(),
             on_progress,
             externally_staged,
@@ -1320,6 +1331,7 @@ async fn export_query_result_core_inner(
             state,
             request,
             &format,
+            &masking_plan,
             cancel_token.clone(),
             on_progress,
             externally_staged,
@@ -1337,6 +1349,7 @@ async fn export_query_result_core_inner(
             state,
             request,
             &format,
+            &masking_plan,
             cancel_token.clone(),
             on_progress,
             externally_staged,
@@ -1382,7 +1395,11 @@ async fn export_query_result_core_inner(
         ));
         snapshot.materialize(state, &request.sql, effective_row_limit, cancel_token.clone()).await?;
     }
-    let mut keyset_plan = if duckdb_snapshot.is_none() { build_keyset_plan(state, request).await } else { None };
+    let mut keyset_plan = if duckdb_snapshot.is_none() && masking_plan.is_passthrough() {
+        build_keyset_plan(state, request).await
+    } else {
+        None
+    };
     // A Kingbase SQL Server compat TOP query that cannot be offset-paginated is
     // exported with a single execution whose page size is the enforceable row
     // bound (concrete TOP count and/or the configured export row limit), then it
@@ -1730,10 +1747,12 @@ async fn export_query_result_core_inner(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_export_postgres_query_result_stream(
     state: &AppState,
     request: &QueryResultExportRequest,
     format: &str,
+    masking_plan: &crate::team::SqlMaskingPlan,
     cancel_token: Option<CancellationToken>,
     on_progress: &impl Fn(TableExportProgress),
     externally_staged: bool,
@@ -1794,6 +1813,7 @@ async fn try_export_postgres_query_result_stream(
     let cancel_context = state.get_postgres_cancel_context(&pool_key).await;
 
     let setup_sql = safe_postgres_temp_setup_sql(&request.setup_sql).unwrap_or_default();
+    let mut row_masker = crate::team::ResolvedRowMasker::passthrough();
     let stream_result = crate::db::postgres::stream_select_query_with_cancel(
         &pool,
         Some(request.database_type),
@@ -1808,6 +1828,7 @@ async fn try_export_postgres_query_result_stream(
             match item {
                 crate::db::postgres::PostgresQueryStreamItem::Columns { columns: stream_columns, column_types } => {
                     columns = stream_columns;
+                    row_masker = masking_plan.resolve_for_columns(&request.database, &columns);
                     temporal_column_types = column_types.clone();
                     if let Some(writer) = sql_writer.as_mut() {
                         writer.set_columns(columns.clone(), &column_types, &[], request)?;
@@ -1830,7 +1851,8 @@ async fn try_export_postgres_query_result_stream(
                         )?);
                     }
                 }
-                crate::db::postgres::PostgresQueryStreamItem::Row(row) => {
+                crate::db::postgres::PostgresQueryStreamItem::Row(mut row) => {
+                    row_masker.mask_row_in_place(&mut row);
                     let formatted = crate::temporal_format::format_temporal_export_row_with_string_types_cow(
                         &row,
                         &temporal_column_types,
@@ -1925,10 +1947,12 @@ async fn try_export_postgres_query_result_stream(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_export_mysql_query_result_stream(
     state: &AppState,
     request: &QueryResultExportRequest,
     format: &str,
+    masking_plan: &crate::team::SqlMaskingPlan,
     cancel_token: Option<CancellationToken>,
     on_progress: &impl Fn(TableExportProgress),
     externally_staged: bool,
@@ -2119,6 +2143,7 @@ async fn try_export_mysql_query_result_stream(
 
     let progress_clock = Arc::new(StreamProgressClock::new());
     let progress_clock_for_stream = progress_clock.clone();
+    let mut row_masker = crate::team::ResolvedRowMasker::passthrough();
     let stream_future = crate::db::mysql::stream_query_result_on_conn_with_data_charset(
         &mut conn,
         &request.sql,
@@ -2137,6 +2162,7 @@ async fn try_export_mysql_query_result_stream(
             match item {
                 crate::db::mysql::MySqlQueryStreamItem::Columns { columns: stream_columns, column_types } => {
                     columns = stream_columns;
+                    row_masker = masking_plan.resolve_for_columns(&request.database, &columns);
                     temporal_column_types = column_types.clone();
                     if let Some(writer) = sql_writer.as_mut() {
                         writer.set_columns(columns.clone(), &column_types, &[], request)?;
@@ -2159,7 +2185,8 @@ async fn try_export_mysql_query_result_stream(
                         )?);
                     }
                 }
-                crate::db::mysql::MySqlQueryStreamItem::Row(row) => {
+                crate::db::mysql::MySqlQueryStreamItem::Row(mut row) => {
+                    row_masker.mask_row_in_place(&mut row);
                     let formatted = crate::temporal_format::format_temporal_export_row_with_string_types_cow(
                         &row,
                         &temporal_column_types,
@@ -2317,10 +2344,12 @@ async fn try_export_mysql_query_result_stream(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_export_clickhouse_query_result_stream(
     state: &AppState,
     request: &QueryResultExportRequest,
     format: &str,
+    masking_plan: &crate::team::SqlMaskingPlan,
     cancel_token: Option<CancellationToken>,
     on_progress: &impl Fn(TableExportProgress),
     externally_staged: bool,
@@ -2391,6 +2420,7 @@ async fn try_export_clickhouse_query_result_stream(
 
     let progress_clock = Arc::new(StreamProgressClock::new());
     let progress_clock_for_stream = progress_clock.clone();
+    let mut row_masker = crate::team::ResolvedRowMasker::passthrough();
     let stream_future = crate::db::clickhouse_driver::stream_query_with_max_rows(
         &client,
         clickhouse_database,
@@ -2404,6 +2434,7 @@ async fn try_export_clickhouse_query_result_stream(
                     column_types,
                 } => {
                     columns = stream_columns;
+                    row_masker = masking_plan.resolve_for_columns(clickhouse_database, &columns);
                     temporal_column_types = column_types.clone();
                     if let Some(writer) = sql_writer.as_mut() {
                         writer.set_columns(columns.clone(), &column_types, &[], request)?;
@@ -2426,7 +2457,8 @@ async fn try_export_clickhouse_query_result_stream(
                         )?);
                     }
                 }
-                crate::db::clickhouse_driver::ClickHouseQueryStreamItem::Row(row) => {
+                crate::db::clickhouse_driver::ClickHouseQueryStreamItem::Row(mut row) => {
+                    row_masker.mask_row_in_place(&mut row);
                     let formatted = crate::temporal_format::format_temporal_export_row_with_string_types_cow(
                         &row,
                         &temporal_column_types,
@@ -2527,10 +2559,12 @@ async fn try_export_clickhouse_query_result_stream(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_export_sqlserver_query_result_stream(
     state: &AppState,
     request: &QueryResultExportRequest,
     format: &str,
+    masking_plan: &crate::team::SqlMaskingPlan,
     cancel_token: Option<CancellationToken>,
     on_progress: &impl Fn(TableExportProgress),
     externally_staged: bool,
@@ -2600,6 +2634,8 @@ async fn try_export_sqlserver_query_result_stream(
 
     let progress_clock = Arc::new(StreamProgressClock::new());
     let progress_clock_for_stream = progress_clock.clone();
+    let mut row_masker = crate::team::ResolvedRowMasker::passthrough();
+    let mut mask_scratch: Vec<Value> = Vec::new();
     let stream_future = crate::db::sqlserver::stream_first_result_set(
         &mut client,
         &request.sql,
@@ -2609,6 +2645,7 @@ async fn try_export_sqlserver_query_result_stream(
             match item {
                 crate::db::sqlserver::SqlServerStreamItem::Columns { columns: stream_columns, column_types } => {
                     columns = stream_columns.to_vec();
+                    row_masker = masking_plan.resolve_for_columns(&request.database, &columns);
                     temporal_column_types = column_types.to_vec();
                     if let Some(writer) = sql_writer.as_mut() {
                         writer.set_columns(columns.clone(), &temporal_column_types, &[], request)?;
@@ -2628,8 +2665,16 @@ async fn try_export_sqlserver_query_result_stream(
                     }
                 }
                 crate::db::sqlserver::SqlServerStreamItem::Row(row) => {
+                    let effective_row: &[Value] = if row_masker.has_masked_columns() {
+                        mask_scratch.clear();
+                        mask_scratch.extend_from_slice(row);
+                        row_masker.mask_row_in_place(&mut mask_scratch);
+                        &mask_scratch
+                    } else {
+                        row
+                    };
                     let formatted = crate::temporal_format::format_temporal_export_row_with_string_types_cow(
-                        row,
+                        effective_row,
                         &temporal_column_types,
                         request.date_time_format.as_deref(),
                     );
