@@ -1835,8 +1835,17 @@ export interface QueryMessage {
 
 export type QueryResultSourceLabelKind = "source" | "comment";
 
+export interface MaskedColumnMeta {
+  index: number;
+  name: string;
+  sensitivity_level: "L1" | "L2" | "L3" | "L4" | string;
+  algorithm: "partial" | "redact" | "hmac" | "expr_masked" | string;
+}
+
 export interface QueryResult {
   columns: string[];
+  /** Columns dynamically masked by DBX Team Data Masking engine (forces entire result grid read-only). */
+  masked_columns?: MaskedColumnMeta[];
   /** Typed Neo4j node properties; source columns remain unchanged for paging. */
   neo4j_node_cells?: import("@/lib/neo4j/neo4jNodeResult").Neo4jNodeCell[];
   graph_data?: GraphResult;

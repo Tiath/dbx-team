@@ -102,6 +102,22 @@ pub struct AuditTicket {
     pub redacted_statement: String,
     pub statement_truncated: bool,
     pub statement_hash: String,
+    pub masking_tag: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl AuditTicket {
+    pub fn set_masking_tag(&self, tag: impl Into<String>) {
+        let s = tag.into();
+        if !s.is_empty() {
+            if let Ok(mut guard) = self.masking_tag.lock() {
+                *guard = Some(s);
+            }
+        }
+    }
+
+    pub fn current_masking_tag(&self) -> String {
+        self.masking_tag.lock().ok().and_then(|g| g.clone()).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +165,8 @@ pub struct AuditEvent {
     pub affected_rows: Option<i64>,
     pub returned_rows: Option<i64>,
     pub execution_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masking_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -163,6 +181,7 @@ pub struct AuditQueryFilter {
     pub operation_perm: Option<String>,
     pub decision: Option<String>,
     pub status: Option<String>,
+    pub masking_mode: Option<String>,
     pub keyword: Option<String>,
     pub from_ts_ms: Option<i64>,
     pub to_ts_ms: Option<i64>,
@@ -260,10 +279,17 @@ pub(crate) fn compute_event_hash(
     statement_hash: &str,
     decision: &str,
     status: &str,
+    masking_tag: &str,
 ) -> String {
-    let canonical = format!(
-        "{prev_hash}|{event_id}|{ts_start_ms}|{ts_end_ms}|{user_id}|{username}|{category}|{connection_id}|{db_type}|{database_name}|{operation_perm}|{statement_hash}|{decision}|{status}"
-    );
+    let canonical = if masking_tag.is_empty() {
+        format!(
+            "{prev_hash}|{event_id}|{ts_start_ms}|{ts_end_ms}|{user_id}|{username}|{category}|{connection_id}|{db_type}|{database_name}|{operation_perm}|{statement_hash}|{decision}|{status}"
+        )
+    } else {
+        format!(
+            "{prev_hash}|{event_id}|{ts_start_ms}|{ts_end_ms}|{user_id}|{username}|{category}|{connection_id}|{db_type}|{database_name}|{operation_perm}|{statement_hash}|{decision}|{status}|{masking_tag}"
+        )
+    };
     sha256_hex(canonical.as_bytes())
 }
 
@@ -361,7 +387,8 @@ impl TeamAuditStore {
                      error_message TEXT,
                      affected_rows INTEGER,
                      returned_rows INTEGER,
-                     execution_id TEXT
+                     execution_id TEXT,
+                     masking_tag TEXT NOT NULL DEFAULT ''
                  );
 
                  CREATE INDEX IF NOT EXISTS idx_audit_events_ts ON audit_events(ts_start_ms DESC);
@@ -371,6 +398,7 @@ impl TeamAuditStore {
             )
             .map_err(|e| format!("Failed to initialize audit schema: {e}"))?;
 
+            migrate_audit_events_masking_tag(conn)?;
             recover_inflight_on_startup(conn)
         })?;
         Ok(Self { backend: TeamAuditBackend::Sqlite(db), fault_injected: Arc::new(AtomicBool::new(false)) })
@@ -454,7 +482,15 @@ impl TeamAuditStore {
         })?;
         crate::team::principal::mark_mcp_audit_recorded();
 
-        Ok(AuditTicket { ticket_id, ts_start_ms, start, redacted_statement, statement_truncated, statement_hash })
+        Ok(AuditTicket {
+            ticket_id,
+            ts_start_ms,
+            start,
+            redacted_statement,
+            statement_truncated,
+            statement_hash,
+            masking_tag: Arc::new(std::sync::Mutex::new(None)),
+        })
     }
 
     /// Finalize an inflight execution into the append-only hash-chained `audit_events` log.
@@ -465,6 +501,7 @@ impl TeamAuditStore {
         };
         let ts_end_ms = now_unix_ms().max(ticket.ts_start_ms);
         let duration_ms = finish.duration_ms_override.unwrap_or_else(|| ts_end_ms.saturating_sub(ticket.ts_start_ms));
+        let masking_tag = ticket.current_masking_tag();
         db.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -503,6 +540,7 @@ impl TeamAuditStore {
                 finish.affected_rows.map(|v| v as i64),
                 finish.returned_rows.map(|v| v as i64),
                 ticket.start.execution_id.as_deref(),
+                &masking_tag,
             )?;
             tx.commit().map_err(|e| format!("Audit finalize commit failed: {e}"))
         })
@@ -564,6 +602,7 @@ impl TeamAuditStore {
                 None,
                 None,
                 start.execution_id.as_deref(),
+                "",
             )?;
             tx.commit().map_err(|e| format!("Audit gateway write failed (fail-closed): {e}"))
         })?;
@@ -625,7 +664,8 @@ impl TeamAuditStore {
                         user_id, username, role, session_id, client_ip, category, source, origin,
                         connection_id, connection_name, db_type, db_host, database_name, schema_name,
                         operation_perm, statement_type, statement_text, statement_truncated, statement_hash,
-                        decision, deny_reason, status, error_message, affected_rows, returned_rows, execution_id
+                        decision, deny_reason, status, error_message, affected_rows, returned_rows, execution_id,
+                        COALESCE(masking_tag, '')
                  FROM audit_events
                  {where_sql}
                  ORDER BY seq DESC
@@ -788,6 +828,7 @@ impl TeamAuditStore {
                 "status",
                 "affected_rows",
                 "returned_rows",
+                "masking_tag",
                 "statement_text",
                 "error_message",
                 "event_hash",
@@ -815,6 +856,7 @@ impl TeamAuditStore {
                     ev.status.clone(),
                     ev.affected_rows.map(|n| n.to_string()).unwrap_or_default(),
                     ev.returned_rows.map(|n| n.to_string()).unwrap_or_default(),
+                    ev.masking_tag.clone().unwrap_or_default(),
                     ev.statement_text.clone(),
                     ev.error_message.clone().unwrap_or_default(),
                     ev.event_hash.clone(),
@@ -837,7 +879,7 @@ impl TeamAuditStore {
                 .prepare(
                     "SELECT seq, event_id, prev_hash, event_hash, ts_start_ms, ts_end_ms,
                             user_id, username, category, connection_id, db_type, database_name,
-                            operation_perm, statement_hash, decision, status
+                            operation_perm, statement_hash, decision, status, COALESCE(masking_tag, '')
                      FROM audit_events
                      ORDER BY seq ASC
                      LIMIT ?1",
@@ -862,6 +904,7 @@ impl TeamAuditStore {
                         row.get::<_, String>(13)?,
                         row.get::<_, String>(14)?,
                         row.get::<_, String>(15)?,
+                        row.get::<_, String>(16)?,
                     ))
                 })
                 .map_err(|e| e.to_string())?;
@@ -888,6 +931,7 @@ impl TeamAuditStore {
                     stmt_hash,
                     decision,
                     status,
+                    masking_tag,
                 ) = row.map_err(|e| e.to_string())?;
 
                 if seq != expected_seq {
@@ -921,6 +965,7 @@ impl TeamAuditStore {
                     &stmt_hash,
                     &decision,
                     &status,
+                    &masking_tag,
                 );
                 if recomputed != event_hash {
                     return Ok(AuditChainVerifyResult {
@@ -996,6 +1041,7 @@ fn append_event_on_tx(
     affected_rows: Option<i64>,
     returned_rows: Option<i64>,
     execution_id: Option<&str>,
+    masking_tag: &str,
 ) -> Result<(), String> {
     let prev_hash: String = tx
         .query_row("SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1", [], |r| r.get(0))
@@ -1018,6 +1064,7 @@ fn append_event_on_tx(
         statement_hash,
         decision,
         status,
+        masking_tag,
     );
 
     tx.execute(
@@ -1026,13 +1073,15 @@ fn append_event_on_tx(
             user_id, username, role, session_id, client_ip, category, source, origin,
             connection_id, connection_name, db_type, db_host, database_name, schema_name,
             operation_perm, statement_type, statement_text, statement_truncated, statement_hash,
-            decision, deny_reason, status, error_message, affected_rows, returned_rows, execution_id
+            decision, deny_reason, status, error_message, affected_rows, returned_rows, execution_id,
+            masking_tag
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
             ?15, ?16, ?17, ?18, ?19, ?20,
             ?21, ?22, ?23, ?24, ?25,
-            ?26, ?27, ?28, ?29, ?30, ?31, ?32
+            ?26, ?27, ?28, ?29, ?30, ?31, ?32,
+            ?33
         )",
         params![
             event_id,
@@ -1067,9 +1116,31 @@ fn append_event_on_tx(
             affected_rows,
             returned_rows,
             execution_id,
+            masking_tag,
         ],
     )
     .map_err(|e| format!("Failed to append audit event: {e}"))?;
+    Ok(())
+}
+
+fn migrate_audit_events_masking_tag(conn: &rusqlite::Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(audit_events)")
+        .map_err(|e| format!("Failed to inspect audit_events columns: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("Failed to read audit_events columns: {e}"))?;
+    let mut found = false;
+    for row in rows {
+        if row.map_err(|e| e.to_string())?.eq_ignore_ascii_case("masking_tag") {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        conn.execute("ALTER TABLE audit_events ADD COLUMN masking_tag TEXT NOT NULL DEFAULT ''", [])
+            .map_err(|e| format!("Failed to migrate audit_events.masking_tag: {e}"))?;
+    }
     Ok(())
 }
 
@@ -1156,6 +1227,7 @@ fn recover_inflight_on_startup(conn: &mut rusqlite::Connection) -> Result<(), St
                 None,
                 None,
                 item.21.as_deref(),
+                "",
             )?;
         }
         tx.execute("DELETE FROM audit_inflight", []).map_err(|e| e.to_string())?;
@@ -1202,6 +1274,14 @@ fn build_filter_where_clause(filter: &AuditQueryFilter) -> (String, Vec<Value>) 
     if let Some(ref st) = filter.status.as_ref().filter(|s| !s.trim().is_empty()) {
         clauses.push("status = ?");
         values.push(Value::Text(st.trim().to_string()));
+    }
+    if let Some(ref mm) = filter.masking_mode.as_ref().filter(|s| !s.trim().is_empty()) {
+        match mm.trim().to_ascii_lowercase().as_str() {
+            "plaintext" => clauses.push("masking_tag LIKE '%plaintext:%'"),
+            "masked" => clauses.push("masking_tag LIKE '%masked:%'"),
+            "any" => clauses.push("COALESCE(masking_tag, '') != ''"),
+            _ => {}
+        }
     }
     if let Some(from_ts) = filter.from_ts_ms {
         clauses.push("ts_start_ms >= ?");
@@ -1264,5 +1344,13 @@ fn map_audit_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditEvent> 
         affected_rows: row.get(30)?,
         returned_rows: row.get(31)?,
         execution_id: row.get(32)?,
+        masking_tag: {
+            let tag: String = row.get(33)?;
+            if tag.is_empty() {
+                None
+            } else {
+                Some(tag)
+            }
+        },
     })
 }

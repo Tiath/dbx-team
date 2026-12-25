@@ -697,6 +697,54 @@ pub struct QueryResult {
     pub messages: Vec<QueryMessage>,
 }
 
+pub const INTERNAL_MASKING_MESSAGE_CODE: &str = "__dbx_team_masked_columns__";
+
+/// Metadata describing a column dynamically masked by DBX Team Edition before
+/// crossing the transport boundary. Instructs the Web DataGrid to display a
+/// masked-column badge and enforce read-only protection on the result set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaskedColumnMeta {
+    pub index: usize,
+    pub name: String,
+    pub sensitivity_level: String,
+    pub algorithm: String,
+}
+
+impl QueryResult {
+    pub fn set_masked_columns(&mut self, cols: Vec<MaskedColumnMeta>) {
+        self.messages.retain(|m| m.code.as_deref() != Some(INTERNAL_MASKING_MESSAGE_CODE));
+        if !cols.is_empty() {
+            if let Ok(json) = serde_json::to_string(&cols) {
+                self.messages.push(QueryMessage {
+                    severity: "INFO".to_string(),
+                    message: format!("{} sensitive column(s) dynamically masked", cols.len()),
+                    code: Some(INTERNAL_MASKING_MESSAGE_CODE.to_string()),
+                    detail: Some(json),
+                    hint: None,
+                });
+            }
+        }
+    }
+
+    pub fn masked_columns(&self) -> Vec<MaskedColumnMeta> {
+        self.messages
+            .iter()
+            .find(|m| m.code.as_deref() == Some(INTERNAL_MASKING_MESSAGE_CODE))
+            .and_then(|m| m.detail.as_deref())
+            .and_then(|raw| serde_json::from_str::<Vec<MaskedColumnMeta>>(raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn has_masked_columns(&self) -> bool {
+        self.messages.iter().any(|m| m.code.as_deref() == Some(INTERNAL_MASKING_MESSAGE_CODE))
+    }
+
+    pub fn visible_messages(&self) -> Vec<&QueryMessage> {
+        self.messages.iter().filter(|m| m.code.as_deref() != Some(INTERNAL_MASKING_MESSAGE_CODE)).collect()
+    }
+}
+
 /// Integer cells outside JavaScript's safe integer range (±(2^53 - 1)) cross
 /// the transport boundary as decimal strings so `JSON.parse` /
 /// `response.json()` in the webview cannot silently round them (#7832).
@@ -712,6 +760,9 @@ impl Serialize for QueryResult {
     {
         use serde::ser::SerializeStruct;
 
+        let masked_cols = self.masked_columns();
+        let visible_msgs = self.visible_messages();
+
         // Nine always-present fields (columns, column_types, column_sortables,
         // rows, affected_rows, execution_time_ms, truncated, session_id,
         // has_more) plus the optional ones, matching the previous derive.
@@ -722,7 +773,8 @@ impl Serialize for QueryResult {
             + usize::from(self.elasticsearch_raw_body.is_some())
             + usize::from(self.server_execute_time_us.is_some())
             + usize::from(self.query_timings_ms.is_some())
-            + usize::from(!self.messages.is_empty());
+            + usize::from(!visible_msgs.is_empty())
+            + usize::from(!masked_cols.is_empty());
         let mut state = serializer.serialize_struct("QueryResult", field_count)?;
         state.serialize_field("columns", &self.columns)?;
         state.serialize_field("column_types", &self.column_types)?;
@@ -751,8 +803,11 @@ impl Serialize for QueryResult {
         if let Some(body) = &self.elasticsearch_raw_body {
             state.serialize_field("elasticsearch_raw_body", body)?;
         }
-        if !self.messages.is_empty() {
-            state.serialize_field("messages", &self.messages)?;
+        if !visible_msgs.is_empty() {
+            state.serialize_field("messages", &visible_msgs)?;
+        }
+        if !masked_cols.is_empty() {
+            state.serialize_field("masked_columns", &masked_cols)?;
         }
         state.end()
     }

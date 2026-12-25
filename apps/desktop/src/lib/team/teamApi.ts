@@ -7,6 +7,47 @@ export type { TeamWatermarkSettings, WatermarkDensity };
 
 export type GrantSubjectType = "user" | "group";
 export type TeamMcpMode = "disabled" | "read_only" | "inherit";
+export type SensitivityLevel = "L1" | "L2" | "L3" | "L4";
+export type MaskingAlgorithm = "partial" | "redact" | "hmac";
+export type UnresolvedQueryMode = "reject" | "mask_all";
+
+export interface TeamMaskingPolicy {
+  enabled: boolean;
+  enforceOnMcpAndAi: boolean;
+  applyToAdmins: boolean;
+  blockWhereOnSensitive: boolean;
+  unresolvedQueryMode: UnresolvedQueryMode;
+}
+
+export interface DataMaskingRule {
+  id: string;
+  tenantId: string;
+  name: string;
+  connectionId: string;
+  databasePattern: string;
+  schemaPattern: string;
+  tablePattern: string;
+  columnPatterns: string[];
+  sensitivityLevel: SensitivityLevel;
+  algorithm: MaskingAlgorithm;
+  enabled: boolean;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SaveDataMaskingRuleInput {
+  id?: string;
+  name: string;
+  connectionId: string;
+  databasePattern: string;
+  schemaPattern?: string;
+  tablePattern: string;
+  columnPatterns: string[];
+  sensitivityLevel: SensitivityLevel;
+  algorithm: MaskingAlgorithm;
+  enabled?: boolean;
+}
 
 export interface PermSet {
   canQuery: boolean;
@@ -124,6 +165,7 @@ export interface ConnectionGrant {
   allDatabases: boolean;
   databases: string[];
   perms: PermSet;
+  clearanceLevel?: SensitivityLevel;
   expiresAt?: number | null;
   createdBy: string;
   createdAt: number;
@@ -138,12 +180,14 @@ export interface SaveConnectionGrantInput {
   allDatabases: boolean;
   databases: string[];
   perms: PermSet;
+  clearanceLevel?: SensitivityLevel;
   expiresAt?: number | null;
 }
 
 export interface DatabaseScopedPerm {
   database: string;
   perms: PermSet;
+  clearanceLevel?: SensitivityLevel;
   expiresAt?: number | null;
 }
 
@@ -154,6 +198,7 @@ export interface EffectiveConnectionAccess {
   databases: string[];
   perms: PermSet;
   allDatabasesPerms?: PermSet;
+  allDatabasesClearance?: SensitivityLevel;
   databasePerms?: DatabaseScopedPerm[];
   earliestExpiresAt?: number | null;
   allDatabasesExpiresAt?: number | null;
@@ -211,6 +256,7 @@ export interface AuditEvent {
   affectedRows?: number | null;
   returnedRows?: number | null;
   executionId?: string | null;
+  maskingTag?: string | null;
 }
 
 export interface AuditQueryFilter {
@@ -223,6 +269,7 @@ export interface AuditQueryFilter {
   operationPerm?: string;
   decision?: string;
   status?: string;
+  maskingMode?: "plaintext" | "masked" | "any";
   keyword?: string;
   fromTsMs?: number;
   toTsMs?: number;
@@ -372,6 +419,27 @@ export function fetchTeamWatermarkSettings(): Promise<TeamWatermarkSettings> {
 
 export function saveTeamWatermarkSettings(input: TeamWatermarkSettings): Promise<TeamWatermarkSettings> {
   return requestJson<TeamWatermarkSettings>("/api/team/watermark", { method: "PUT", body: JSON.stringify(input) });
+}
+
+export function fetchTeamMaskingPolicy(): Promise<TeamMaskingPolicy> {
+  return requestJson<TeamMaskingPolicy>("/api/team/masking/policy");
+}
+
+export function saveTeamMaskingPolicy(input: TeamMaskingPolicy): Promise<TeamMaskingPolicy> {
+  return requestJson<TeamMaskingPolicy>("/api/team/masking/policy", { method: "PUT", body: JSON.stringify(input) });
+}
+
+export function fetchTeamMaskingRules(connectionId?: string): Promise<DataMaskingRule[]> {
+  const suffix = connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : "";
+  return requestJson<DataMaskingRule[]>(`/api/team/masking/rules${suffix}`);
+}
+
+export function upsertTeamMaskingRule(input: SaveDataMaskingRuleInput): Promise<DataMaskingRule> {
+  return requestJson<DataMaskingRule>("/api/team/masking/rules", { method: "POST", body: JSON.stringify(input) });
+}
+
+export function deleteTeamMaskingRule(ruleId: string): Promise<{ ok: boolean; removed: boolean }> {
+  return requestJson<{ ok: boolean; removed: boolean }>(`/api/team/masking/rules/${encodeURIComponent(ruleId)}`, { method: "DELETE" });
 }
 
 export function fetchTeamSessions(): Promise<TeamSessionInfo[]> {

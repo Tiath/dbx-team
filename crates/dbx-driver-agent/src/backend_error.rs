@@ -422,6 +422,15 @@ impl BackendError {
         self.source
     }
 
+    pub fn sanitize_detail_with(&mut self, mut f: impl FnMut(&str) -> String) {
+        if let Some(ref detail) = self.detail {
+            let sanitized = f(detail);
+            if sanitized != *detail {
+                self.detail = bounded_native_detail(&sanitized);
+            }
+        }
+    }
+
     pub fn origin(&self) -> BackendErrorOrigin {
         self.origin
     }

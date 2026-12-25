@@ -42,6 +42,19 @@ pub async fn collect_snapshot(
     Json(request): Json<DocsSnapshotRequest>,
 ) -> Result<Json<SchemaSnapshot>, AppError> {
     let connection = load_connection(&state, &request.connection_id).await?;
+    let db_opt = request.database.as_deref().filter(|s| !s.trim().is_empty());
+    let ticket = dbx_core::team::team_begin_operation(
+        &state.app,
+        &request.connection_id,
+        db_opt,
+        db_opt,
+        dbx_core::team::ClassifiedOperation::new(dbx_core::team::OperationPerm::Query, "DOCS:COLLECT_SNAPSHOT"),
+        "docs.collectSnapshot()",
+        "docs",
+        "user",
+    )
+    .await
+    .map_err(AppError::forbidden)?;
 
     let options = CollectOptions {
         database: request.database.clone(),
@@ -58,8 +71,9 @@ pub async fn collect_snapshot(
         &AtomicBool::new(false),
         request.max_concurrent_tables.unwrap_or(8).clamp(1, 8),
     )
-    .await
-    .map_err(AppError::from)?;
+    .await;
+    dbx_core::team::team_finish_result(&state.app, ticket, &snapshot, false, |_| (None, None));
+    let snapshot = snapshot.map_err(AppError::from)?;
 
     Ok(Json(snapshot))
 }

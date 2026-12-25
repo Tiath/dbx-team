@@ -754,6 +754,61 @@ async fn fetch_table_export_batch(
     table_read_attempted: &mut bool,
     table_read_completed: &mut bool,
     duckdb_snapshot: Option<&DuckDbExportSnapshot>,
+    table_masker: Option<&crate::team::ResolvedRowMasker>,
+    cancel_token: CancellationToken,
+    cleanup_error: &std::sync::Mutex<Option<String>>,
+) -> Result<QueryResult, String> {
+    let mut result = fetch_table_export_batch_raw(
+        state,
+        pool_key,
+        request,
+        db_type,
+        sql_context,
+        col_names,
+        query_col_names,
+        column_types,
+        primary_keys,
+        use_keyset,
+        last_pk_values,
+        offset,
+        active_batch_size,
+        cursor_session,
+        table_read_attempted,
+        table_read_completed,
+        duckdb_snapshot,
+        cancel_token,
+        cleanup_error,
+    )
+    .await?;
+    if let Some(masker) = table_masker {
+        if masker.has_masked_columns() {
+            for row in &mut result.rows {
+                masker.mask_row_in_place(row);
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_table_export_batch_raw(
+    state: &AppState,
+    pool_key: &str,
+    request: &TableExportRequest,
+    db_type: &DatabaseType,
+    sql_context: &TableExportSqlContext<'_>,
+    col_names: &[String],
+    query_col_names: &[String],
+    column_types: &[Option<String>],
+    primary_keys: &[String],
+    use_keyset: bool,
+    last_pk_values: &[Value],
+    offset: u64,
+    active_batch_size: usize,
+    cursor_session: &mut Option<TableExportCursorSession>,
+    table_read_attempted: &mut bool,
+    table_read_completed: &mut bool,
+    duckdb_snapshot: Option<&DuckDbExportSnapshot>,
     cancel_token: CancellationToken,
     cleanup_error: &std::sync::Mutex<Option<String>>,
 ) -> Result<QueryResult, String> {
@@ -1074,6 +1129,32 @@ pub(crate) async fn stream_native_table_rows(
     stream_native_table_rows_on_pool(&pool_handle, db_type, sql, row_limit, cancelled, cancel_token, on_row).await
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn stream_native_table_rows_masked(
+    state: &AppState,
+    pool_key: &str,
+    db_type: &DatabaseType,
+    sql: &str,
+    row_limit: Option<usize>,
+    table_masker: Option<&crate::team::ResolvedRowMasker>,
+    cancelled: &AtomicBool,
+    cancel_token: CancellationToken,
+    mut on_row: impl FnMut(&[Value]) -> Result<(), String>,
+) -> Result<bool, String> {
+    if let Some(masker) = table_masker.filter(|m| m.has_masked_columns()) {
+        let mut scratch = Vec::new();
+        stream_native_table_rows(state, pool_key, db_type, sql, row_limit, cancelled, cancel_token, |row| {
+            scratch.clear();
+            scratch.extend_from_slice(row);
+            masker.mask_row_in_place(&mut scratch);
+            on_row(&scratch)
+        })
+        .await
+    } else {
+        stream_native_table_rows(state, pool_key, db_type, sql, row_limit, cancelled, cancel_token, on_row).await
+    }
+}
+
 pub(crate) async fn stream_native_table_rows_on_pool(
     pool_handle: &PoolKind,
     db_type: &DatabaseType,
@@ -1225,6 +1306,7 @@ async fn try_export_native_table_stream(
     row_limit: Option<usize>,
     batch_size: usize,
     on_progress: &impl Fn(TableExportProgress),
+    table_masker: Option<&crate::team::ResolvedRowMasker>,
     cancelled: Arc<AtomicBool>,
     cancel_token: CancellationToken,
     xlsx_font_family: Option<&str>,
@@ -1251,12 +1333,13 @@ async fn try_export_native_table_stream(
             file.write_all(header.as_bytes()).map_err(|e| format!("Failed to write CSV: {e}"))?;
             let mut row_buffer = String::new();
 
-            let result = stream_native_table_rows(
+            let result = stream_native_table_rows_masked(
                 state,
                 pool_key,
                 db_type,
                 &sql,
                 row_limit,
+                table_masker,
                 &cancelled,
                 cancel_token.clone(),
                 |row| {
@@ -1302,12 +1385,13 @@ async fn try_export_native_table_stream(
             file.write_all(header.as_bytes()).map_err(|e| format!("Failed to write TXT: {e}"))?;
             let mut row_buffer = String::new();
 
-            let result = stream_native_table_rows(
+            let result = stream_native_table_rows_masked(
                 state,
                 pool_key,
                 db_type,
                 &sql,
                 row_limit,
+                table_masker,
                 &cancelled,
                 cancel_token.clone(),
                 |row| {
@@ -1362,12 +1446,13 @@ async fn try_export_native_table_stream(
                 request.header_comment_rows,
             )?
             .with_bigint_as_text(request.bigint_as_text);
-            let result = stream_native_table_rows(
+            let result = stream_native_table_rows_masked(
                 state,
                 pool_key,
                 db_type,
                 &sql,
                 row_limit,
+                table_masker,
                 &cancelled,
                 cancel_token.clone(),
                 |row| {
@@ -1413,12 +1498,13 @@ async fn try_export_native_table_stream(
             );
             file.write_all(b"[\n").map_err(|e| format!("Failed to write JSON: {e}"))?;
             let mut is_first_row = true;
-            let result = stream_native_table_rows(
+            let result = stream_native_table_rows_masked(
                 state,
                 pool_key,
                 db_type,
                 &sql,
                 row_limit,
+                table_masker,
                 &cancelled,
                 cancel_token.clone(),
                 |row| {
@@ -1460,12 +1546,13 @@ async fn try_export_native_table_stream(
             file.write_all(format_markdown_header(col_names).as_bytes())
                 .map_err(|e| format!("Failed to write Markdown: {e}"))?;
             let mut wrote_rows = false;
-            let result = stream_native_table_rows(
+            let result = stream_native_table_rows_masked(
                 state,
                 pool_key,
                 db_type,
                 &sql,
                 row_limit,
+                table_masker,
                 &cancelled,
                 cancel_token.clone(),
                 |row| {
@@ -1545,12 +1632,13 @@ async fn try_export_native_table_stream(
                     write_sql_export_statements(file, statements, &mut wrote_statements)?;
                     Ok(())
                 };
-            let result = stream_native_table_rows(
+            let result = stream_native_table_rows_masked(
                 state,
                 pool_key,
                 db_type,
                 &sql,
                 row_limit,
+                table_masker,
                 &cancelled,
                 cancel_token.clone(),
                 |row| {
@@ -1993,13 +2081,25 @@ async fn export_table_data_core_inner(
         ensure_sql_insert_export_types_supported(&request.format, &projection.project(&column_types))?;
     }
     let query_col_names = table_export_query_columns(request, &sql_context, &col_names)?;
+    let table_masker = crate::team::team_resolve_table_export_masker(
+        state,
+        &request.connection_id,
+        &request.database,
+        request.schema.as_deref(),
+        &request.table_name,
+        &col_names,
+        request.where_input.as_deref(),
+        request.order_by.as_deref(),
+    )?;
+    let has_active_table_masking = table_masker.as_ref().is_some_and(|m| m.has_masked_columns());
 
     // Use keyset pagination when all PKs are in the selected (filtered) columns.
     // This avoids the OFFSET performance penalty for large tables.
     // When no PK is available, falls back to offset-based pagination.
     let has_custom_filter_or_order = request.where_input.as_ref().is_some_and(|value| !value.trim().is_empty())
         || request.order_by.as_ref().is_some_and(|value| !value.trim().is_empty());
-    let use_keyset = db_type != DatabaseType::InfluxDb
+    let use_keyset = !has_active_table_masking
+        && db_type != DatabaseType::InfluxDb
         && !has_custom_filter_or_order
         && !primary_keys.is_empty()
         && primary_keys.iter().all(|pk| col_names.contains(pk));
@@ -2068,6 +2168,7 @@ async fn export_table_data_core_inner(
         row_limit,
         request.batch_size.unwrap_or(DEFAULT_BATCH_SIZE).max(1),
         &on_progress,
+        table_masker.as_ref(),
         cancelled.clone(),
         cancel_token.clone(),
         xlsx_font_family,
@@ -2171,6 +2272,7 @@ async fn export_table_data_core_inner(
                     &mut table_read_attempted,
                     &mut table_read_completed,
                     duckdb_snapshot.as_ref(),
+                    table_masker.as_ref(),
                     cancel_token.clone(),
                     cleanup_error,
                 )
@@ -2274,6 +2376,7 @@ async fn export_table_data_core_inner(
                     &mut table_read_attempted,
                     &mut table_read_completed,
                     duckdb_snapshot.as_ref(),
+                    table_masker.as_ref(),
                     cancel_token.clone(),
                     cleanup_error,
                 )
@@ -2392,6 +2495,7 @@ async fn export_table_data_core_inner(
                     &mut table_read_attempted,
                     &mut table_read_completed,
                     duckdb_snapshot.as_ref(),
+                    table_masker.as_ref(),
                     cancel_token.clone(),
                     cleanup_error,
                 )
@@ -2491,6 +2595,7 @@ async fn export_table_data_core_inner(
                     &mut table_read_attempted,
                     &mut table_read_completed,
                     duckdb_snapshot.as_ref(),
+                    table_masker.as_ref(),
                     cancel_token.clone(),
                     cleanup_error,
                 )
@@ -2579,6 +2684,7 @@ async fn export_table_data_core_inner(
                     &mut table_read_attempted,
                     &mut table_read_completed,
                     duckdb_snapshot.as_ref(),
+                    table_masker.as_ref(),
                     cancel_token.clone(),
                     cleanup_error,
                 )
@@ -2667,6 +2773,7 @@ async fn export_table_data_core_inner(
                     &mut table_read_attempted,
                     &mut table_read_completed,
                     duckdb_snapshot.as_ref(),
+                    table_masker.as_ref(),
                     cancel_token.clone(),
                     cleanup_error,
                 )

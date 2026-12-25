@@ -10,9 +10,13 @@ use super::classifier::{
     redact_sensitive_statement, ClassifiedOperation,
 };
 use super::iam::{
-    CreateTeamUserInput, GrantSubjectType, SaveConnectionGrantInput, SaveTeamGroupInput, UpdateTeamUserInput,
+    CreateTeamUserInput, GrantSubjectType, MaskingAlgorithm, SaveConnectionGrantInput, SaveDataMaskingRuleInput,
+    SaveTeamGroupInput, UpdateTeamUserInput,
 };
-use super::principal::{with_principal, OperationPerm, PermSet, Principal, TeamMcpMode, TeamRole};
+use super::principal::{
+    with_ai_masking_channel_active, with_principal, OperationPerm, PermSet, Principal, SensitivityLevel, TeamMcpMode,
+    TeamRole,
+};
 use super::runtime::{TeamRuntime, TeamRuntimeConfig};
 
 fn sample_starrocks_config() -> ConnectionConfig {
@@ -149,6 +153,7 @@ async fn iam_group_grants_db_scope_and_fail_closed_audit_gateway_work_end_to_end
                 all_databases: false,
                 databases: vec!["analytics".to_string()],
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
                 expires_at: None,
             },
             "admin",
@@ -361,6 +366,7 @@ async fn per_database_differentiated_grants_and_in_place_adjustment_enforce_exac
                 all_databases: false,
                 databases: vec!["orders".to_string()],
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
                 expires_at: None,
             },
             "admin",
@@ -379,6 +385,7 @@ async fn per_database_differentiated_grants_and_in_place_adjustment_enforce_exac
                 all_databases: false,
                 databases: vec!["sandbox".to_string()],
                 perms: PermSet { can_query: true, can_dml: true, can_ddl: false, can_export: false, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
                 expires_at: None,
             },
             "admin",
@@ -495,6 +502,7 @@ async fn per_database_differentiated_grants_and_in_place_adjustment_enforce_exac
                 all_databases: false,
                 databases: vec!["orders".to_string(), "analytics".to_string()],
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: true, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
                 expires_at: None,
             },
             "admin",
@@ -567,6 +575,7 @@ async fn legacy_unique_grants_table_migrates_seamlessly_preserving_existing_rows
                 all_databases: false,
                 databases: vec!["db_b".to_string()],
                 perms: PermSet { can_query: true, can_dml: true, can_ddl: false, can_export: false, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
                 expires_at: None,
             },
             "admin",
@@ -716,6 +725,7 @@ async fn audit_facets_and_nacos_mq_core_gates_scope_by_user_and_block_ungranted_
                 all_databases: true,
                 databases: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: true, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
                 expires_at: None,
             },
             "admin",
@@ -974,6 +984,7 @@ async fn mcp_user_and_group_modes_token_revocation_and_readonly_ceiling_work_end
                 all_databases: false,
                 databases: vec!["sandbox".to_string()],
                 perms: PermSet { can_query: true, can_dml: true, can_ddl: false, can_export: false, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
                 expires_at: None,
             },
             "admin",
@@ -990,6 +1001,7 @@ async fn mcp_user_and_group_modes_token_revocation_and_readonly_ceiling_work_end
                 all_databases: false,
                 databases: vec!["orders".to_string()],
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
                 expires_at: None,
             },
             "admin",
@@ -1386,6 +1398,7 @@ async fn temporary_expiring_grants_enforce_instant_cutoff_union_algebra_and_clea
                 all_databases: false,
                 databases: vec!["orders".to_string()],
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
                 expires_at: Some(now - 10),
             },
             "admin",
@@ -1404,6 +1417,7 @@ async fn temporary_expiring_grants_enforce_instant_cutoff_union_algebra_and_clea
                 all_databases: false,
                 databases: vec!["orders".to_string()],
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
                 expires_at: None,
             },
             "admin",
@@ -1421,6 +1435,7 @@ async fn temporary_expiring_grants_enforce_instant_cutoff_union_algebra_and_clea
                 all_databases: false,
                 databases: vec!["orders".to_string()],
                 perms: PermSet { can_query: true, can_dml: true, can_ddl: false, can_export: false, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
                 expires_at: Some(now + 7200),
             },
             "admin",
@@ -1440,6 +1455,7 @@ async fn temporary_expiring_grants_enforce_instant_cutoff_union_algebra_and_clea
                 all_databases: false,
                 databases: vec!["audit_tmp".to_string()],
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
                 expires_at: Some(now + 3600),
             },
             "admin",
@@ -1455,6 +1471,7 @@ async fn temporary_expiring_grants_enforce_instant_cutoff_union_algebra_and_clea
                 all_databases: false,
                 databases: vec!["audit_tmp".to_string()],
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
                 expires_at: Some(now + 14400),
             },
             "admin",
@@ -1632,4 +1649,681 @@ async fn legacy_sqlite_databases_upgrade_cleanly_with_deferred_indexes() {
             Ok(())
         })
         .expect("verify upgraded dbx.db schema and preserved rows");
+}
+
+#[tokio::test]
+async fn dynamic_masking_jit_clearance_ai_mcp_ceiling_laundering_export_and_audit_chain_end_to_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let audit_path = dir.path().join("audit.db");
+    let runtime = Arc::new(
+        TeamRuntime::open(TeamRuntimeConfig {
+            iam_db_path: dir.path().join("team.db"),
+            audit_db_path: audit_path.clone(),
+            audit_metadata: false,
+            session_ttl_secs: 3600,
+            session_idle_secs: 1800,
+            cluster: None,
+            object_store: None,
+        })
+        .await
+        .expect("open team runtime"),
+    );
+
+    runtime.iam.bootstrap_admin("admin", "AdminPass#2026").expect("bootstrap admin");
+    let alice = runtime
+        .iam
+        .create_user(CreateTeamUserInput {
+            username: "alice".to_string(),
+            display_name: Some("Alice".to_string()),
+            password: "AlicePassword#1".to_string(),
+            role: TeamRole::Member,
+            enabled: true,
+            must_change_password: false,
+            group_ids: Vec::new(),
+            mcp_mode: Some(TeamMcpMode::ReadOnly),
+        })
+        .expect("create alice");
+
+    // Configure L2 (HMAC), L3 (Partial), and L4 (Redact) masking rules on `sr-prod.analytics.users`
+    runtime
+        .iam
+        .upsert_masking_rule(
+            SaveDataMaskingRuleInput {
+                id: None,
+                name: "User Code HMAC".to_string(),
+                connection_id: "sr-prod".to_string(),
+                database_pattern: "analytics".to_string(),
+                schema_pattern: "*".to_string(),
+                table_pattern: "users".to_string(),
+                column_patterns: vec!["user_code".to_string()],
+                sensitivity_level: SensitivityLevel::L2,
+                algorithm: MaskingAlgorithm::Hmac,
+                enabled: true,
+            },
+            "admin",
+        )
+        .expect("rule L2");
+    runtime
+        .iam
+        .upsert_masking_rule(
+            SaveDataMaskingRuleInput {
+                id: None,
+                name: "Phone Partial".to_string(),
+                connection_id: "sr-prod".to_string(),
+                database_pattern: "analytics".to_string(),
+                schema_pattern: "*".to_string(),
+                table_pattern: "users".to_string(),
+                column_patterns: vec!["phone".to_string()],
+                sensitivity_level: SensitivityLevel::L3,
+                algorithm: MaskingAlgorithm::Partial,
+                enabled: true,
+            },
+            "admin",
+        )
+        .expect("rule L3");
+    runtime
+        .iam
+        .upsert_masking_rule(
+            SaveDataMaskingRuleInput {
+                id: None,
+                name: "ID Card Redact".to_string(),
+                connection_id: "sr-prod".to_string(),
+                database_pattern: "analytics".to_string(),
+                schema_pattern: "*".to_string(),
+                table_pattern: "users".to_string(),
+                column_patterns: vec!["id_card".to_string()],
+                sensitivity_level: SensitivityLevel::L4,
+                algorithm: MaskingAlgorithm::Redact,
+                enabled: true,
+            },
+            "admin",
+        )
+        .expect("rule L4");
+    runtime.reload_masking_engine().expect("reload masking engine");
+
+    let now = super::cluster::now_unix_secs();
+
+    // Permanent L1 query+dml+ddl+export grant + temporary 1h JIT L3 plaintext clearance boost
+    runtime
+        .iam
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "sr-prod".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: alice.id.clone(),
+                all_databases: false,
+                databases: vec!["analytics".to_string()],
+                perms: PermSet { can_query: true, can_dml: true, can_ddl: true, can_export: true, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
+                expires_at: None,
+            },
+            "admin",
+        )
+        .expect("permanent L1 grant");
+    let jit_grant = runtime
+        .iam
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "sr-prod".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: alice.id.clone(),
+                all_databases: false,
+                databases: vec!["analytics".to_string()],
+                perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+                clearance_level: SensitivityLevel::L3,
+                expires_at: Some(now + 3600),
+            },
+            "admin",
+        )
+        .expect("temporary L3 JIT grant");
+
+    // 1. Zero-lag JIT expiration check: L3 before `now + 3600`, instant fallback to L1 at `now + 3600`!
+    assert_eq!(
+        runtime.iam.effective_grant_clearance_at(&alice.id, "sr-prod", Some("analytics"), now + 10).unwrap(),
+        SensitivityLevel::L3
+    );
+    assert_eq!(
+        runtime.iam.effective_grant_clearance_at(&alice.id, "sr-prod", Some("analytics"), now + 3600).unwrap(),
+        SensitivityLevel::L1
+    );
+
+    let alice_ui = Arc::new(Principal {
+        user_id: alice.id.clone(),
+        username: alice.username.clone(),
+        display_name: alice.display_name.clone(),
+        role: TeamRole::Member,
+        session_id: "alice-ui".to_string(),
+        client_ip: Some("10.0.0.12".to_string()),
+        user_agent: None,
+        is_system: false,
+        mcp_mode: None,
+    });
+    let alice_mcp = Arc::new(Principal {
+        user_id: alice.id.clone(),
+        username: alice.username.clone(),
+        display_name: alice.display_name.clone(),
+        role: TeamRole::Member,
+        session_id: "mcp:tok-1".to_string(),
+        client_ip: Some("10.0.0.12".to_string()),
+        user_agent: None,
+        is_system: false,
+        mcp_mode: Some(TeamMcpMode::ReadOnly),
+    });
+
+    // 2. MCP and built-in AI channels BOTH cap effective clearance to L1 even while Alice holds active L3 JIT!
+    assert_eq!(runtime.effective_clearance_for(&alice_ui, "sr-prod", Some("analytics")).unwrap(), SensitivityLevel::L3);
+    assert_eq!(
+        runtime.effective_clearance_for(&alice_mcp, "sr-prod", Some("analytics")).unwrap(),
+        SensitivityLevel::L1
+    );
+    let ai_clearance = with_ai_masking_channel_active(async {
+        runtime.effective_clearance_for(&alice_ui, "sr-prod", Some("analytics")).unwrap()
+    })
+    .await;
+    assert_eq!(ai_clearance, SensitivityLevel::L1);
+
+    let sr_cfg = sample_starrocks_config();
+
+    with_principal(alice_ui.clone(), async {
+        // 3. With L3 clearance:
+        //    - `phone` (L3) & `user_code` (L2) are allowed in WHERE predicates and returned as plaintext;
+        //    - `id_card` (L4) is STILL protected -> WHERE on `id_card` is blocked, CTAS/INSERT..SELECT on `users` is blocked,
+        //      and full native `EXPORT:DATABASE` on `analytics` is blocked Fail-Closed!
+        let blind_l4_err = runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "analytics",
+                None,
+                "SELECT phone FROM users WHERE id_card LIKE '110%'",
+                "editor",
+                "user",
+                None,
+            )
+            .expect_err("L3 user must not filter on L4 id_card");
+        assert!(blind_l4_err.contains("L4"), "unexpected: {blind_l4_err}");
+
+        let laundering_err = runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "analytics",
+                None,
+                "CREATE TABLE shadow_users AS SELECT * FROM users",
+                "editor",
+                "user",
+                None,
+            )
+            .expect_err("CTAS from table containing L4 column must be blocked for L3 user");
+        assert!(laundering_err.contains("Data masking protection"), "unexpected: {laundering_err}");
+
+        let dump_err = runtime
+            .authorize_and_record_export(
+                "sr-prod",
+                Some(&sr_cfg),
+                Some("analytics"),
+                "EXPORT:DATABASE",
+                "Full DB SQL export",
+            )
+            .expect_err("native database dump must fail-closed when L4 rules exceed L3 clearance");
+        assert!(dump_err.contains("L4"), "unexpected: {dump_err}");
+
+        // Normal SELECT succeeds; post-processing leaves L2/L3 plaintext, masks L4 to [REDACTED], and stamps audit tag!
+        let ticket = runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "analytics",
+                None,
+                "SELECT user_code, phone, id_card FROM users WHERE phone = '13800138000'",
+                "editor",
+                "user",
+                Some("exec-mask-1"),
+            )
+            .expect("L3 user can filter on L3 phone and SELECT from users");
+        let engine = runtime.masking_engine();
+        let plan = engine
+            .analyze_and_plan_sql(
+                "sr-prod",
+                "analytics",
+                None,
+                DatabaseType::StarRocks,
+                "SELECT user_code, phone, id_card FROM users WHERE phone = '13800138000'",
+                classify_sql("SELECT user_code, phone, id_card FROM users", DatabaseType::StarRocks),
+                "user",
+                |_| SensitivityLevel::L3,
+            )
+            .expect("plan sql");
+        let mut qr = dbx_types::types::QueryResult {
+            raw_key_cells: Vec::new(),
+            columns: vec!["user_code".into(), "phone".into(), "id_card".into()],
+            column_types: Vec::new(),
+            deferred_large_value_cells: Vec::new(),
+            column_sortables: Vec::new(),
+            spatial_columns: Vec::new(),
+            spatial_values: Vec::new(),
+            rows: vec![vec![
+                serde_json::json!("U-1001"),
+                serde_json::json!("13800138000"),
+                serde_json::json!("110101199001011234"),
+            ]],
+            affected_rows: 0,
+            execution_time_ms: 4,
+            server_execute_time_us: None,
+            query_timings_ms: None,
+            truncated: false,
+            session_id: None,
+            has_more: false,
+            elasticsearch_raw_body: None,
+            messages: Vec::new(),
+        };
+        let (summary, _) = plan.apply_to_query_result("analytics", &mut qr);
+        assert_eq!(qr.rows[0][0], serde_json::json!("U-1001"));
+        assert_eq!(qr.rows[0][1], serde_json::json!("13800138000"));
+        assert_eq!(qr.rows[0][2], serde_json::json!("[REDACTED]"));
+        assert_eq!(qr.masked_columns().len(), 1);
+        assert_eq!(qr.masked_columns()[0].name, "id_card");
+
+        let tag = summary.to_audit_tag().expect("audit tag present");
+        assert_eq!(tag, "plaintext:2:L3,masked:1:L4");
+        if let Some(ref t) = ticket {
+            t.set_masking_tag(tag);
+        }
+        runtime.finish_ticket(
+            ticket,
+            AuditFinishInput {
+                status: AuditStatus::Ok,
+                error_message: None,
+                affected_rows: None,
+                returned_rows: Some(1),
+                duration_ms_override: Some(4),
+            },
+        );
+    })
+    .await;
+
+    // Revoke JIT L3 grant -> immediate drop to L1 -> `WHERE phone = ...` is immediately blocked!
+    runtime.iam.delete_grant(&jit_grant.id).expect("delete jit grant");
+    with_principal(alice_ui, async {
+        let after_revoke_err = runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "analytics",
+                None,
+                "SELECT phone FROM users WHERE phone = '13800138000'",
+                "editor",
+                "user",
+                None,
+            )
+            .expect_err("revoking JIT L3 must immediately block WHERE on L3 phone");
+        assert!(after_revoke_err.contains("L3"));
+    })
+    .await;
+
+    // 4. Verify audit filters (`plaintext` & `masked`) and cryptographic SHA-256 hash-chain sealing of `masking_tag`!
+    let pt_events = runtime
+        .audit
+        .query_events(&AuditQueryFilter { masking_mode: Some("plaintext".to_string()), ..Default::default() })
+        .expect("query plaintext audit events");
+    assert_eq!(pt_events.total, 1);
+    assert_eq!(pt_events.items[0].masking_tag.as_deref(), Some("plaintext:2:L3,masked:1:L4"));
+
+    let masked_events = runtime
+        .audit
+        .query_events(&AuditQueryFilter { masking_mode: Some("masked".to_string()), ..Default::default() })
+        .expect("query masked audit events");
+    assert_eq!(masked_events.total, 1);
+
+    let chain_ok = runtime.audit.verify_hash_chain(None).expect("verify intact hash chain");
+    assert!(chain_ok.valid, "intact hash chain must pass: {}", chain_ok.message);
+
+    // Tamper `masking_tag` directly on disk -> `verify_hash_chain` MUST detect tampering!
+    {
+        let raw = rusqlite::Connection::open(&audit_path).expect("open raw audit.db");
+        raw.execute("UPDATE audit_events SET masking_tag = 'masked:3:L4' WHERE masking_tag LIKE 'plaintext:%'", [])
+            .expect("tamper masking_tag");
+    }
+    let chain_tampered = runtime.audit.verify_hash_chain(None).expect("verify tampered hash chain");
+    assert!(!chain_tampered.valid, "tampering masking_tag must break SHA-256 audit hash chain!");
+}
+
+#[tokio::test]
+async fn legacy_team_and_audit_databases_upgrade_preserving_users_grants_inflight_and_hash_chain() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let iam_path = dir.path().join("team.db");
+    let audit_path = dir.path().join("audit.db");
+    let now = super::cluster::now_unix_secs();
+
+    // 1. Seed a pre-masking v0.6.84-team.5.2 `team.db` (NO `clearance_level` column, NO `team_masking_rules` / `team_kv_settings`)
+    {
+        let conn = rusqlite::Connection::open(&iam_path).expect("seed pre-masking team.db");
+        let pwd_hash = super::iam::hash_password("AdminPass#2026").expect("hash");
+        conn.execute_batch(
+            "CREATE TABLE team_users (
+                 id TEXT PRIMARY KEY,
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                 display_name TEXT NOT NULL,
+                 password_hash TEXT NOT NULL,
+                 role TEXT NOT NULL,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 must_change_password INTEGER NOT NULL DEFAULT 0,
+                 mcp_mode TEXT NOT NULL DEFAULT 'disabled',
+                 failed_attempts INTEGER NOT NULL DEFAULT 0,
+                 locked_until INTEGER,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE team_groups (
+                 id TEXT PRIMARY KEY,
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                 description TEXT NOT NULL DEFAULT '',
+                 mcp_mode TEXT NOT NULL DEFAULT 'disabled',
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE team_group_members (
+                 group_id TEXT NOT NULL REFERENCES team_groups(id) ON DELETE CASCADE,
+                 user_id TEXT NOT NULL REFERENCES team_users(id) ON DELETE CASCADE,
+                 added_at INTEGER NOT NULL,
+                 PRIMARY KEY (group_id, user_id)
+             );
+             CREATE TABLE team_connection_grants (
+                 id TEXT PRIMARY KEY,
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 connection_id TEXT NOT NULL,
+                 subject_type TEXT NOT NULL,
+                 subject_id TEXT NOT NULL,
+                 db_scope_json TEXT NOT NULL,
+                 can_query INTEGER NOT NULL DEFAULT 1,
+                 can_dml INTEGER NOT NULL DEFAULT 0,
+                 can_ddl INTEGER NOT NULL DEFAULT 0,
+                 can_export INTEGER NOT NULL DEFAULT 0,
+                 can_admin INTEGER NOT NULL DEFAULT 0,
+                 expires_at INTEGER,
+                 created_by TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE team_sessions (
+                 token_hash TEXT PRIMARY KEY,
+                 session_id TEXT NOT NULL UNIQUE,
+                 user_id TEXT NOT NULL REFERENCES team_users(id) ON DELETE CASCADE,
+                 client_ip TEXT,
+                 user_agent TEXT,
+                 created_at INTEGER NOT NULL,
+                 last_seen_at INTEGER NOT NULL,
+                 expires_at INTEGER NOT NULL
+             );
+             CREATE TABLE team_mcp_tokens (
+                 id TEXT PRIMARY KEY,
+                 token_hash TEXT NOT NULL UNIQUE,
+                 token_prefix TEXT NOT NULL,
+                 user_id TEXT NOT NULL REFERENCES team_users(id) ON DELETE CASCADE,
+                 name TEXT NOT NULL DEFAULT 'Default',
+                 created_at INTEGER NOT NULL,
+                 last_used_at INTEGER,
+                 expires_at INTEGER
+             );",
+        )
+        .expect("create legacy team.db tables");
+        conn.execute(
+            "INSERT INTO team_users (id, tenant_id, username, display_name, password_hash, role, enabled, must_change_password, mcp_mode, created_at, updated_at)
+             VALUES ('u-admin', 'default', 'admin', 'Admin', ?1, 'admin', 1, 0, 'inherit', ?2, ?2),
+                    ('u-alice', 'default', 'alice', 'Alice', ?1, 'member', 1, 0, 'read_only', ?2, ?2)",
+            rusqlite::params![pwd_hash, now - 1000],
+        )
+        .expect("insert legacy users");
+        conn.execute(
+            "INSERT INTO team_connection_grants (
+                 id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
+                 can_query, can_dml, can_ddl, can_export, can_admin, expires_at, created_by, created_at, updated_at
+             ) VALUES (
+                 'g-legacy-perm', 'default', 'sr-prod', 'user', 'u-alice', '[\"analytics\"]',
+                 1, 0, 0, 1, 0, NULL, 'admin', ?1, ?1
+             ), (
+                 'g-legacy-temp', 'default', 'sr-prod', 'user', 'u-alice', '[\"sandbox\"]',
+                 1, 1, 0, 0, 0, ?2, 'admin', ?1, ?1
+             )",
+            rusqlite::params![now - 500, now + 7200],
+        )
+        .expect("insert legacy grants");
+    }
+
+    // 2. Seed a pre-masking v0.6.84-team.5.2 `audit.db` (NO `masking_tag` column, with 2 historical chained events + 1 inflight row)
+    {
+        let conn = rusqlite::Connection::open(&audit_path).expect("seed pre-masking audit.db");
+        conn.execute_batch(
+            "CREATE TABLE audit_inflight (
+                 ticket_id TEXT PRIMARY KEY,
+                 ts_start_ms INTEGER NOT NULL,
+                 user_id TEXT NOT NULL,
+                 username TEXT NOT NULL,
+                 role TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
+                 client_ip TEXT,
+                 category TEXT NOT NULL,
+                 source TEXT NOT NULL,
+                 origin TEXT NOT NULL,
+                 connection_id TEXT NOT NULL,
+                 connection_name TEXT NOT NULL,
+                 db_type TEXT NOT NULL,
+                 db_host TEXT NOT NULL,
+                 database_name TEXT NOT NULL,
+                 schema_name TEXT NOT NULL,
+                 operation_perm TEXT NOT NULL,
+                 statement_type TEXT NOT NULL,
+                 statement_text TEXT NOT NULL,
+                 statement_truncated INTEGER NOT NULL DEFAULT 0,
+                 statement_hash TEXT NOT NULL,
+                 execution_id TEXT
+             );
+             CREATE TABLE audit_events (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 event_id TEXT NOT NULL UNIQUE,
+                 prev_hash TEXT NOT NULL,
+                 event_hash TEXT NOT NULL,
+                 ts_start_ms INTEGER NOT NULL,
+                 ts_end_ms INTEGER NOT NULL,
+                 duration_ms INTEGER NOT NULL,
+                 user_id TEXT NOT NULL,
+                 username TEXT NOT NULL,
+                 role TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
+                 client_ip TEXT,
+                 category TEXT NOT NULL,
+                 source TEXT NOT NULL,
+                 origin TEXT NOT NULL,
+                 connection_id TEXT NOT NULL,
+                 connection_name TEXT NOT NULL,
+                 db_type TEXT NOT NULL,
+                 db_host TEXT NOT NULL,
+                 database_name TEXT NOT NULL,
+                 schema_name TEXT NOT NULL,
+                 operation_perm TEXT NOT NULL,
+                 statement_type TEXT NOT NULL,
+                 statement_text TEXT NOT NULL,
+                 statement_truncated INTEGER NOT NULL DEFAULT 0,
+                 statement_hash TEXT NOT NULL,
+                 decision TEXT NOT NULL,
+                 deny_reason TEXT,
+                 status TEXT NOT NULL,
+                 error_message TEXT,
+                 affected_rows INTEGER,
+                 returned_rows INTEGER,
+                 execution_id TEXT
+             );",
+        )
+        .expect("create legacy audit.db tables");
+
+        // Compute legacy 14-field event hashes (exact pre-masking format)
+        let genesis = super::audit::GENESIS_HASH;
+        let h1 = super::audit::compute_event_hash(
+            genesis,
+            "ev-legacy-1",
+            1_700_000_000_000,
+            1_700_000_000_005,
+            "u-admin",
+            "admin",
+            "auth",
+            "",
+            "",
+            "",
+            "query",
+            "stmt_hash_1",
+            "allowed",
+            "ok",
+            "",
+        );
+        let h2 = super::audit::compute_event_hash(
+            &h1,
+            "ev-legacy-2",
+            1_700_000_001_000,
+            1_700_000_001_012,
+            "u-alice",
+            "alice",
+            "execution",
+            "sr-prod",
+            "starrocks",
+            "analytics",
+            "query",
+            "stmt_hash_2",
+            "allowed",
+            "ok",
+            "",
+        );
+        conn.execute(
+            "INSERT INTO audit_events (
+                 event_id, prev_hash, event_hash, ts_start_ms, ts_end_ms, duration_ms,
+                 user_id, username, role, session_id, client_ip, category, source, origin,
+                 connection_id, connection_name, db_type, db_host, database_name, schema_name,
+                 operation_perm, statement_type, statement_text, statement_truncated, statement_hash,
+                 decision, deny_reason, status, error_message, affected_rows, returned_rows, execution_id
+             ) VALUES
+             ('ev-legacy-1', ?1, ?2, 1700000000000, 1700000000005, 5, 'u-admin', 'admin', 'admin', 's1', '10.0.0.1',
+              'auth', 'auth', 'user', '', '', '', '', '', '', 'query', 'AUTH:LOGIN', 'User signed in', 0, 'stmt_hash_1',
+              'allowed', NULL, 'ok', NULL, NULL, NULL, NULL),
+             ('ev-legacy-2', ?2, ?3, 1700000001000, 1700000001012, 12, 'u-alice', 'alice', 'member', 's2', '10.0.0.2',
+              'execution', 'editor', 'user', 'sr-prod', 'Prod StarRocks', 'starrocks', '10.0.0.10:9030', 'analytics', '',
+              'query', 'SELECT', 'SELECT count(*) FROM events', 0, 'stmt_hash_2',
+              'allowed', NULL, 'ok', NULL, NULL, 1, 'exec-legacy-2')",
+            rusqlite::params![genesis, h1, h2],
+        )
+        .expect("insert legacy audit events");
+
+        // Also seed an interrupted pre-upgrade `audit_inflight` ticket to verify crash-recovery during upgrade!
+        conn.execute(
+            "INSERT INTO audit_inflight (
+                 ticket_id, ts_start_ms, user_id, username, role, session_id, client_ip,
+                 category, source, origin, connection_id, connection_name, db_type, db_host,
+                 database_name, schema_name, operation_perm, statement_type,
+                 statement_text, statement_truncated, statement_hash, execution_id
+             ) VALUES (
+                 'inflight-legacy-3', 1700000002000, 'u-alice', 'alice', 'member', 's2', '10.0.0.2',
+                 'execution', 'editor', 'user', 'sr-prod', 'Prod StarRocks', 'starrocks', '10.0.0.10:9030',
+                 'analytics', '', 'query', 'SELECT', 'SELECT 1', 0, 'stmt_hash_3', 'exec-legacy-3'
+             )",
+            [],
+        )
+        .expect("insert legacy inflight ticket");
+    }
+
+    // 3. Upgrade: open full `TeamRuntime` on top of the legacy `team.db` and `audit.db`!
+    let runtime = Arc::new(
+        TeamRuntime::open(TeamRuntimeConfig {
+            iam_db_path: iam_path,
+            audit_db_path: audit_path,
+            audit_metadata: false,
+            session_ttl_secs: 3600,
+            session_idle_secs: 1800,
+            cluster: None,
+            object_store: None,
+        })
+        .await
+        .expect("TeamRuntime must upgrade legacy team.db and audit.db seamlessly"),
+    );
+
+    // Verify existing grants survived intact and received default `L1` clearance
+    let migrated_grants = runtime.iam.list_grants(Some("sr-prod")).expect("list migrated grants");
+    assert_eq!(migrated_grants.len(), 2);
+    assert!(migrated_grants.iter().all(|g| g.clearance_level == SensitivityLevel::L1));
+    let eff = runtime.iam.effective_access("u-alice", TeamRole::Member, "sr-prod").expect("effective access");
+    assert!(eff.allows_operation(Some("analytics"), OperationPerm::Export));
+    assert!(eff.allows_operation(Some("sandbox"), OperationPerm::Dml));
+    assert_eq!(eff.clearance_for_database(Some("analytics")), SensitivityLevel::L1);
+
+    // Verify historical SHA-256 hash chain + recovered inflight row (3 events total) verify 100% valid!
+    let verify_before_new = runtime.audit.verify_hash_chain(None).expect("verify migrated chain");
+    assert!(verify_before_new.valid, "legacy hash chain broken after upgrade: {}", verify_before_new.message);
+    assert_eq!(verify_before_new.checked_count, 3);
+
+    // 4. Add a post-upgrade masking rule and record a new masked execution event -> mixed chain stays 100% valid!
+    runtime
+        .iam
+        .upsert_masking_rule(
+            SaveDataMaskingRuleInput {
+                id: None,
+                name: "Global Phone".to_string(),
+                connection_id: "*".to_string(),
+                database_pattern: "*".to_string(),
+                schema_pattern: "*".to_string(),
+                table_pattern: "*".to_string(),
+                column_patterns: vec!["phone".to_string()],
+                sensitivity_level: SensitivityLevel::L3,
+                algorithm: MaskingAlgorithm::Partial,
+                enabled: true,
+            },
+            "admin",
+        )
+        .expect("upsert post-upgrade rule");
+    runtime.reload_masking_engine().expect("reload engine");
+
+    let alice_principal = Arc::new(Principal {
+        user_id: "u-alice".to_string(),
+        username: "alice".to_string(),
+        display_name: "Alice".to_string(),
+        role: TeamRole::Member,
+        session_id: "s-post-upgrade".to_string(),
+        client_ip: Some("10.0.0.2".to_string()),
+        user_agent: None,
+        is_system: false,
+        mcp_mode: None,
+    });
+    let sr_cfg = sample_starrocks_config();
+    with_principal(alice_principal, async {
+        let ticket = runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "analytics",
+                None,
+                "SELECT phone FROM users",
+                "editor",
+                "user",
+                None,
+            )
+            .expect("select allowed");
+        if let Some(ref t) = ticket {
+            t.set_masking_tag("masked:1:L3");
+        }
+        runtime.finish_ticket(
+            ticket,
+            AuditFinishInput {
+                status: AuditStatus::Ok,
+                error_message: None,
+                affected_rows: None,
+                returned_rows: Some(10),
+                duration_ms_override: Some(3),
+            },
+        );
+    })
+    .await;
+
+    let verify_mixed = runtime.audit.verify_hash_chain(None).expect("verify mixed legacy + masked chain");
+    assert!(verify_mixed.valid, "mixed legacy + post-upgrade hash chain must be valid: {}", verify_mixed.message);
+    assert_eq!(verify_mixed.checked_count, 4);
 }

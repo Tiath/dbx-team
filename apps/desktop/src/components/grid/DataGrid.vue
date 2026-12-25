@@ -1002,7 +1002,25 @@ const columnTypeMap = computed(() => {
 });
 const resolvedConnectionConfig = computed(() => connectionStore.getConfig(props.connectionId ?? ""));
 const compatibilityReadOnly = computed(() => mysqlDataCharsetEnabled(resolvedConnectionConfig.value));
-const effectiveEditable = computed(() => !!props.editable && !compatibilityReadOnly.value);
+const maskedResultColumns = computed(() => props.result.masked_columns ?? []);
+const hasMaskedResultColumns = computed(() => maskedResultColumns.value.length > 0);
+const isMaskingZh = computed(() => String(locale.value).toLowerCase().startsWith("zh"));
+const maskedResultBadgeLabel = computed(() => {
+  const count = maskedResultColumns.value.length;
+  return isMaskingZh.value ? `已动态脱敏 ${count} 列 · 只读保护` : `${count} col(s) masked · Read-only`;
+});
+const maskedResultTooltipText = computed(() => {
+  if (!hasMaskedResultColumns.value) return "";
+  const algoLabel = (algo: string) => {
+    if (algo === "partial") return isMaskingZh.value ? "部分掩码" : "Partial";
+    if (algo === "redact") return isMaskingZh.value ? "完全隐藏" : "Redacted";
+    if (algo === "hmac") return isMaskingZh.value ? "关联哈希 HMAC" : "HMAC";
+    return isMaskingZh.value ? "表达式遮蔽" : "Masked Expr";
+  };
+  const cols = maskedResultColumns.value.map((col) => `${col.name} [${col.sensitivity_level} · ${algoLabel(col.algorithm)}]`).join("、");
+  return isMaskingZh.value ? `当前结果集命中团队敏感数据动态脱敏规则，已自动锁定为只读，防止掩码值误写回数据库。脱敏列：${cols}` : `Dynamically masked columns (${cols}). Result set is locked read-only to prevent writing masked values back to the database.`;
+});
+const effectiveEditable = computed(() => !!props.editable && !compatibilityReadOnly.value && !hasMaskedResultColumns.value);
 const resolvedDatabaseType = computed(() => props.databaseType ?? effectiveDatabaseTypeForConnection(resolvedConnectionConfig.value));
 const tableRelationsSection = ref<ObjectDetailsSection>("dependencies");
 const tableDependencyTarget = computed(() => {
@@ -4724,7 +4742,7 @@ watch(
     }
   },
 );
-const showQueryEditReadOnlyBadge = computed(() => isResultsContext.value && hasData.value && !effectiveEditable.value && !!props.queryEditabilityReason);
+const showQueryEditReadOnlyBadge = computed(() => isResultsContext.value && hasData.value && !effectiveEditable.value && !hasMaskedResultColumns.value && !!props.queryEditabilityReason);
 const queryEditReadOnlyReason = computed(() => (props.queryEditabilityReason ? t(`grid.queryEditUnsupported.${props.queryEditabilityReason}`) : ""));
 const showKeylessEditWarning = computed(() => !!effectiveEditable.value && !!props.tableMeta && showsKeylessEditWarning(props.databaseType, props.tableMeta.primaryKeys ?? [], props.tableMeta.tableType));
 type DataGridTableMeta = NonNullable<typeof props.tableMeta>;
@@ -5834,6 +5852,7 @@ const showDataGridTopbar = computed(
     hasResultToolbarLeadingSlot.value ||
     hasResultToolbarActionsSlot.value ||
     showVirtualRowIdentifierControl.value ||
+    hasMaskedResultColumns.value ||
     showQueryEditReadOnlyBadge.value ||
     props.context !== "results" ||
     (!!effectiveEditable.value && hasDataGridSaveTarget.value) ||
@@ -17509,6 +17528,17 @@ useUpdateBlocker(() => (hasPendingChanges.value || hasPendingDataEditorDraft.val
                 @apply="applyVirtualRowIdentifier"
                 @clear="clearVirtualRowIdentifier"
               />
+              <Tooltip v-if="hasMaskedResultColumns">
+                <TooltipTrigger as-child>
+                  <div data-grid-dynamic-masking-badge class="flex h-5 shrink-0 items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                    <ShieldCheck class="h-3 w-3 shrink-0" />
+                    <span>{{ maskedResultBadgeLabel }}</span>
+                  </div>
+                </TooltipTrigger>
+                <TooltipContent side="bottom" class="max-w-md text-xs leading-relaxed">
+                  {{ maskedResultTooltipText }}
+                </TooltipContent>
+              </Tooltip>
               <Tooltip v-if="showQueryEditReadOnlyBadge">
                 <TooltipTrigger as-child>
                   <div class="flex h-5 items-center gap-1 rounded border border-muted-foreground/30 bg-muted/60 px-1.5 text-xs font-medium text-muted-foreground">

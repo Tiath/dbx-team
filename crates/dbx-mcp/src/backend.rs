@@ -3679,9 +3679,10 @@ pub(crate) fn format_query_result(result: &dbx_core::db::QueryResult, max_rows: 
         output.push_str(&format!("\n\n{} row(s)", rows.len()));
         output
     };
-    if !result.messages.is_empty() {
+    let visible_messages = result.visible_messages();
+    if !visible_messages.is_empty() {
         output.push_str("\n\nServer messages:");
-        for message in &result.messages {
+        for message in visible_messages {
             output.push_str(&format!("\n- {}", message.format_line()));
         }
     }

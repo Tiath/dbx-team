@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::db::sqlite::{connect_path_create_if_missing, SqliteHandle};
 
-use super::principal::{OperationPerm, PermSet, TeamMcpMode, TeamRole};
+use super::principal::{OperationPerm, PermSet, SensitivityLevel, TeamMcpMode, TeamRole};
 
 pub(crate) const DEFAULT_TENANT_ID: &str = "default";
 pub(crate) const MAX_LOGIN_ATTEMPTS: i64 = 5;
@@ -142,6 +142,213 @@ impl GrantSubjectType {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskingAlgorithm {
+    #[default]
+    Partial,
+    Redact,
+    Hmac,
+}
+
+impl MaskingAlgorithm {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Partial => "partial",
+            Self::Redact => "redact",
+            Self::Hmac => "hmac",
+        }
+    }
+
+    pub fn from_str_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "partial" | "mask" | "partial_mask" => Some(Self::Partial),
+            "redact" | "redacted" | "full" | "hide" => Some(Self::Redact),
+            "hmac" | "hash" | "pseudonym" => Some(Self::Hmac),
+            _ => None,
+        }
+    }
+
+    pub const fn strictness_rank(self) -> u8 {
+        match self {
+            Self::Partial => 1,
+            Self::Hmac => 2,
+            Self::Redact => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnresolvedQueryMode {
+    #[default]
+    Reject,
+    MaskAll,
+}
+
+impl UnresolvedQueryMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reject => "reject",
+            Self::MaskAll => "mask_all",
+        }
+    }
+
+    pub fn from_str_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reject" | "block" | "deny" => Some(Self::Reject),
+            "mask_all" | "maskall" | "mask" => Some(Self::MaskAll),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamMaskingPolicy {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub enforce_on_mcp_and_ai: bool,
+    #[serde(default)]
+    pub apply_to_admins: bool,
+    #[serde(default = "default_true")]
+    pub block_where_on_sensitive: bool,
+    #[serde(default)]
+    pub unresolved_query_mode: UnresolvedQueryMode,
+}
+
+impl Default for TeamMaskingPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            enforce_on_mcp_and_ai: true,
+            apply_to_admins: false,
+            block_where_on_sensitive: true,
+            unresolved_query_mode: UnresolvedQueryMode::Reject,
+        }
+    }
+}
+
+fn default_rule_sensitivity_level() -> SensitivityLevel {
+    SensitivityLevel::L3
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataMaskingRule {
+    pub id: String,
+    pub tenant_id: String,
+    pub connection_id: String,
+    pub database_name: String,
+    pub schema_name: String,
+    pub table_name: String,
+    pub column_expr: String,
+    pub sensitivity_level: SensitivityLevel,
+    pub algorithm: MaskingAlgorithm,
+    pub enabled: bool,
+    pub description: String,
+    pub created_by: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveDataMaskingRuleInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub connection_id: String,
+    #[serde(default)]
+    pub database_name: String,
+    #[serde(default)]
+    pub schema_name: String,
+    #[serde(default)]
+    pub table_name: String,
+    pub column_expr: String,
+    #[serde(default = "default_rule_sensitivity_level")]
+    pub sensitivity_level: SensitivityLevel,
+    #[serde(default)]
+    pub algorithm: MaskingAlgorithm,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub description: String,
+}
+
+pub(crate) struct NormalizedMaskingRuleInput {
+    pub id: Option<String>,
+    pub connection_id: String,
+    pub database_name: String,
+    pub schema_name: String,
+    pub table_name: String,
+    pub column_expr: String,
+    pub sensitivity_level: SensitivityLevel,
+    pub algorithm: MaskingAlgorithm,
+    pub enabled: bool,
+    pub description: String,
+}
+
+pub(crate) fn normalize_masking_rule_input(
+    input: SaveDataMaskingRuleInput,
+) -> Result<NormalizedMaskingRuleInput, String> {
+    let normalize_scope = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "*" {
+            "*".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let connection_id = normalize_scope(&input.connection_id);
+    let database_name = normalize_scope(&input.database_name);
+    let schema_name = normalize_scope(&input.schema_name);
+    let table_name = normalize_scope(&input.table_name);
+
+    let mut patterns: Vec<String> = Vec::new();
+    for piece in input.column_expr.split(|c| c == ',' || c == '\n' || c == ';') {
+        let tok = piece.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.len() > 128 {
+            return Err("Column pattern must be at most 128 characters".to_string());
+        }
+        if !patterns.iter().any(|existing: &String| existing.eq_ignore_ascii_case(tok)) {
+            patterns.push(tok.to_string());
+        }
+    }
+    if patterns.is_empty() {
+        return Err("At least one column name or wildcard pattern is required".to_string());
+    }
+    if connection_id == "*"
+        && database_name == "*"
+        && schema_name == "*"
+        && table_name == "*"
+        && patterns.iter().any(|p| p == "*")
+    {
+        return Err("Global rule (*.*.*) must specify explicit column names or patterns instead of '*'".to_string());
+    }
+    let column_expr = patterns.join(", ");
+    let sensitivity_level = input.sensitivity_level.max(SensitivityLevel::L2);
+    let description: String = input.description.trim().chars().take(160).collect();
+    let id = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+
+    Ok(NormalizedMaskingRuleInput {
+        id,
+        connection_id,
+        database_name,
+        schema_name,
+        table_name,
+        column_expr,
+        sensitivity_level,
+        algorithm: input.algorithm,
+        enabled: input.enabled,
+        description,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionGrant {
@@ -153,6 +360,8 @@ pub struct ConnectionGrant {
     pub all_databases: bool,
     pub databases: Vec<String>,
     pub perms: PermSet,
+    #[serde(default)]
+    pub clearance_level: SensitivityLevel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
     pub created_by: String,
@@ -179,6 +388,8 @@ pub struct SaveConnectionGrantInput {
     #[serde(default)]
     pub databases: Vec<String>,
     pub perms: PermSet,
+    #[serde(default)]
+    pub clearance_level: SensitivityLevel,
     #[serde(default)]
     pub expires_at: Option<i64>,
 }
@@ -232,6 +443,8 @@ impl TeamWatermarkSettings {
 pub struct DatabaseScopedPerm {
     pub database: String,
     pub perms: PermSet,
+    #[serde(default)]
+    pub clearance_level: SensitivityLevel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
 }
@@ -246,6 +459,10 @@ pub struct EffectiveConnectionAccess {
     pub perms: PermSet,
     #[serde(default)]
     pub all_databases_perms: PermSet,
+    #[serde(default)]
+    pub clearance_level: SensitivityLevel,
+    #[serde(default)]
+    pub all_databases_clearance: SensitivityLevel,
     #[serde(default)]
     pub database_perms: Vec<DatabaseScopedPerm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -263,6 +480,8 @@ impl EffectiveConnectionAccess {
             databases: Vec::new(),
             perms: PermSet::none(),
             all_databases_perms: PermSet::none(),
+            clearance_level: SensitivityLevel::L1,
+            all_databases_clearance: SensitivityLevel::L1,
             database_perms: Vec::new(),
             earliest_expires_at: None,
             all_databases_expires_at: None,
@@ -277,6 +496,8 @@ impl EffectiveConnectionAccess {
             databases: Vec::new(),
             perms: PermSet::full(),
             all_databases_perms: PermSet::full(),
+            clearance_level: SensitivityLevel::L4,
+            all_databases_clearance: SensitivityLevel::L4,
             database_perms: Vec::new(),
             earliest_expires_at: None,
             all_databases_expires_at: None,
@@ -334,6 +555,31 @@ impl EffectiveConnectionAccess {
 
     pub fn allows_operation(&self, database: Option<&str>, perm: OperationPerm) -> bool {
         self.allows_database(database) && self.perms_for_database(database).allows(perm)
+    }
+
+    /// Resolve effective plaintext sensitivity clearance (`L1..=L4`) for a specific database,
+    /// combining any connection-wide (`*`) clearance with grants targeting `database` specifically.
+    pub fn clearance_for_database(&self, database: Option<&str>) -> SensitivityLevel {
+        if !self.allowed {
+            return SensitivityLevel::L1;
+        }
+        let Some(db) = database.map(str::trim).filter(|s| !s.is_empty()) else {
+            return if self.all_databases { self.all_databases_clearance } else { self.clearance_level };
+        };
+        let mut effective = if self.all_databases { self.all_databases_clearance } else { SensitivityLevel::L1 };
+        for item in &self.database_perms {
+            if item.database.eq_ignore_ascii_case(db) {
+                effective = effective.merge(item.clearance_level);
+            }
+        }
+        if effective == SensitivityLevel::L1
+            && self.database_perms.is_empty()
+            && !self.all_databases
+            && self.allows_database(Some(db))
+        {
+            return self.clearance_level;
+        }
+        effective
     }
 
     pub fn allows_listed_database(&self, database: &str) -> bool {
@@ -538,6 +784,7 @@ impl TeamIamStore {
                      can_ddl INTEGER NOT NULL DEFAULT 0,
                      can_export INTEGER NOT NULL DEFAULT 0,
                      can_admin INTEGER NOT NULL DEFAULT 0,
+                     clearance_level INTEGER NOT NULL DEFAULT 1,
                      expires_at INTEGER,
                      created_by TEXT NOT NULL DEFAULT '',
                      created_at INTEGER NOT NULL,
@@ -585,11 +832,38 @@ impl TeamIamStore {
                  );
 
                  CREATE INDEX IF NOT EXISTS idx_team_mcp_tokens_user
-                     ON team_mcp_tokens(user_id);",
+                     ON team_mcp_tokens(user_id);
+
+                 CREATE TABLE IF NOT EXISTS team_masking_rules (
+                     id TEXT PRIMARY KEY,
+                     tenant_id TEXT NOT NULL DEFAULT 'default',
+                     connection_id TEXT NOT NULL DEFAULT '*',
+                     database_name TEXT NOT NULL DEFAULT '*',
+                     schema_name TEXT NOT NULL DEFAULT '*',
+                     table_name TEXT NOT NULL DEFAULT '*',
+                     column_expr TEXT NOT NULL,
+                     sensitivity_level INTEGER NOT NULL DEFAULT 3,
+                     algorithm TEXT NOT NULL DEFAULT 'partial',
+                     enabled INTEGER NOT NULL DEFAULT 1,
+                     description TEXT NOT NULL DEFAULT '',
+                     created_by TEXT NOT NULL DEFAULT '',
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+
+                 CREATE INDEX IF NOT EXISTS idx_team_masking_rules_conn
+                     ON team_masking_rules(connection_id);
+
+                 CREATE TABLE IF NOT EXISTS team_kv_settings (
+                     key TEXT PRIMARY KEY,
+                     value_text TEXT NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );",
             )
             .map_err(|e| format!("Failed to initialize IAM schema: {e}"))?;
             migrate_legacy_grants_unique_constraint(conn)?;
             migrate_grants_expires_at(conn)?;
+            migrate_grants_clearance_level(conn)?;
             migrate_mcp_schema(conn)
         })?;
         Ok(Self { backend: TeamIamBackend::Sqlite(db) })
@@ -1580,11 +1854,11 @@ impl TeamIamStore {
         db.with_connection(|conn| {
             let sql = if connection_id.is_some() {
                 "SELECT id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-                        can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at
+                        can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at, COALESCE(clearance_level, 1)
                  FROM team_connection_grants WHERE connection_id = ?1 ORDER BY updated_at DESC"
             } else {
                 "SELECT id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-                        can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at
+                        can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at, COALESCE(clearance_level, 1)
                  FROM team_connection_grants ORDER BY updated_at DESC"
             };
             let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -1607,6 +1881,7 @@ impl TeamIamStore {
                         can_export: row.get::<_, i64>(9)? != 0,
                         can_admin: row.get::<_, i64>(10)? != 0,
                     },
+                    clearance_level: SensitivityLevel::from_i64(row.get::<_, i64>(15)?),
                     expires_at: row.get(14)?,
                     created_by: row.get(11)?,
                     created_at: row.get(12)?,
@@ -1687,14 +1962,15 @@ impl TeamIamStore {
                 .map_err(|e| e.to_string())?
             };
 
+            let clearance_i64 = input.clearance_level.as_i64();
             let (id, created_at) = match target_row {
                 Some((existing_id, created)) => {
                     tx.execute(
                         "UPDATE team_connection_grants
                          SET connection_id = ?1, subject_type = ?2, subject_id = ?3, db_scope_json = ?4,
                              can_query = ?5, can_dml = ?6, can_ddl = ?7, can_export = ?8, can_admin = ?9,
-                             expires_at = ?10, updated_at = ?11
-                         WHERE id = ?12",
+                             expires_at = ?10, clearance_level = ?11, updated_at = ?12
+                         WHERE id = ?13",
                         params![
                             cid,
                             input.subject_type.as_str(),
@@ -1706,6 +1982,7 @@ impl TeamIamStore {
                             i64::from(input.perms.can_export),
                             i64::from(input.perms.can_admin),
                             expires_at,
+                            clearance_i64,
                             now,
                             existing_id
                         ],
@@ -1726,9 +2003,9 @@ impl TeamIamStore {
                     tx.execute(
                         "INSERT INTO team_connection_grants
                          (id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-                          can_query, can_dml, can_ddl, can_export, can_admin, expires_at,
+                          can_query, can_dml, can_ddl, can_export, can_admin, expires_at, clearance_level,
                           created_by, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
                         params![
                             new_id,
                             DEFAULT_TENANT_ID,
@@ -1742,6 +2019,7 @@ impl TeamIamStore {
                             i64::from(input.perms.can_export),
                             i64::from(input.perms.can_admin),
                             expires_at,
+                            clearance_i64,
                             actor_username,
                             now
                         ],
@@ -1762,6 +2040,7 @@ impl TeamIamStore {
                 all_databases,
                 databases,
                 perms: input.perms,
+                clearance_level: input.clearance_level,
                 expires_at,
                 created_by: actor_username.to_string(),
                 created_at,
@@ -1833,7 +2112,7 @@ impl TeamIamStore {
         db.with_connection(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at
+                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at, COALESCE(clearance_level, 1)
                      FROM team_connection_grants
                      WHERE connection_id = ?1
                        AND (expires_at IS NULL OR expires_at > ?3)
@@ -1855,17 +2134,81 @@ impl TeamIamStore {
                             can_admin: row.get::<_, i64>(5)? != 0,
                         },
                         row.get::<_, Option<i64>>(6)?,
+                        SensitivityLevel::from_i64(row.get::<_, i64>(7)?),
                     ))
                 })
                 .map_err(|e| e.to_string())?;
 
             let mut agg = ScopedAccessAccumulator::default();
             for row in rows {
-                let (scope_raw, p, exp) = row.map_err(|e| e.to_string())?;
-                agg.ingest(&scope_raw, p, exp);
+                let (scope_raw, p, exp, clearance) = row.map_err(|e| e.to_string())?;
+                agg.ingest(&scope_raw, p, clearance, exp);
             }
             Ok(agg.build(connection_id))
         })
+    }
+
+    /// Resolve explicit grant-based sensitivity clearance (`L1..=L4`) for `user_id` (and their groups)
+    /// on `(connection_id, database)` regardless of `TeamRole` (used both for ordinary members and
+    /// for admins when Separation-of-Duties `apply_to_admins` masking policy is active).
+    pub fn effective_grant_clearance_at(
+        &self,
+        user_id: &str,
+        connection_id: &str,
+        database: Option<&str>,
+        now_secs: i64,
+    ) -> Result<SensitivityLevel, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => {
+                return pg.effective_grant_clearance_at(user_id, connection_id, database, now_secs);
+            }
+        };
+        db.with_connection(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at, COALESCE(clearance_level, 1)
+                     FROM team_connection_grants
+                     WHERE connection_id = ?1
+                       AND (expires_at IS NULL OR expires_at > ?3)
+                       AND ((subject_type = 'user' AND subject_id = ?2)
+                            OR (subject_type = 'group' AND subject_id IN (
+                                SELECT group_id FROM team_group_members WHERE user_id = ?2
+                            )))",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![connection_id, user_id, now_secs], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        PermSet {
+                            can_query: row.get::<_, i64>(1)? != 0,
+                            can_dml: row.get::<_, i64>(2)? != 0,
+                            can_ddl: row.get::<_, i64>(3)? != 0,
+                            can_export: row.get::<_, i64>(4)? != 0,
+                            can_admin: row.get::<_, i64>(5)? != 0,
+                        },
+                        row.get::<_, Option<i64>>(6)?,
+                        SensitivityLevel::from_i64(row.get::<_, i64>(7)?),
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut agg = ScopedAccessAccumulator::default();
+            for row in rows {
+                let (scope_raw, p, exp, clearance) = row.map_err(|e| e.to_string())?;
+                agg.ingest(&scope_raw, p, clearance, exp);
+            }
+            Ok(agg.build(connection_id).clearance_for_database(database))
+        })
+    }
+
+    pub fn effective_grant_clearance(
+        &self,
+        user_id: &str,
+        connection_id: &str,
+        database: Option<&str>,
+    ) -> Result<SensitivityLevel, String> {
+        self.effective_grant_clearance_at(user_id, connection_id, database, now_unix_secs())
     }
 
     /// Resolve effective access map for all granted connections of a non-admin user.
@@ -1893,7 +2236,7 @@ impl TeamIamStore {
         db.with_connection(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT connection_id, db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at
+                    "SELECT connection_id, db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at, COALESCE(clearance_level, 1)
                      FROM team_connection_grants
                      WHERE (expires_at IS NULL OR expires_at > ?2)
                        AND ((subject_type = 'user' AND subject_id = ?1)
@@ -1915,14 +2258,15 @@ impl TeamIamStore {
                             can_admin: row.get::<_, i64>(6)? != 0,
                         },
                         row.get::<_, Option<i64>>(7)?,
+                        SensitivityLevel::from_i64(row.get::<_, i64>(8)?),
                     ))
                 })
                 .map_err(|e| e.to_string())?;
 
             let mut acc: HashMap<String, ScopedAccessAccumulator> = HashMap::new();
             for row in rows {
-                let (cid, scope_raw, p, exp) = row.map_err(|e| e.to_string())?;
-                acc.entry(cid).or_default().ingest(&scope_raw, p, exp);
+                let (cid, scope_raw, p, exp, clearance) = row.map_err(|e| e.to_string())?;
+                acc.entry(cid).or_default().ingest(&scope_raw, p, clearance, exp);
             }
 
             let mut result = HashMap::new();
@@ -2147,6 +2491,243 @@ impl TeamIamStore {
             Ok(Some((user, info)))
         })
     }
+
+    pub fn get_or_init_kv_setting(&self, key: &str, candidate_value: &str) -> Result<String, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.get_or_init_kv_setting(key, candidate_value),
+        };
+        let now = now_unix_secs();
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO team_kv_settings (key, value_text, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO NOTHING",
+                params![key, candidate_value, now],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.query_row("SELECT value_text FROM team_kv_settings WHERE key = ?1", params![key], |r| r.get(0))
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    pub fn get_masking_policy(&self) -> Result<TeamMaskingPolicy, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.get_masking_policy(),
+        };
+        db.with_connection(|conn| {
+            let raw: Option<String> = conn
+                .query_row("SELECT value_text FROM team_kv_settings WHERE key = 'masking_policy'", [], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            match raw {
+                Some(text) => serde_json::from_str(&text).map_err(|e| format!("Corrupted masking policy JSON: {e}")),
+                None => Ok(TeamMaskingPolicy::default()),
+            }
+        })
+    }
+
+    pub fn save_masking_policy(&self, policy: &TeamMaskingPolicy) -> Result<TeamMaskingPolicy, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.save_masking_policy(policy),
+        };
+        let json = serde_json::to_string(policy).map_err(|e| e.to_string())?;
+        let now = now_unix_secs();
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO team_kv_settings (key, value_text, updated_at)
+                 VALUES ('masking_policy', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value_text = excluded.value_text, updated_at = excluded.updated_at",
+                params![json, now],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(policy.clone())
+        })
+    }
+
+    pub fn list_masking_rules(&self, connection_id: Option<&str>) -> Result<Vec<DataMaskingRule>, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.list_masking_rules(connection_id),
+        };
+        let filter_cid = connection_id.map(str::trim).filter(|s| !s.is_empty());
+        db.with_connection(|conn| {
+            let sql = if filter_cid.is_some() {
+                "SELECT id, tenant_id, connection_id, database_name, schema_name, table_name, column_expr,
+                        sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at
+                 FROM team_masking_rules
+                 WHERE connection_id = ?1
+                 ORDER BY updated_at DESC, id ASC"
+            } else {
+                "SELECT id, tenant_id, connection_id, database_name, schema_name, table_name, column_expr,
+                        sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at
+                 FROM team_masking_rules
+                 ORDER BY CASE WHEN connection_id = '*' THEN 0 ELSE 1 END, updated_at DESC, id ASC"
+            };
+            let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+            let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<DataMaskingRule> {
+                let alg_raw: String = row.get(8)?;
+                Ok(DataMaskingRule {
+                    id: row.get(0)?,
+                    tenant_id: row.get(1)?,
+                    connection_id: row.get(2)?,
+                    database_name: row.get(3)?,
+                    schema_name: row.get(4)?,
+                    table_name: row.get(5)?,
+                    column_expr: row.get(6)?,
+                    sensitivity_level: SensitivityLevel::from_i64(row.get::<_, i64>(7)?).max(SensitivityLevel::L2),
+                    algorithm: MaskingAlgorithm::from_str_name(&alg_raw).unwrap_or(MaskingAlgorithm::Partial),
+                    enabled: row.get::<_, i64>(9)? != 0,
+                    description: row.get(10)?,
+                    created_by: row.get(11)?,
+                    created_at: row.get(12)?,
+                    updated_at: row.get(13)?,
+                })
+            };
+            let mut out = Vec::new();
+            if let Some(cid) = filter_cid {
+                let rows = stmt.query_map(params![cid], map_row).map_err(|e| e.to_string())?;
+                for r in rows {
+                    out.push(r.map_err(|e| e.to_string())?);
+                }
+            } else {
+                let rows = stmt.query_map([], map_row).map_err(|e| e.to_string())?;
+                for r in rows {
+                    out.push(r.map_err(|e| e.to_string())?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_masking_rule(
+        &self,
+        input: SaveDataMaskingRuleInput,
+        actor_username: &str,
+    ) -> Result<DataMaskingRule, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.upsert_masking_rule(input, actor_username),
+        };
+        let norm = normalize_masking_rule_input(input)?;
+        let now = now_unix_secs();
+        db.with_connection(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+            let existing: Option<(String, String, i64)> = if let Some(ref edit_id) = norm.id {
+                tx.query_row(
+                    "SELECT id, created_by, created_at FROM team_masking_rules WHERE id = ?1",
+                    params![edit_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            } else {
+                tx.query_row(
+                    "SELECT id, created_by, created_at FROM team_masking_rules
+                     WHERE connection_id = ?1
+                       AND LOWER(database_name) = LOWER(?2)
+                       AND LOWER(schema_name) = LOWER(?3)
+                       AND LOWER(table_name) = LOWER(?4)
+                       AND LOWER(column_expr) = LOWER(?5)",
+                    params![
+                        norm.connection_id,
+                        norm.database_name,
+                        norm.schema_name,
+                        norm.table_name,
+                        norm.column_expr
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            };
+
+            let (id, created_by, created_at) = match existing {
+                Some((existing_id, orig_creator, orig_created_at)) => {
+                    tx.execute(
+                        "UPDATE team_masking_rules
+                         SET connection_id = ?1, database_name = ?2, schema_name = ?3, table_name = ?4,
+                             column_expr = ?5, sensitivity_level = ?6, algorithm = ?7, enabled = ?8,
+                             description = ?9, updated_at = ?10
+                         WHERE id = ?11",
+                        params![
+                            norm.connection_id,
+                            norm.database_name,
+                            norm.schema_name,
+                            norm.table_name,
+                            norm.column_expr,
+                            norm.sensitivity_level.as_i64(),
+                            norm.algorithm.as_str(),
+                            i64::from(norm.enabled),
+                            norm.description,
+                            now,
+                            existing_id,
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    (existing_id, orig_creator, orig_created_at)
+                }
+                None => {
+                    let new_id = norm.id.unwrap_or_else(|| Uuid::new_v4().to_string());
+                    tx.execute(
+                        "INSERT INTO team_masking_rules
+                         (id, tenant_id, connection_id, database_name, schema_name, table_name, column_expr,
+                          sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                        params![
+                            new_id,
+                            DEFAULT_TENANT_ID,
+                            norm.connection_id,
+                            norm.database_name,
+                            norm.schema_name,
+                            norm.table_name,
+                            norm.column_expr,
+                            norm.sensitivity_level.as_i64(),
+                            norm.algorithm.as_str(),
+                            i64::from(norm.enabled),
+                            norm.description,
+                            actor_username,
+                            now,
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    (new_id, actor_username.to_string(), now)
+                }
+            };
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(DataMaskingRule {
+                id,
+                tenant_id: DEFAULT_TENANT_ID.to_string(),
+                connection_id: norm.connection_id,
+                database_name: norm.database_name,
+                schema_name: norm.schema_name,
+                table_name: norm.table_name,
+                column_expr: norm.column_expr,
+                sensitivity_level: norm.sensitivity_level,
+                algorithm: norm.algorithm,
+                enabled: norm.enabled,
+                description: norm.description,
+                created_by,
+                created_at,
+                updated_at: now,
+            })
+        })
+    }
+
+    pub fn delete_masking_rule(&self, rule_id: &str) -> Result<bool, String> {
+        let db = match &self.backend {
+            TeamIamBackend::Sqlite(db) => db,
+            TeamIamBackend::Postgres(pg) => return pg.delete_masking_rule(rule_id),
+        };
+        db.with_connection(|conn| {
+            let deleted = conn
+                .execute("DELETE FROM team_masking_rules WHERE id = ?1", params![rule_id])
+                .map_err(|e| e.to_string())?;
+            Ok(deleted > 0)
+        })
+    }
 }
 
 /// Tracks per-action expiration state across unioned grants:
@@ -2196,13 +2777,15 @@ pub(crate) struct ScopedAccessAccumulator {
     any_row: bool,
     all_databases: bool,
     all_databases_perms: PermSet,
+    all_databases_clearance: SensitivityLevel,
     all_databases_expiry: ActionExpirySet,
     union_perms: PermSet,
-    per_db: BTreeMap<String, (String, PermSet, ActionExpirySet)>,
+    union_clearance: SensitivityLevel,
+    per_db: BTreeMap<String, (String, PermSet, ActionExpirySet, SensitivityLevel)>,
 }
 
 impl ScopedAccessAccumulator {
-    pub(crate) fn ingest(&mut self, scope_raw: &str, p: PermSet, expires_at: Option<i64>) {
+    pub(crate) fn ingest(&mut self, scope_raw: &str, p: PermSet, clearance: SensitivityLevel, expires_at: Option<i64>) {
         if !p.any() {
             return;
         }
@@ -2210,18 +2793,25 @@ impl ScopedAccessAccumulator {
         if !is_all && dbs.is_empty() {
             return;
         }
+        let effective_clearance = if p.allows(OperationPerm::Query) { clearance } else { SensitivityLevel::L1 };
         self.any_row = true;
         self.union_perms.merge(p);
+        self.union_clearance = self.union_clearance.merge(effective_clearance);
         if is_all {
             self.all_databases = true;
             self.all_databases_perms.merge(p);
+            self.all_databases_clearance = self.all_databases_clearance.merge(effective_clearance);
             self.all_databases_expiry.merge_perm(p, expires_at);
         } else {
             for db in dbs {
                 let key = db.to_ascii_lowercase();
-                let entry = self.per_db.entry(key).or_insert_with(|| (db, PermSet::none(), ActionExpirySet::default()));
+                let entry = self
+                    .per_db
+                    .entry(key)
+                    .or_insert_with(|| (db, PermSet::none(), ActionExpirySet::default(), SensitivityLevel::L1));
                 entry.1.merge(p);
                 entry.2.merge_perm(p, expires_at);
+                entry.3 = entry.3.merge(effective_clearance);
             }
         }
     }
@@ -2241,10 +2831,11 @@ impl ScopedAccessAccumulator {
 
         let mut databases = Vec::new();
         let mut database_perms = Vec::with_capacity(self.per_db.len());
-        for (_, (display_name, mut db_perm, mut db_expiry)) in self.per_db {
+        for (_, (display_name, mut db_perm, mut db_expiry, mut db_clearance)) in self.per_db {
             if self.all_databases {
                 db_perm.merge(self.all_databases_perms);
                 db_expiry.merge_other(&self.all_databases_expiry);
+                db_clearance = db_clearance.merge(self.all_databases_clearance);
             }
             if !self.all_databases {
                 databases.push(display_name.clone());
@@ -2254,6 +2845,7 @@ impl ScopedAccessAccumulator {
             database_perms.push(DatabaseScopedPerm {
                 database: display_name,
                 perms: db_perm,
+                clearance_level: db_clearance,
                 expires_at: db_expires_at,
             });
         }
@@ -2264,6 +2856,8 @@ impl ScopedAccessAccumulator {
             databases,
             perms: self.union_perms,
             all_databases_perms: self.all_databases_perms,
+            clearance_level: self.union_clearance,
+            all_databases_clearance: self.all_databases_clearance,
             database_perms,
             earliest_expires_at: earliest_overall,
             all_databases_expires_at,
@@ -2288,10 +2882,15 @@ fn migrate_legacy_grants_unique_constraint(conn: &rusqlite::Connection) -> Resul
         return Ok(());
     }
 
+    let has_expires_at = table_has_column(conn, "team_connection_grants", "expires_at")?;
+    let has_clearance_level = table_has_column(conn, "team_connection_grants", "clearance_level")?;
+    let expires_expr = if has_expires_at { "expires_at" } else { "NULL" };
+    let clearance_expr = if has_clearance_level { "COALESCE(clearance_level, 1)" } else { "1" };
+
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("Failed to begin team_connection_grants migration transaction: {e}"))?;
-    tx.execute_batch(
+    tx.execute_batch(&format!(
         "CREATE TABLE team_connection_grants_v2 (
              id TEXT PRIMARY KEY,
              tenant_id TEXT NOT NULL DEFAULT 'default',
@@ -2304,25 +2903,29 @@ fn migrate_legacy_grants_unique_constraint(conn: &rusqlite::Connection) -> Resul
              can_ddl INTEGER NOT NULL DEFAULT 0,
              can_export INTEGER NOT NULL DEFAULT 0,
              can_admin INTEGER NOT NULL DEFAULT 0,
+             clearance_level INTEGER NOT NULL DEFAULT 1,
+             expires_at INTEGER,
              created_by TEXT NOT NULL DEFAULT '',
              created_at INTEGER NOT NULL,
              updated_at INTEGER NOT NULL
          );
          INSERT INTO team_connection_grants_v2 (
              id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-             can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at
+             can_query, can_dml, can_ddl, can_export, can_admin, clearance_level, expires_at,
+             created_by, created_at, updated_at
          )
          SELECT
              id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-             can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at
+             can_query, can_dml, can_ddl, can_export, can_admin, {clearance_expr}, {expires_expr},
+             created_by, created_at, updated_at
          FROM team_connection_grants;
          DROP TABLE team_connection_grants;
          ALTER TABLE team_connection_grants_v2 RENAME TO team_connection_grants;
          CREATE INDEX IF NOT EXISTS idx_team_grants_subject
              ON team_connection_grants(subject_type, subject_id);
          CREATE INDEX IF NOT EXISTS idx_team_grants_conn
-             ON team_connection_grants(connection_id);",
-    )
+             ON team_connection_grants(connection_id);"
+    ))
     .map_err(|e| format!("Failed to migrate team_connection_grants schema: {e}"))?;
     tx.commit().map_err(|e| format!("Failed to commit team_connection_grants migration: {e}"))
 }
@@ -2361,6 +2964,14 @@ fn migrate_grants_expires_at(conn: &rusqlite::Connection) -> Result<(), String> 
     }
     conn.execute("CREATE INDEX IF NOT EXISTS idx_team_grants_expires_at ON team_connection_grants(expires_at)", [])
         .map_err(|e| format!("Failed to create idx_team_grants_expires_at: {e}"))?;
+    Ok(())
+}
+
+fn migrate_grants_clearance_level(conn: &rusqlite::Connection) -> Result<(), String> {
+    if !table_has_column(conn, "team_connection_grants", "clearance_level")? {
+        conn.execute("ALTER TABLE team_connection_grants ADD COLUMN clearance_level INTEGER NOT NULL DEFAULT 1", [])
+            .map_err(|e| format!("Failed to migrate team_connection_grants.clearance_level: {e}"))?;
+    }
     Ok(())
 }
 

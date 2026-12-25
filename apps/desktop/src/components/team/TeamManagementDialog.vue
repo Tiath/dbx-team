@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowRight, CalendarClock, Check, CheckCircle2, ChevronDown, Clock, Copy, Database, Download, Eye, History, KeyRound, Loader2, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Sparkles, Trash2, UserCheck, Users } from "@lucide/vue";
+import { ArrowRight, CalendarClock, Check, CheckCircle2, ChevronDown, Clock, Copy, Database, Download, Eye, EyeOff, History, KeyRound, Loader2, Pencil, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Sparkles, Trash2, UserCheck, Users } from "@lucide/vue";
 import DangerConfirmDialog from "@/components/editor/DangerConfirmDialog.vue";
 import DatabaseIcon from "@/components/icons/DatabaseIcon.vue";
 import McpHttpClientConfigPanel from "@/components/settings/McpHttpClientConfigPanel.vue";
@@ -27,7 +27,7 @@ import { copyToClipboard } from "@/lib/common/clipboard";
 import type { McpHttpClientTab } from "@/lib/mcp/mcpConfigTemplates";
 import { defaultTeamWatermarkSettings, type AuthenticatedTeamUser, type TeamRole, type TeamWatermarkSettings, type WatermarkDensity } from "@/lib/startup/startupAuthentication";
 import { buildAuditConnectionOptions, buildAuditEngineOptions, normalizeAuditDbType, resolveAuditEngineLabel, type AuditConnectionOption, type AuditEngineOption } from "@/lib/team/auditFilterOptions";
-import { buildEffectiveConnectionGrantItems, defaultCustomGrantExpirySec, formatGrantDeadlineMinute } from "@/lib/team/grantValidity";
+import { buildEffectiveConnectionGrantItems, defaultCustomGrantExpirySec, formatGrantDeadlineMinute, mergeSensitivityLevels, normalizeSensitivityLevel } from "@/lib/team/grantValidity";
 import {
   adminRevokeMcpToken,
   changeOwnPassword,
@@ -36,6 +36,7 @@ import {
   deleteConnectionGrant,
   deleteExpiredConnectionGrants,
   deleteTeamGroup,
+  deleteTeamMaskingRule,
   deleteTeamUser,
   exportAuditCsv,
   fetchAdminMcpTokens,
@@ -46,6 +47,8 @@ import {
   fetchMyGrants,
   fetchMyMcpTokens,
   fetchTeamGroups,
+  fetchTeamMaskingPolicy,
+  fetchTeamMaskingRules,
   fetchTeamSessions,
   fetchTeamUsers,
   fetchTeamWatermarkSettings,
@@ -54,10 +57,12 @@ import {
   resetTeamUserPassword,
   revokeMyMcpToken,
   revokeTeamSession,
+  saveTeamMaskingPolicy,
   saveTeamWatermarkSettings,
   updateTeamGroup,
   updateTeamUser,
   upsertConnectionGrant,
+  upsertTeamMaskingRule,
   verifyAuditHashChain,
   type AdminConnectionSummary,
   type AuditChainVerifyResult,
@@ -65,16 +70,21 @@ import {
   type AuditFacetsResponse,
   type AuditQueryFilter,
   type ConnectionGrant,
+  type DataMaskingRule,
   type EffectiveConnectionAccess,
   type GrantSubjectType,
   type IssuedTeamMcpToken,
+  type MaskingAlgorithm,
   type MyMcpTokensResponse,
   type PermSet,
+  type SensitivityLevel,
   type TeamGroup,
+  type TeamMaskingPolicy,
   type TeamMcpMode,
   type TeamMcpTokenInfo,
   type TeamSessionInfo,
   type TeamUser,
+  type UnresolvedQueryMode,
 } from "@/lib/team/teamApi";
 
 type TeamTabId = "audit" | "users" | "groups" | "grants" | "sessions" | "security" | "profile";
@@ -86,6 +96,7 @@ type PendingDangerAction =
   | { kind: "delete-group"; group: TeamGroup }
   | { kind: "delete-grant"; grant: ConnectionGrant }
   | { kind: "cleanup-expired-grants"; count: number }
+  | { kind: "delete-masking-rule"; rule: DataMaskingRule }
   | { kind: "revoke-session"; session: TeamSessionInfo }
   | { kind: "revoke-my-mcp-token"; token: TeamMcpTokenInfo }
   | { kind: "admin-revoke-mcp-token"; token: TeamMcpTokenInfo };
@@ -192,6 +203,8 @@ const matrixCustomDbInput = ref("");
 const matrixExtraDbs = ref<string[]>([]);
 const matrixWildcardPerms = ref<PermSet>(emptyPermSet());
 const matrixDbPerms = ref<Record<string, PermSet>>({});
+const matrixWildcardClearance = ref<SensitivityLevel>("L1");
+const matrixDbClearance = ref<Record<string, SensitivityLevel>>({});
 const matrixDefaultPreset = ref<MatrixValidityPreset>("permanent");
 const matrixCustomExpiresSec = ref<number>(defaultCustomGrantExpirySec(Math.floor(Date.now() / 1000)));
 const matrixCustomPickerOpen = ref(false);
@@ -209,6 +222,32 @@ const grantFilterSubjectKey = ref("");
 const grantFilterConnectionId = ref("");
 const grantFilterSubjectKind = ref("");
 const grantFilterValidity = ref<"" | "active" | "temporary" | "expired">("");
+
+// Team Security sub-view: Dynamic Data Masking (default) + Anti-Screenshot Watermark (Admin)
+const securitySubView = ref<"masking" | "watermark">("masking");
+const defaultMaskingPolicy = (): TeamMaskingPolicy => ({
+  enabled: true,
+  enforceOnMcpAndAi: true,
+  applyToAdmins: false,
+  blockWhereOnSensitive: true,
+  unresolvedQueryMode: "reject",
+});
+const maskingPolicy = ref<TeamMaskingPolicy>(defaultMaskingPolicy());
+const maskingPolicyDraft = ref<TeamMaskingPolicy>(defaultMaskingPolicy());
+const maskingPolicySaving = ref(false);
+const maskingRules = ref<DataMaskingRule[]>([]);
+const maskingRuleSaving = ref(false);
+const maskingFilterConnectionId = ref("");
+const maskingFilterKeyword = ref("");
+const editingMaskingRuleId = ref<string | null>(null);
+const ruleDraftName = ref("");
+const ruleDraftConnectionId = ref("*");
+const ruleDraftDatabasePattern = ref("*");
+const ruleDraftTablePattern = ref("*");
+const ruleDraftColumnsInput = ref("");
+const ruleDraftLevel = ref<SensitivityLevel>("L3");
+const ruleDraftAlgorithm = ref<MaskingAlgorithm>("partial");
+const ruleDraftEnabled = ref(true);
 
 // Team Screen Watermark policy state (Admin)
 const watermarkDraft = ref<TeamWatermarkSettings>(props.watermarkSettings ? { ...props.watermarkSettings } : defaultTeamWatermarkSettings());
@@ -229,6 +268,7 @@ const auditFilterConnectionId = ref("");
 const auditFilterPerm = ref("");
 const auditFilterDecision = ref("");
 const auditFilterStatus = ref("");
+const auditFilterMaskingMode = ref<"" | "plaintext" | "masked">("");
 const auditFilterKeyword = ref("");
 
 // Profile self password change & effective authorizations filter
@@ -280,7 +320,7 @@ const availableTabs = computed<Array<{ id: TeamTabId; label: string }>>(() => {
       { id: "groups", label: isZh.value ? "用户组管理" : "Groups" },
       { id: "grants", label: isZh.value ? "数据库与操作授权" : "Global Grants" },
       { id: "sessions", label: isZh.value ? "在线会话" : "Active Sessions" },
-      { id: "security", label: isZh.value ? "安全与防截屏水印" : "Security & Watermark" },
+      { id: "security", label: isZh.value ? "安全与数据脱敏" : "Security & Masking" },
     );
   }
   list.push({ id: "profile", label: isZh.value ? "我的权限与密码" : "My Access & Password" });
@@ -468,6 +508,17 @@ const confirmDialogMeta = computed(() => {
       message: isZh.value ? `确认清理全部 ${action.count} 条已到期的历史临时授权规则？所有当前生效中的长期授权与未到期临时授权均不受影响。` : `Remove all ${action.count} expired temporary grant records? Active permanent and temporary grants remain untouched.`,
       detailsText: isZh.value ? `待清理过期规则数：${action.count} 条` : `Expired rules to clean up: ${action.count}`,
       confirmLabel: isZh.value ? "确认清理" : "Clean Up",
+    };
+  }
+  if (action.kind === "delete-masking-rule") {
+    const r = action.rule;
+    return {
+      title: isZh.value ? "删除敏感数据脱敏规则" : "Delete Data Masking Rule",
+      message: isZh.value ? `确认删除脱敏规则「${r.name}」？删除后匹配的字段将恢复按原值返回（除非被其他规则覆盖）。` : `Delete masking rule "${r.name}"? Matching columns will no longer be masked by this rule.`,
+      detailsText: isZh.value
+        ? `规则名称：${r.name}\n生效范围：${r.connectionId === "*" ? "全局所有连接 (*)" : connectionLabel(r.connectionId)} / ${r.databasePattern} / ${r.tablePattern}\n匹配字段：${r.columnPatterns.join(", ")}\n敏感分级：${r.sensitivityLevel} · ${maskingAlgorithmLabel(r.algorithm)}`
+        : `Rule: ${r.name}\nScope: ${r.connectionId} / ${r.databasePattern} / ${r.tablePattern}\nColumns: ${r.columnPatterns.join(", ")}`,
+      confirmLabel: isZh.value ? "确认删除" : "Delete Rule",
     };
   }
   if (action.kind === "revoke-my-mcp-token") {
@@ -659,6 +710,252 @@ function shortPermCodes(perms: PermSet): string {
   if (perms.canExport) codes.push("export");
   if (perms.canAdmin) codes.push("admin");
   return codes.join("/");
+}
+
+function clearanceShortLabel(level?: SensitivityLevel | null): string {
+  const lv = normalizeSensitivityLevel(level);
+  if (lv === "L4") return isZh.value ? "L4 机密明文" : "L4 Secret";
+  if (lv === "L3") return isZh.value ? "L3 敏感明文" : "L3 Sensitive";
+  if (lv === "L2") return isZh.value ? "L2 内部明文" : "L2 Internal";
+  return isZh.value ? "L1 仅脱敏" : "L1 Masked";
+}
+
+function clearanceBadgeClass(level?: SensitivityLevel | null): string {
+  const lv = normalizeSensitivityLevel(level);
+  if (lv === "L4") return "bg-rose-500/15 text-rose-600 dark:text-rose-400";
+  if (lv === "L3") return "bg-amber-500/15 text-amber-700 dark:text-amber-300";
+  if (lv === "L2") return "bg-sky-500/15 text-sky-700 dark:text-sky-300";
+  return "bg-muted text-muted-foreground";
+}
+
+function sensitivityLevelBadgeClass(level: SensitivityLevel): string {
+  if (level === "L4") return "bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/30";
+  if (level === "L3") return "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30";
+  return "bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30";
+}
+
+function sensitivityLevelLabel(level: SensitivityLevel): string {
+  if (level === "L4") return isZh.value ? "L4 机密" : "L4 Secret";
+  if (level === "L3") return isZh.value ? "L3 敏感" : "L3 Sensitive";
+  return isZh.value ? "L2 内部" : "L2 Internal";
+}
+
+function maskingAlgorithmLabel(algo: MaskingAlgorithm): string {
+  if (algo === "redact") return isZh.value ? "完全隐藏" : "Redact";
+  if (algo === "hmac") return isZh.value ? "关联哈希 (HMAC)" : "HMAC Hash";
+  return isZh.value ? "部分掩码" : "Partial Mask";
+}
+
+function maskingAlgorithmPreview(algo: MaskingAlgorithm): string {
+  if (algo === "redact") return "[REDACTED]";
+  if (algo === "hmac") return "hmac_9f82c1a4e03b";
+  return "138****5678";
+}
+
+interface ParsedAuditMaskingBadge {
+  kind: "plaintext" | "masked";
+  count: number;
+  level: string;
+  label: string;
+}
+
+function parseAuditMaskingBadges(tag?: string | null): ParsedAuditMaskingBadge[] {
+  if (!tag) return [];
+  const out: ParsedAuditMaskingBadge[] = [];
+  for (const part of tag.split(",")) {
+    const [kind, countStr, level] = part.trim().split(":");
+    const count = Number(countStr || "0");
+    if (!count || !level) continue;
+    if (kind === "plaintext") {
+      out.push({
+        kind: "plaintext",
+        count,
+        level,
+        label: isZh.value ? `明文 ${count}列 (${level})` : `Plain ${count} (${level})`,
+      });
+    } else if (kind === "masked") {
+      out.push({
+        kind: "masked",
+        count,
+        level,
+        label: isZh.value ? `已脱敏 ${count}列 (${level})` : `Masked ${count} (${level})`,
+      });
+    }
+  }
+  return out;
+}
+
+interface MaskingQuickPreset {
+  id: string;
+  labelZh: string;
+  labelEn: string;
+  nameZh: string;
+  nameEn: string;
+  columns: string;
+  level: SensitivityLevel;
+  algorithm: MaskingAlgorithm;
+}
+
+const MASKING_QUICK_PRESETS: MaskingQuickPreset[] = [
+  { id: "phone", labelZh: "手机号", labelEn: "Phone", nameZh: "手机号脱敏", nameEn: "Phone Masking", columns: "phone, mobile, tel, user_phone, contact_phone", level: "L3", algorithm: "partial" },
+  { id: "id_card", labelZh: "身份证/证件", labelEn: "ID / SSN", nameZh: "证件号脱敏", nameEn: "ID Number Masking", columns: "id_card, id_no, cert_no, ssn, passport", level: "L4", algorithm: "partial" },
+  { id: "email", labelZh: "电子邮箱", labelEn: "Email", nameZh: "邮箱脱敏", nameEn: "Email Masking", columns: "email, user_email, mail", level: "L2", algorithm: "partial" },
+  { id: "bank_card", labelZh: "银行卡号", labelEn: "Bank Card", nameZh: "银行卡脱敏", nameEn: "Bank Card Masking", columns: "bank_card, card_no, account_no, iban", level: "L4", algorithm: "partial" },
+  { id: "real_name", labelZh: "真实姓名", labelEn: "Full Name", nameZh: "姓名脱敏", nameEn: "Full Name Masking", columns: "real_name, full_name, customer_name, id_name", level: "L2", algorithm: "partial" },
+  { id: "secret", labelZh: "密钥/口令", labelEn: "Secrets & Keys", nameZh: "密钥与口令隐藏", nameEn: "Secret & Token Redaction", columns: "password, passwd, secret, api_key, access_token, private_key", level: "L4", algorithm: "redact" },
+];
+
+function applyMaskingQuickPreset(preset: MaskingQuickPreset) {
+  if (!editingMaskingRuleId.value || !ruleDraftName.value.trim()) {
+    ruleDraftName.value = isZh.value ? preset.nameZh : preset.nameEn;
+  }
+  ruleDraftColumnsInput.value = preset.columns;
+  ruleDraftLevel.value = preset.level;
+  ruleDraftAlgorithm.value = preset.algorithm;
+}
+
+const isMaskingPolicyDirty = computed<boolean>(() => {
+  const a = maskingPolicy.value;
+  const b = maskingPolicyDraft.value;
+  return a.enabled !== b.enabled || a.enforceOnMcpAndAi !== b.enforceOnMcpAndAi || a.applyToAdmins !== b.applyToAdmins || a.blockWhereOnSensitive !== b.blockWhereOnSensitive || a.unresolvedQueryMode !== b.unresolvedQueryMode;
+});
+
+const activeMaskingRulesCount = computed<number>(() => maskingRules.value.filter((r) => r.enabled).length);
+
+const ruleDraftDiscoveredDbs = computed<string[]>(() => {
+  const cid = ruleDraftConnectionId.value;
+  if (!cid || cid === "*") return [];
+  return connectionDatabasesMap.value[cid] ?? [];
+});
+
+const filteredMaskingRules = computed<DataMaskingRule[]>(() => {
+  const connFilter = maskingFilterConnectionId.value;
+  const kw = maskingFilterKeyword.value.trim().toLowerCase();
+  return maskingRules.value.filter((r) => {
+    if (connFilter && r.connectionId !== connFilter) return false;
+    if (kw) {
+      const hay = `${r.name} ${r.connectionId} ${r.databasePattern} ${r.tablePattern} ${r.columnPatterns.join(" ")}`.toLowerCase();
+      if (!hay.includes(kw)) return false;
+    }
+    return true;
+  });
+});
+
+function resetMaskingRuleDraft() {
+  editingMaskingRuleId.value = null;
+  ruleDraftName.value = "";
+  ruleDraftConnectionId.value = "*";
+  ruleDraftDatabasePattern.value = "*";
+  ruleDraftTablePattern.value = "*";
+  ruleDraftColumnsInput.value = "";
+  ruleDraftLevel.value = "L3";
+  ruleDraftAlgorithm.value = "partial";
+  ruleDraftEnabled.value = true;
+}
+
+function startEditMaskingRule(rule: DataMaskingRule) {
+  editingMaskingRuleId.value = rule.id;
+  ruleDraftName.value = rule.name;
+  ruleDraftConnectionId.value = rule.connectionId || "*";
+  ruleDraftDatabasePattern.value = rule.databasePattern || "*";
+  ruleDraftTablePattern.value = rule.tablePattern || "*";
+  ruleDraftColumnsInput.value = rule.columnPatterns.join(", ");
+  ruleDraftLevel.value = normalizeSensitivityLevel(rule.sensitivityLevel) === "L1" ? "L3" : normalizeSensitivityLevel(rule.sensitivityLevel);
+  ruleDraftAlgorithm.value = rule.algorithm;
+  ruleDraftEnabled.value = rule.enabled;
+  if (rule.connectionId && rule.connectionId !== "*") {
+    void loadConnectionDatabases(rule.connectionId, false);
+  }
+}
+
+function onSelectRuleDraftConnection(val: unknown) {
+  const next = String(val || "*");
+  ruleDraftConnectionId.value = next;
+  if (next === "*") {
+    ruleDraftDatabasePattern.value = "*";
+  } else {
+    void loadConnectionDatabases(next, false);
+  }
+}
+
+async function handleSaveMaskingPolicy() {
+  if (!isAdmin.value || maskingPolicySaving.value) return;
+  maskingPolicySaving.value = true;
+  clearMessages();
+  try {
+    const saved = await saveTeamMaskingPolicy(maskingPolicyDraft.value);
+    maskingPolicy.value = { ...saved };
+    maskingPolicyDraft.value = { ...saved };
+    notifySuccess(saved.enabled ? (isZh.value ? "动态数据脱敏全局策略已保存并即时生效" : "Dynamic masking policy saved") : isZh.value ? "动态数据脱敏已全局暂停" : "Dynamic masking paused");
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    maskingPolicySaving.value = false;
+  }
+}
+
+async function handleSubmitMaskingRule() {
+  if (!isAdmin.value || maskingRuleSaving.value) return;
+  const cols = ruleDraftColumnsInput.value
+    .split(/[,，\n]/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (cols.length === 0) {
+    errorMsg.value = isZh.value ? "请至少输入一个需要脱敏的字段名（多个字段用逗号分隔，支持 * 通配）" : "Enter at least one column name or pattern";
+    return;
+  }
+  const autoName = ruleDraftName.value.trim() || (isZh.value ? `${cols.slice(0, 2).join("/")}${cols.length > 2 ? "等" : ""}脱敏` : `Mask ${cols.slice(0, 2).join(", ")}`);
+  maskingRuleSaving.value = true;
+  clearMessages();
+  try {
+    await upsertTeamMaskingRule({
+      id: editingMaskingRuleId.value ?? undefined,
+      name: autoName,
+      connectionId: ruleDraftConnectionId.value.trim() || "*",
+      databasePattern: ruleDraftDatabasePattern.value.trim() || "*",
+      schemaPattern: "*",
+      tablePattern: ruleDraftTablePattern.value.trim() || "*",
+      columnPatterns: cols,
+      sensitivityLevel: ruleDraftLevel.value,
+      algorithm: ruleDraftAlgorithm.value,
+      enabled: ruleDraftEnabled.value,
+    });
+    const wasEdit = Boolean(editingMaskingRuleId.value);
+    resetMaskingRuleDraft();
+    maskingRules.value = await fetchTeamMaskingRules();
+    notifySuccess(wasEdit ? (isZh.value ? "脱敏规则已更新并即时生效" : "Masking rule updated") : isZh.value ? "脱敏规则已添加并即时生效" : "Masking rule added");
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    maskingRuleSaving.value = false;
+  }
+}
+
+async function handleToggleMaskingRuleEnabled(rule: DataMaskingRule, enabled: boolean) {
+  if (!isAdmin.value) return;
+  clearMessages();
+  try {
+    await upsertTeamMaskingRule({
+      id: rule.id,
+      name: rule.name,
+      connectionId: rule.connectionId,
+      databasePattern: rule.databasePattern,
+      schemaPattern: rule.schemaPattern,
+      tablePattern: rule.tablePattern,
+      columnPatterns: rule.columnPatterns,
+      sensitivityLevel: rule.sensitivityLevel,
+      algorithm: rule.algorithm,
+      enabled,
+    });
+    maskingRules.value = await fetchTeamMaskingRules();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+function requestDeleteMaskingRule(rule: DataMaskingRule) {
+  pendingDangerAction.value = { kind: "delete-masking-rule", rule };
+  confirmDialogOpen.value = true;
 }
 
 function toggleArrayItem(target: string[], id: string): string[] {
@@ -997,6 +1294,27 @@ function getMatrixDbCell(dbName: string, permKey: PermFieldKey): boolean {
   return Boolean(matrixDbPerms.value[key]?.[permKey]);
 }
 
+function getMatrixDbClearance(dbName: string): SensitivityLevel {
+  const key = resolveCanonicalDbKey(dbName);
+  return normalizeSensitivityLevel(matrixDbClearance.value[key]);
+}
+
+function setMatrixRowClearance(target: "wildcard" | string, val: unknown) {
+  const next = normalizeSensitivityLevel(String(val || "L1"));
+  if (target === "wildcard") {
+    matrixWildcardClearance.value = next;
+    markMatrixRowTouched("*");
+  } else {
+    const key = resolveCanonicalDbKey(target);
+    matrixDbClearance.value = {
+      ...matrixDbClearance.value,
+      [key]: next,
+    };
+    markMatrixRowTouched(key);
+  }
+  matrixDirty.value = true;
+}
+
 function setMatrixDbCell(dbName: string, permKey: PermFieldKey, checked: boolean) {
   const key = resolveCanonicalDbKey(dbName);
   const current = matrixDbPerms.value[key] ?? emptyPermSet();
@@ -1087,31 +1405,39 @@ function hydrateMatrixDraft() {
   if (!subj || !connId) {
     matrixWildcardPerms.value = emptyPermSet();
     matrixDbPerms.value = {};
+    matrixWildcardClearance.value = "L1";
+    matrixDbClearance.value = {};
     matrixWildcardValidity.value = { kind: "preset", preset: "permanent" };
     matrixDbValidity.value = {};
     return;
   }
   const matchingActive = grants.value.filter((g) => g.subjectType === subj.subjectType && g.subjectId === subj.subjectId && g.connectionId === connId && !isGrantExpired(g));
   let wildcard = emptyPermSet();
+  let wildcardClearance: SensitivityLevel = "L1";
   let wildcardVal: MatrixRowValidity | undefined;
   const perDb: Record<string, PermSet> = {};
+  const perDbClearance: Record<string, SensitivityLevel> = {};
   const perDbVal: Record<string, MatrixRowValidity> = {};
   const discovered = connectionDatabasesMap.value[connId] ?? [];
   for (const g of matchingActive) {
     if (g.allDatabases) {
       wildcard = mergePermSets(wildcard, g.perms);
+      wildcardClearance = mergeSensitivityLevels(wildcardClearance, g.clearanceLevel);
       wildcardVal = mergeHydratedRowValidity(wildcardVal, g.expiresAt);
     } else {
       for (const rawDb of g.databases) {
         const canonical = discovered.find((d) => d.toLowerCase() === rawDb.toLowerCase()) ?? Object.keys(perDb).find((k) => k.toLowerCase() === rawDb.toLowerCase()) ?? rawDb;
         perDb[canonical] = mergePermSets(perDb[canonical] ?? emptyPermSet(), g.perms);
+        perDbClearance[canonical] = mergeSensitivityLevels(perDbClearance[canonical], g.clearanceLevel);
         perDbVal[canonical] = mergeHydratedRowValidity(perDbVal[canonical], g.expiresAt);
       }
     }
   }
   matrixWildcardPerms.value = wildcard;
+  matrixWildcardClearance.value = wildcardClearance;
   matrixWildcardValidity.value = wildcardVal ?? { kind: "preset", preset: "permanent" };
   matrixDbPerms.value = perDb;
+  matrixDbClearance.value = perDbClearance;
   matrixDbValidity.value = perDbVal;
   void loadConnectionDatabases(connId, false);
 }
@@ -1186,7 +1512,7 @@ async function handleSaveMatrixGrants() {
   if (!subj || !connId) return;
 
   const saveNowSec = Math.floor(Date.now() / 1000);
-  const desiredRules: Array<{ allDatabases: boolean; databases: string[]; perms: PermSet; expiresAt: number | null }> = [];
+  const desiredRules: Array<{ allDatabases: boolean; databases: string[]; perms: PermSet; clearanceLevel: SensitivityLevel; expiresAt: number | null }> = [];
   if (hasAnyPerm(matrixWildcardPerms.value)) {
     const resolved = resolveRowValidityToUnixSec(matrixWildcardValidity.value, saveNowSec);
     if (!resolved.ok) {
@@ -1197,11 +1523,12 @@ async function handleSaveMatrixGrants() {
       allDatabases: true,
       databases: [],
       perms: { ...matrixWildcardPerms.value },
+      clearanceLevel: normalizeSensitivityLevel(matrixWildcardClearance.value),
       expiresAt: resolved.expiresAt,
     });
   }
 
-  const groupedByPermAndExpiry = new Map<string, { perms: PermSet; databases: string[]; expiresAt: number | null }>();
+  const groupedByPermAndExpiry = new Map<string, { perms: PermSet; clearanceLevel: SensitivityLevel; databases: string[]; expiresAt: number | null }>();
   for (const [dbName, perms] of Object.entries(matrixDbPerms.value)) {
     const trimmed = dbName.trim();
     if (!trimmed || trimmed === "*" || !hasAnyPerm(perms)) continue;
@@ -1211,7 +1538,8 @@ async function handleSaveMatrixGrants() {
       errorMsg.value = resolved.error;
       return;
     }
-    const bucketKey = `${permSignature(perms)}@${resolved.expiresAt ?? "perm"}`;
+    const rowClearance = normalizeSensitivityLevel(matrixDbClearance.value[dbName]);
+    const bucketKey = `${permSignature(perms)}@${rowClearance}@${resolved.expiresAt ?? "perm"}`;
     const bucket = groupedByPermAndExpiry.get(bucketKey);
     if (bucket) {
       if (!bucket.databases.some((d) => d.toLowerCase() === trimmed.toLowerCase())) {
@@ -1220,6 +1548,7 @@ async function handleSaveMatrixGrants() {
     } else {
       groupedByPermAndExpiry.set(bucketKey, {
         perms: { ...perms },
+        clearanceLevel: rowClearance,
         databases: [trimmed],
         expiresAt: resolved.expiresAt,
       });
@@ -1232,6 +1561,7 @@ async function handleSaveMatrixGrants() {
       allDatabases: false,
       databases: bucket.databases,
       perms: bucket.perms,
+      clearanceLevel: bucket.clearanceLevel,
       expiresAt: bucket.expiresAt,
     });
   }
@@ -1252,6 +1582,7 @@ async function handleSaveMatrixGrants() {
         allDatabases: rule.allDatabases,
         databases: rule.databases,
         perms: rule.perms,
+        clearanceLevel: rule.clearanceLevel,
         expiresAt: rule.expiresAt,
       });
     }
@@ -1286,6 +1617,7 @@ async function handleQuickExtendGrant(grant: ConnectionGrant, addSeconds: number
       allDatabases: grant.allDatabases,
       databases: grant.databases,
       perms: grant.perms,
+      clearanceLevel: grant.clearanceLevel ?? "L1",
       expiresAt: nextExpiresAt,
     });
     nowUnixSec.value = Math.floor(Date.now() / 1000);
@@ -1312,6 +1644,7 @@ async function handleSetGrantCustomExpiry(grant: ConnectionGrant, nextExpiresAt:
       allDatabases: grant.allDatabases,
       databases: grant.databases,
       perms: grant.perms,
+      clearanceLevel: grant.clearanceLevel ?? "L1",
       expiresAt: nextExpiresAt,
     });
     nowUnixSec.value = Math.floor(Date.now() / 1000);
@@ -1338,6 +1671,7 @@ async function handleConvertGrantPermanent(grant: ConnectionGrant) {
       allDatabases: grant.allDatabases,
       databases: grant.databases,
       perms: grant.perms,
+      clearanceLevel: grant.clearanceLevel ?? "L1",
       expiresAt: null,
     });
     nowUnixSec.value = Math.floor(Date.now() / 1000);
@@ -1636,6 +1970,12 @@ function onSelectAuditStatus(val: unknown) {
   void loadAuditPage(true);
 }
 
+function onSelectAuditMaskingMode(val: unknown) {
+  const next = String(val ?? "");
+  auditFilterMaskingMode.value = next === ALL_SELECT_VALUE ? "" : (next as "" | "plaintext" | "masked");
+  void loadAuditPage(true);
+}
+
 function buildAuditFilter(): AuditQueryFilter {
   return {
     username: canViewGlobalAudit.value && auditFilterUsername.value.trim() ? auditFilterUsername.value.trim() : undefined,
@@ -1645,6 +1985,7 @@ function buildAuditFilter(): AuditQueryFilter {
     operationPerm: auditFilterPerm.value || undefined,
     decision: auditFilterDecision.value || undefined,
     status: auditFilterStatus.value || undefined,
+    maskingMode: auditFilterMaskingMode.value || undefined,
     keyword: auditFilterKeyword.value.trim() || undefined,
     limit: auditLimit,
     offset: auditOffset.value,
@@ -1685,7 +2026,7 @@ async function loadAdminData() {
   loading.value = true;
   clearMessages();
   try {
-    const [loadedUsers, loadedGroups, loadedConns, loadedGrants, loadedSessions, loadedMcpTokens, loadedWebMcpStatus, loadedWatermark] = await Promise.all([
+    const [loadedUsers, loadedGroups, loadedConns, loadedGrants, loadedSessions, loadedMcpTokens, loadedWebMcpStatus, loadedWatermark, loadedMaskingPolicy, loadedMaskingRules] = await Promise.all([
       fetchTeamUsers(),
       fetchTeamGroups(),
       fetchConnectionsSummary(),
@@ -1694,6 +2035,8 @@ async function loadAdminData() {
       fetchAdminMcpTokens().catch(() => [] as TeamMcpTokenInfo[]),
       loadWebMcpHttpStatus().catch(() => null),
       fetchTeamWatermarkSettings().catch(() => null),
+      fetchTeamMaskingPolicy().catch(() => null),
+      fetchTeamMaskingRules().catch(() => [] as DataMaskingRule[]),
     ]);
     nowUnixSec.value = Math.floor(Date.now() / 1000);
     users.value = loadedUsers;
@@ -1702,6 +2045,13 @@ async function loadAdminData() {
     grants.value = loadedGrants;
     sessions.value = loadedSessions;
     adminMcpTokens.value = loadedMcpTokens;
+    maskingRules.value = loadedMaskingRules;
+    if (loadedMaskingPolicy) {
+      maskingPolicy.value = { ...loadedMaskingPolicy };
+      if (!isMaskingPolicyDirty.value) {
+        maskingPolicyDraft.value = { ...loadedMaskingPolicy };
+      }
+    }
     if (loadedWatermark) {
       watermarkDraft.value = { ...loadedWatermark };
       emit("watermark-changed", loadedWatermark);
@@ -1892,6 +2242,7 @@ function resetAuditFilters() {
   auditFilterPerm.value = "";
   auditFilterDecision.value = "";
   auditFilterStatus.value = "";
+  auditFilterMaskingMode.value = "";
   auditFilterKeyword.value = "";
   void loadAuditPage(true);
 }
@@ -2222,6 +2573,13 @@ async function executeConfirmedDangerAction() {
       await Promise.all([loadAdminData(), loadProfileGrants()]);
       hydrateMatrixDraft();
       notifySuccess(isZh.value ? `已清理 ${res.removedCount} 条已到期的历史授权记录` : `Cleaned up ${res.removedCount} expired grant records`);
+    } else if (action.kind === "delete-masking-rule") {
+      await deleteTeamMaskingRule(action.rule.id);
+      if (editingMaskingRuleId.value === action.rule.id) {
+        resetMaskingRuleDraft();
+      }
+      maskingRules.value = await fetchTeamMaskingRules();
+      notifySuccess(isZh.value ? `已删除脱敏规则「${action.rule.name}」` : `Deleted masking rule "${action.rule.name}"`);
     } else if (action.kind === "revoke-my-mcp-token") {
       await revokeMyMcpToken(action.token.id);
       if (newlyIssuedMcpToken.value?.token.id === action.token.id) {
@@ -2477,6 +2835,14 @@ async function handleChangeOwnPassword() {
                   <SelectItem value="cancelled" class="text-xs">Cancelled</SelectItem>
                 </SelectContent>
               </Select>
+              <Select :model-value="auditFilterMaskingMode || ALL_SELECT_VALUE" @update:model-value="onSelectAuditMaskingMode">
+                <SelectTrigger :class="`h-8 min-w-[132px] ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem :value="ALL_SELECT_VALUE" class="text-xs">{{ isZh ? "全部敏感访问" : "All Sensitivity" }}</SelectItem>
+                  <SelectItem value="plaintext" class="text-xs">{{ isZh ? "含敏感明文查看" : "Plaintext Sensitive" }}</SelectItem>
+                  <SelectItem value="masked" class="text-xs">{{ isZh ? "已动态脱敏保护" : "Dynamically Masked" }}</SelectItem>
+                </SelectContent>
+              </Select>
               <Input data-team-audit-search v-model="auditFilterKeyword" :placeholder="isZh ? '检索 SQL / 命令关键字...' : 'Search SQL / command...'" class="h-8 w-52 text-xs" @keydown.enter="loadAuditPage(true)" />
               <Button size="sm" class="h-8 text-xs" :disabled="loading" @click="loadAuditPage(true)">
                 <RefreshCw class="h-3.5 w-3.5 mr-1" :class="{ 'animate-spin': loading }" />
@@ -2543,7 +2909,18 @@ async function handleChangeOwnPassword() {
                           <Badge variant="secondary" class="rounded font-mono text-[11px] px-1.5 py-0">{{ ev.operationPerm }}</Badge>
                         </td>
                         <td class="px-2.5 py-2 whitespace-nowrap">
-                          <Badge variant="secondary" class="rounded font-medium text-[11px] px-1.5 py-0" :class="auditDecisionBadgeClass(ev)">{{ ev.decision === "denied" ? (isZh ? "拒绝" : "denied") : ev.status }}</Badge>
+                          <div class="inline-flex flex-wrap items-center gap-1">
+                            <Badge variant="secondary" class="rounded font-medium text-[11px] px-1.5 py-0" :class="auditDecisionBadgeClass(ev)">{{ ev.decision === "denied" ? (isZh ? "拒绝" : "denied") : ev.status }}</Badge>
+                            <Badge
+                              v-for="(mb, mbIdx) in parseAuditMaskingBadges(ev.maskingTag)"
+                              :key="`${ev.eventId}-mb-${mbIdx}`"
+                              variant="secondary"
+                              class="rounded px-1.5 py-0 text-[10px] font-medium"
+                              :class="mb.kind === 'plaintext' ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'"
+                            >
+                              {{ mb.label }}
+                            </Badge>
+                          </div>
                         </td>
                         <td class="px-2.5 py-2 max-w-[220px]">
                           <TruncatedTextTooltip :text="ev.statementText" class="block max-w-[220px] font-mono text-[11px]" />
@@ -2629,6 +3006,18 @@ async function handleChangeOwnPassword() {
                     <div>
                       <span class="text-muted-foreground">{{ isZh ? "返回行数：" : "Returned Rows: " }}</span>
                       <span class="font-mono">{{ selectedAuditEvent.returnedRows ?? "-" }}</span>
+                    </div>
+                    <div v-if="selectedAuditEvent.maskingTag" class="col-span-2 flex flex-wrap items-center gap-1.5 pt-0.5">
+                      <span class="text-muted-foreground">{{ isZh ? "敏感数据标记：" : "Data Masking: " }}</span>
+                      <Badge
+                        v-for="(mb, mbIdx) in parseAuditMaskingBadges(selectedAuditEvent.maskingTag)"
+                        :key="`detail-mb-${mbIdx}`"
+                        variant="secondary"
+                        class="rounded px-1.5 py-0.5 text-[11px] font-medium"
+                        :class="mb.kind === 'plaintext' ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'"
+                      >
+                        {{ mb.label }}
+                      </Badge>
                     </div>
                   </div>
                   <div v-if="selectedAuditEvent.denyReason" class="rounded border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">{{ isZh ? "拦截原因：" : "Denied Reason: " }}{{ selectedAuditEvent.denyReason }}</div>
@@ -3054,6 +3443,11 @@ async function handleChangeOwnPassword() {
                                 <div>{{ col.label }}</div>
                                 <div class="font-mono text-[10px] font-normal opacity-75">{{ col.code }}</div>
                               </th>
+                              <th class="px-2 py-2 text-center font-medium whitespace-nowrap">
+                                <LightTooltip :text="isZh ? '敏感字段访问等级：默认 L1 仅看动态脱敏值；临时排障可搭配右侧限时有效期授予 L2~L4 明文许可，到期秒级自动回落 L1' : 'Plaintext clearance for masked columns (L1 = masked only; L2~L4 = plaintext up to level)'">
+                                  <span class="underline decoration-dotted cursor-help">{{ isZh ? "明文许可" : "Clearance" }}</span>
+                                </LightTooltip>
+                              </th>
                               <th class="px-2.5 py-2 text-center font-medium whitespace-nowrap">{{ isZh ? "有效期" : "Validity" }}</th>
                               <th class="px-3 py-2 text-right font-medium whitespace-nowrap">{{ isZh ? "快捷预设" : "Presets" }}</th>
                             </tr>
@@ -3071,6 +3465,18 @@ async function handleChangeOwnPassword() {
                               </td>
                               <td v-for="col in matrixPermColumns" :key="`wc-${col.key}`" class="px-2 py-2.5 text-center">
                                 <Switch :model-value="matrixWildcardPerms[col.key]" size="sm" @update:model-value="(val) => setMatrixWildcardCell(col.key, Boolean(val))" />
+                              </td>
+                              <td class="px-2 py-2 text-center whitespace-nowrap">
+                                <Select v-if="hasAnyPerm(matrixWildcardPerms)" :model-value="matrixWildcardClearance" @update:model-value="(val) => setMatrixRowClearance('wildcard', val)">
+                                  <SelectTrigger size="sm" :class="`h-6 w-[106px] mx-auto px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
+                                    <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
+                                    <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
+                                    <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                                <span v-else class="text-muted-foreground/50">-</span>
                               </td>
                               <td class="px-2.5 py-2 text-center whitespace-nowrap">
                                 <TeamGrantDeadlinePicker
@@ -3110,13 +3516,13 @@ async function handleChangeOwnPassword() {
                             </tr>
 
                             <tr v-if="isMatrixDiscoveryLoading && visibleMatrixDatabases.length === 0">
-                              <td colspan="8" class="px-4 py-8 text-center text-muted-foreground">
+                              <td colspan="9" class="px-4 py-8 text-center text-muted-foreground">
                                 <Loader2 class="h-4 w-4 animate-spin inline mr-1.5" />
                                 <span>{{ isZh ? "正在从目标连接读取数据库列表..." : "Discovering databases from connection..." }}</span>
                               </td>
                             </tr>
                             <tr v-else-if="visibleMatrixDatabases.length === 0">
-                              <td colspan="8" class="px-4 py-8 text-center text-muted-foreground">
+                              <td colspan="9" class="px-4 py-8 text-center text-muted-foreground">
                                 {{ isZh ? "暂无具体数据库行，可开启上方「* 全部数据库」或在输入框手动添加库名" : "No specific databases listed. Toggle Wildcard (*) above or add a database name manually." }}
                               </td>
                             </tr>
@@ -3132,6 +3538,18 @@ async function handleChangeOwnPassword() {
                               </td>
                               <td v-for="col in matrixPermColumns" :key="`${dbName}-${col.key}`" class="px-2 py-2 text-center">
                                 <Switch :model-value="getMatrixDbCell(dbName, col.key)" size="sm" @update:model-value="(val) => setMatrixDbCell(dbName, col.key, Boolean(val))" />
+                              </td>
+                              <td class="px-2 py-2 text-center whitespace-nowrap">
+                                <Select v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])" :model-value="getMatrixDbClearance(dbName)" @update:model-value="(val) => setMatrixRowClearance(dbName, val)">
+                                  <SelectTrigger size="sm" :class="`h-6 w-[106px] mx-auto px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
+                                    <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
+                                    <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
+                                    <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                                <span v-else class="text-muted-foreground/50">-</span>
                               </td>
                               <td class="px-2.5 py-2 text-center whitespace-nowrap">
                                 <TeamGrantDeadlinePicker
@@ -3430,6 +3848,7 @@ async function handleChangeOwnPassword() {
                               <div>{{ col.label }}</div>
                               <div class="font-mono text-[10px] font-normal opacity-75">{{ col.code }}</div>
                             </th>
+                            <th class="px-2 py-2 text-center font-medium whitespace-nowrap">{{ isZh ? "明文许可" : "Clearance" }}</th>
                             <th class="px-2.5 py-2 text-center font-medium whitespace-nowrap">{{ isZh ? "有效期" : "Validity" }}</th>
                             <th class="px-3 py-2 text-right font-medium whitespace-nowrap">{{ isZh ? "快捷预设" : "Presets" }}</th>
                           </tr>
@@ -3439,6 +3858,18 @@ async function handleChangeOwnPassword() {
                             <td class="px-3 py-2.5 font-semibold">{{ isZh ? "* 全部数据库 (连接级通配)" : "* All Databases (Wildcard)" }}</td>
                             <td v-for="col in matrixPermColumns" :key="`gwc-${col.key}`" class="px-2 py-2.5 text-center">
                               <Switch :model-value="matrixWildcardPerms[col.key]" size="sm" @update:model-value="(val) => setMatrixWildcardCell(col.key, Boolean(val))" />
+                            </td>
+                            <td class="px-2 py-2 text-center whitespace-nowrap">
+                              <Select v-if="hasAnyPerm(matrixWildcardPerms)" :model-value="matrixWildcardClearance" @update:model-value="(val) => setMatrixRowClearance('wildcard', val)">
+                                <SelectTrigger size="sm" :class="`h-6 w-[106px] mx-auto px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                                <SelectContent>
+                                  <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
+                                  <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
+                                  <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
+                                  <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
+                                </SelectContent>
+                              </Select>
+                              <span v-else class="text-muted-foreground/50">-</span>
                             </td>
                             <td class="px-2.5 py-2 text-center whitespace-nowrap">
                               <TeamGrantDeadlinePicker
@@ -3478,13 +3909,13 @@ async function handleChangeOwnPassword() {
                           </tr>
 
                           <tr v-if="isMatrixDiscoveryLoading && visibleMatrixDatabases.length === 0">
-                            <td colspan="8" class="px-4 py-8 text-center text-muted-foreground">
+                            <td colspan="9" class="px-4 py-8 text-center text-muted-foreground">
                               <Loader2 class="h-4 w-4 animate-spin inline mr-1.5" />
                               <span>{{ isZh ? "正在从目标连接读取数据库列表..." : "Discovering databases from connection..." }}</span>
                             </td>
                           </tr>
                           <tr v-else-if="visibleMatrixDatabases.length === 0">
-                            <td colspan="8" class="px-4 py-8 text-center text-muted-foreground">
+                            <td colspan="9" class="px-4 py-8 text-center text-muted-foreground">
                               {{ isZh ? "暂无具体数据库行，可开启上方「* 全部数据库」或在输入框手动添加库名" : "No specific databases listed." }}
                             </td>
                           </tr>
@@ -3493,6 +3924,18 @@ async function handleChangeOwnPassword() {
                             <td class="px-3 py-2 font-mono font-medium">{{ dbName }}</td>
                             <td v-for="col in matrixPermColumns" :key="`grp-${dbName}-${col.key}`" class="px-2 py-2 text-center">
                               <Switch :model-value="getMatrixDbCell(dbName, col.key)" size="sm" @update:model-value="(val) => setMatrixDbCell(dbName, col.key, Boolean(val))" />
+                            </td>
+                            <td class="px-2 py-2 text-center whitespace-nowrap">
+                              <Select v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])" :model-value="getMatrixDbClearance(dbName)" @update:model-value="(val) => setMatrixRowClearance(dbName, val)">
+                                <SelectTrigger size="sm" :class="`h-6 w-[106px] mx-auto px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                                <SelectContent>
+                                  <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
+                                  <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
+                                  <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
+                                  <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
+                                </SelectContent>
+                              </Select>
+                              <span v-else class="text-muted-foreground/50">-</span>
                             </td>
                             <td class="px-2.5 py-2 text-center whitespace-nowrap">
                               <TeamGrantDeadlinePicker
@@ -3675,8 +4118,11 @@ async function handleChangeOwnPassword() {
                       <TruncatedTextTooltip v-else :text="g.databases.join(', ')" class="block max-w-[240px] font-mono" />
                     </td>
                     <td class="px-3.5 py-2.5">
-                      <div class="flex flex-wrap gap-1">
+                      <div class="flex flex-wrap items-center gap-1">
                         <Badge v-for="perm in permLabels(g.perms)" :key="perm" variant="secondary" class="rounded bg-primary/10 text-primary px-1.5 py-0 text-[11px] whitespace-nowrap">{{ perm }}</Badge>
+                        <Badge v-if="normalizeSensitivityLevel(g.clearanceLevel) !== 'L1'" variant="secondary" class="rounded px-1.5 py-0 text-[11px] font-medium whitespace-nowrap" :class="clearanceBadgeClass(g.clearanceLevel)">
+                          {{ clearanceShortLabel(g.clearanceLevel) }}
+                        </Badge>
                       </div>
                     </td>
                     <td class="px-3.5 py-2.5 whitespace-nowrap">
@@ -3759,8 +4205,286 @@ async function handleChangeOwnPassword() {
             </div>
           </div>
 
-          <!-- TAB 6: TEAM SECURITY & SCREEN WATERMARK (ADMIN ONLY) -->
-          <div v-else-if="activeTab === 'security' && isAdmin" class="flex-1 min-h-0 grid grid-cols-12 gap-4 overflow-auto">
+          <!-- TAB 6: TEAM SECURITY — DYNAMIC DATA MASKING & SCREEN WATERMARK (ADMIN ONLY) -->
+          <div v-else-if="activeTab === 'security' && isAdmin" class="flex-1 min-h-0 flex flex-col gap-3 overflow-hidden">
+            <!-- Clean 2-Pill Sub-View Switcher (Zero Top-Level Menu Bloat) -->
+            <div class="flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div class="inline-flex items-center gap-1 rounded-lg border bg-muted/30 p-1 text-xs">
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium cursor-pointer transition-colors"
+                  :class="securitySubView === 'masking' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'"
+                  @click="securitySubView = 'masking'"
+                >
+                  <EyeOff class="h-3.5 w-3.5 text-primary" />
+                  <span>{{ isZh ? "敏感字段动态脱敏" : "Dynamic Data Masking" }}</span>
+                  <Badge variant="secondary" class="rounded px-1.5 py-0 text-[10px]" :class="maskingPolicy.enabled ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-muted text-muted-foreground'">
+                    {{ maskingPolicy.enabled ? (isZh ? `${activeMaskingRulesCount} 条生效` : `${activeMaskingRulesCount} active`) : isZh ? "已暂停" : "Off" }}
+                  </Badge>
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium cursor-pointer transition-colors"
+                  :class="securitySubView === 'watermark' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'"
+                  @click="securitySubView = 'watermark'"
+                >
+                  <Eye class="h-3.5 w-3.5 text-primary" />
+                  <span>{{ isZh ? "防截屏溯源明水印" : "Anti-Screenshot Watermark" }}</span>
+                  <Badge variant="secondary" class="rounded px-1.5 py-0 text-[10px]" :class="watermarkDraft.enabled ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-muted text-muted-foreground'">
+                    {{ watermarkDraft.enabled ? (isZh ? "已开启" : "On") : isZh ? "已关闭" : "Off" }}
+                  </Badge>
+                </button>
+              </div>
+              <span v-if="securitySubView === 'masking'" class="text-xs text-muted-foreground hidden xl:inline">
+                {{ isZh ? "在结果集出口自动掩码敏感列（无需改写 SQL），自动覆盖查询、流式导出、MCP / AI 与表格只读保护" : "Post-query result masking across SQL, exports, MCP/AI, and read-only grid protection" }}
+              </span>
+            </div>
+
+            <!-- SUB-VIEW 1: DYNAMIC DATA MASKING -->
+            <div v-if="securitySubView === 'masking'" class="flex-1 min-h-0 flex flex-col gap-3 overflow-y-auto">
+              <!-- Section 1: Compact Global Masking Policy Strip -->
+              <div class="rounded-lg border bg-muted/10 p-3 space-y-2.5 shrink-0">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex items-center gap-2.5">
+                    <Switch id="team-masking-master-enabled" v-model="maskingPolicyDraft.enabled" />
+                    <Label for="team-masking-master-enabled" class="text-xs font-semibold cursor-pointer">
+                      {{ isZh ? "启用团队敏感字段动态脱敏引擎" : "Enable Dynamic Data Masking Engine" }}
+                    </Label>
+                    <span class="text-[11px] text-muted-foreground hidden md:inline">
+                      {{ isZh ? "（成员默认按 L1 仅看脱敏值；可在「用户/用户组权限矩阵 → 明文许可」按库授予限时 L2~L4 明文权限）" : "(Members default to L1 masked view; grant JIT L2~L4 plaintext clearance in Users/Groups matrix)" }}
+                    </span>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <Badge v-if="isMaskingPolicyDirty" variant="secondary" class="rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 px-2 py-0.5 text-[11px]">
+                      {{ isZh ? "策略待保存" : "Unsaved" }}
+                    </Badge>
+                    <Button size="sm" class="h-7 px-3 text-xs" :variant="isMaskingPolicyDirty ? 'default' : 'outline'" :disabled="maskingPolicySaving || !isMaskingPolicyDirty" @click="handleSaveMaskingPolicy">
+                      <Loader2 v-if="maskingPolicySaving" class="h-3 w-3 animate-spin mr-1" />
+                      {{ isZh ? "保存全局策略" : "Save Policy" }}
+                    </Button>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2 text-xs" :class="{ 'opacity-55 pointer-events-none': !maskingPolicyDraft.enabled }">
+                  <div class="flex items-center justify-between gap-2 rounded-md border bg-background px-2.5 py-1.5">
+                    <LightTooltip :text="isZh ? '开启后，无论用户本人拥有多高明文许可，通过 /mcp 或内置 AI 助手发起的查询一律强制按 L1 脱敏，防止敏感明文外发大模型' : 'Cap /mcp and AI Agent tool queries at L1 masked-only so plaintext PII never reaches external LLMs'">
+                      <Label for="team-masking-mcp-ai" class="text-xs font-normal cursor-pointer underline decoration-dotted">{{ isZh ? "MCP / AI 通道强制脱敏" : "Force Mask on MCP & AI" }}</Label>
+                    </LightTooltip>
+                    <Switch id="team-masking-mcp-ai" v-model="maskingPolicyDraft.enforceOnMcpAndAi" size="sm" />
+                  </div>
+
+                  <div class="flex items-center justify-between gap-2 rounded-md border bg-background px-2.5 py-1.5">
+                    <LightTooltip :text="isZh ? '默认关闭（管理员直看明文）；开启职责分离后，管理员也受脱敏规则约束，需在权限矩阵显式授予明文许可' : 'Separation of Duties: when enabled, administrators also receive masked values unless granted explicit clearance'">
+                      <Label for="team-masking-admins" class="text-xs font-normal cursor-pointer underline decoration-dotted">{{ isZh ? "管理员同样受脱敏约束" : "Apply Masking to Admins" }}</Label>
+                    </LightTooltip>
+                    <Switch id="team-masking-admins" v-model="maskingPolicyDraft.applyToAdmins" size="sm" />
+                  </div>
+
+                  <div class="flex items-center justify-between gap-2 rounded-md border bg-background px-2.5 py-1.5">
+                    <LightTooltip :text="isZh ? '拦截低许可成员在 WHERE / HAVING / JOIN / ORDER BY 中对敏感列做值比对或正则枚举探测（仍允许 IS NULL / IS NOT NULL）' : 'Block WHERE/JOIN/ORDER BY value comparisons on sensitive columns above user clearance to prevent blind inference'">
+                      <Label for="team-masking-block-where" class="text-xs font-normal cursor-pointer underline decoration-dotted">{{ isZh ? "敏感列条件防盲注探测" : "Block Sensitive WHERE" }}</Label>
+                    </LightTooltip>
+                    <Switch id="team-masking-block-where" v-model="maskingPolicyDraft.blockWhereOnSensitive" size="sm" />
+                  </div>
+
+                  <div class="flex items-center justify-between gap-2 rounded-md border bg-background px-2.5 py-1">
+                    <LightTooltip :text="isZh ? '当复杂 SQL（如多层 UNION / 标量子查询）涉及敏感表且无法静态追踪单列来源时的兜底策略' : 'Fallback behavior when complex SQL (e.g. UNION / opaque subquery) touches sensitive tables'">
+                      <span class="text-xs text-muted-foreground underline decoration-dotted cursor-help shrink-0">{{ isZh ? "未解析复杂SQL：" : "Complex SQL:" }}</span>
+                    </LightTooltip>
+                    <Select :model-value="maskingPolicyDraft.unresolvedQueryMode" @update:model-value="(val) => (maskingPolicyDraft.unresolvedQueryMode = String(val) as UnresolvedQueryMode)">
+                      <SelectTrigger size="sm" :class="`h-6 w-[132px] px-2 text-[11px] border-0 shadow-none ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="reject" class="text-xs">{{ isZh ? "严格拦截 (推荐)" : "Reject (Strict)" }}</SelectItem>
+                        <SelectItem value="mask_all" class="text-xs">{{ isZh ? "降级全列遮蔽" : "Mask All Columns" }}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Section 2: Quick Preset Chips + Clean 1-Card Rule Builder -->
+              <div class="rounded-lg border bg-background p-3 space-y-2.5 shrink-0">
+                <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="font-semibold mr-1">{{ editingMaskingRuleId ? (isZh ? "编辑脱敏规则" : "Edit Masking Rule") : isZh ? "快速添加脱敏规则" : "Quick Add Masking Rule" }}</span>
+                    <span class="text-muted-foreground">{{ isZh ? "一键填入常用模板：" : "Templates:" }}</span>
+                    <button
+                      v-for="preset in MASKING_QUICK_PRESETS"
+                      :key="preset.id"
+                      type="button"
+                      class="rounded-md border bg-muted/25 px-2 py-0.5 text-[11px] hover:bg-muted hover:text-foreground cursor-pointer transition-colors"
+                      @click="applyMaskingQuickPreset(preset)"
+                    >
+                      {{ isZh ? preset.labelZh : preset.labelEn }}
+                    </button>
+                  </div>
+                  <span class="text-[11px] text-muted-foreground font-mono">
+                    {{ isZh ? `实时效果示例：${maskingAlgorithmPreview(ruleDraftAlgorithm)}` : `Preview: ${maskingAlgorithmPreview(ruleDraftAlgorithm)}` }}
+                  </span>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-12 gap-2 items-end text-xs">
+                  <div class="md:col-span-3 space-y-1">
+                    <Label class="text-[11px] text-muted-foreground">{{ isZh ? "生效连接" : "Connection Scope" }}</Label>
+                    <Select :model-value="ruleDraftConnectionId" @update:model-value="onSelectRuleDraftConnection">
+                      <SelectTrigger :class="`h-8 w-full ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="*" class="text-xs font-medium">{{ isZh ? "* 全部连接 (全局通用)" : "* All Connections (Global)" }}</SelectItem>
+                        <SelectItem v-for="conn in connections" :key="`mr-conn-${conn.id}`" :value="conn.id" class="text-xs">
+                          {{ conn.name }} ({{ engineLabel(conn.dbType) }})
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div class="md:col-span-2 space-y-1">
+                    <Label class="text-[11px] text-muted-foreground">{{ isZh ? "库名 (* 为全部库)" : "Database (* = all)" }}</Label>
+                    <Input v-model="ruleDraftDatabasePattern" list="team-masking-discovered-dbs" class="h-8 text-xs font-mono" :placeholder="isZh ? '* 或库名' : '* or db'" />
+                    <datalist v-if="ruleDraftDiscoveredDbs.length > 0" id="team-masking-discovered-dbs">
+                      <option value="*" />
+                      <option v-for="db in ruleDraftDiscoveredDbs" :key="`dl-${db}`" :value="db" />
+                    </datalist>
+                  </div>
+
+                  <div class="md:col-span-2 space-y-1">
+                    <Label class="text-[11px] text-muted-foreground">{{ isZh ? "表/集合 (* 为全部表)" : "Table (* = all)" }}</Label>
+                    <Input v-model="ruleDraftTablePattern" class="h-8 text-xs font-mono" :placeholder="isZh ? '* 或 users' : '* or users'" />
+                  </div>
+
+                  <div class="md:col-span-5 space-y-1">
+                    <Label class="text-[11px] text-muted-foreground">{{ isZh ? "敏感字段名 (逗号分隔，支持 * 通配，如 phone, *_mobile)" : "Sensitive Column Names (comma-separated, * wildcard)" }}</Label>
+                    <Input v-model="ruleDraftColumnsInput" class="h-8 text-xs font-mono" :placeholder="isZh ? 'phone, mobile, user_phone' : 'phone, mobile, email'" @keydown.enter.prevent="handleSubmitMaskingRule" />
+                  </div>
+
+                  <div class="md:col-span-3 space-y-1">
+                    <Label class="text-[11px] text-muted-foreground">{{ isZh ? "规则名称 (可选)" : "Rule Name (optional)" }}</Label>
+                    <Input v-model="ruleDraftName" class="h-8 text-xs" :placeholder="isZh ? '如：手机号脱敏' : 'e.g. Phone Masking'" @keydown.enter.prevent="handleSubmitMaskingRule" />
+                  </div>
+
+                  <div class="md:col-span-3 space-y-1">
+                    <Label class="text-[11px] text-muted-foreground">{{ isZh ? "敏感分级 (决定谁能看明文)" : "Sensitivity Level" }}</Label>
+                    <Select :model-value="ruleDraftLevel" @update:model-value="(val) => (ruleDraftLevel = String(val) as SensitivityLevel)">
+                      <SelectTrigger :class="`h-8 w-full ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部 (需 L2+ 明文许可)" : "L2 Internal (needs L2+)" }}</SelectItem>
+                        <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感 (需 L3+ 明文许可)" : "L3 Sensitive (needs L3+)" }}</SelectItem>
+                        <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密 (仅 L4 明文许可)" : "L4 Secret (needs L4)" }}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div class="md:col-span-3 space-y-1">
+                    <Label class="text-[11px] text-muted-foreground">{{ isZh ? "脱敏展示方式" : "Masking Algorithm" }}</Label>
+                    <Select :model-value="ruleDraftAlgorithm" @update:model-value="(val) => (ruleDraftAlgorithm = String(val) as MaskingAlgorithm)">
+                      <SelectTrigger :class="`h-8 w-full ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="partial" class="text-xs">{{ isZh ? "部分掩码 (138****5678)" : "Partial Mask (138****5678)" }}</SelectItem>
+                        <SelectItem value="redact" class="text-xs">{{ isZh ? "完全隐藏 ([REDACTED])" : "Full Redact ([REDACTED])" }}</SelectItem>
+                        <SelectItem value="hmac" class="text-xs">{{ isZh ? "关联哈希 (同值同码可核对)" : "HMAC Pseudonym (Deterministic)" }}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div class="md:col-span-3 flex items-center justify-end gap-1.5">
+                    <Button v-if="editingMaskingRuleId" size="sm" variant="ghost" class="h-8 px-2.5 text-xs" :disabled="maskingRuleSaving" @click="resetMaskingRuleDraft">
+                      {{ isZh ? "取消" : "Cancel" }}
+                    </Button>
+                    <Button size="sm" class="h-8 px-3.5 text-xs flex-1 md:flex-none" :disabled="maskingRuleSaving || !ruleDraftColumnsInput.trim()" @click="handleSubmitMaskingRule">
+                      <Loader2 v-if="maskingRuleSaving" class="h-3.5 w-3.5 animate-spin mr-1" />
+                      <Plus v-else-if="!editingMaskingRuleId" class="h-3.5 w-3.5 mr-1" />
+                      {{ editingMaskingRuleId ? (isZh ? "保存规则修改" : "Update Rule") : isZh ? "添加脱敏规则" : "Add Rule" }}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Section 3: Configured Masking Rules Table -->
+              <div class="flex-1 min-h-[200px] rounded-lg border bg-background flex flex-col overflow-hidden">
+                <div class="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/20 px-3 py-2 text-xs shrink-0">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="font-semibold">{{ isZh ? "已配置脱敏规则清单" : "Configured Masking Rules" }}</span>
+                    <Select :model-value="maskingFilterConnectionId || ALL_SELECT_VALUE" @update:model-value="(val) => (maskingFilterConnectionId = String(val) === ALL_SELECT_VALUE ? '' : String(val))">
+                      <SelectTrigger size="sm" :class="`h-7 min-w-[148px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem :value="ALL_SELECT_VALUE" class="text-xs">{{ isZh ? "全部生效范围" : "All Scopes" }}</SelectItem>
+                        <SelectItem value="*" class="text-xs">{{ isZh ? "* 全局通用规则" : "* Global Rules" }}</SelectItem>
+                        <SelectItem v-for="conn in connections" :key="`flt-mr-${conn.id}`" :value="conn.id" class="text-xs">
+                          {{ conn.name }}
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <Input v-model="maskingFilterKeyword" class="h-7 w-48 text-xs bg-background" :placeholder="isZh ? '搜索规则名 / 表名 / 字段...' : 'Filter rule / table / column...'" />
+                  </div>
+                  <span class="text-muted-foreground">{{ isZh ? `共 ${filteredMaskingRules.length} 条规则（精确连接/库/表优先于 * 通配，同范围取最高敏感等级）` : `${filteredMaskingRules.length} rule(s)` }}</span>
+                </div>
+
+                <div class="flex-1 overflow-auto">
+                  <table class="w-full min-w-[760px] text-xs">
+                    <thead class="sticky top-0 z-10 bg-muted/85 backdrop-blur border-b text-left text-muted-foreground">
+                      <tr>
+                        <th class="px-3 py-2 font-medium whitespace-nowrap w-16">{{ isZh ? "启用" : "Active" }}</th>
+                        <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "规则名称" : "Rule Name" }}</th>
+                        <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "生效范围 (连接 / 库 / 表)" : "Scope (Conn / DB / Table)" }}</th>
+                        <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "匹配敏感字段" : "Column Patterns" }}</th>
+                        <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "敏感分级" : "Level" }}</th>
+                        <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "脱敏方式" : "Algorithm" }}</th>
+                        <th class="px-3 py-2 font-medium text-right whitespace-nowrap">{{ isZh ? "操作" : "Actions" }}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-if="filteredMaskingRules.length === 0">
+                        <td colspan="7" class="px-4 py-10 text-center text-muted-foreground">
+                          {{ isZh ? "暂无脱敏规则。点击上方「手机号 / 身份证 / 邮箱 / 密钥」模板可一键创建全局或指定连接的动态脱敏规则。" : "No masking rules configured yet. Click any template chip above to create your first rule." }}
+                        </td>
+                      </tr>
+                      <tr v-for="rule in filteredMaskingRules" :key="rule.id" class="border-b last:border-b-0 hover:bg-muted/35" :class="{ 'opacity-60': !rule.enabled, 'bg-primary/5': editingMaskingRuleId === rule.id }">
+                        <td class="px-3 py-2 whitespace-nowrap">
+                          <Switch :model-value="rule.enabled" size="sm" @update:model-value="(val) => handleToggleMaskingRuleEnabled(rule, Boolean(val))" />
+                        </td>
+                        <td class="px-3 py-2 font-medium whitespace-nowrap">{{ rule.name }}</td>
+                        <td class="px-3 py-2 whitespace-nowrap">
+                          <div class="inline-flex items-center gap-1 font-mono text-[11px]">
+                            <Badge v-if="rule.connectionId === '*'" variant="outline" class="rounded px-1.5 py-0 text-[10px] font-sans">{{ isZh ? "* 全部连接" : "* Global" }}</Badge>
+                            <span v-else class="font-sans font-medium">{{ connectionLabel(rule.connectionId) }}</span>
+                            <span class="text-muted-foreground">/</span>
+                            <span>{{ rule.databasePattern }}</span>
+                            <span class="text-muted-foreground">/</span>
+                            <span>{{ rule.tablePattern }}</span>
+                          </div>
+                        </td>
+                        <td class="px-3 py-2 max-w-[260px]">
+                          <div class="flex flex-wrap gap-1">
+                            <code v-for="pat in rule.columnPatterns" :key="`${rule.id}-${pat}`" class="rounded border bg-muted/40 px-1.5 py-0.5 font-mono text-[11px]">{{ pat }}</code>
+                          </div>
+                        </td>
+                        <td class="px-3 py-2 whitespace-nowrap">
+                          <Badge variant="outline" class="rounded px-1.5 py-0 text-[11px] font-semibold" :class="sensitivityLevelBadgeClass(rule.sensitivityLevel)">
+                            {{ sensitivityLevelLabel(rule.sensitivityLevel) }}
+                          </Badge>
+                        </td>
+                        <td class="px-3 py-2 whitespace-nowrap">
+                          <span class="font-medium">{{ maskingAlgorithmLabel(rule.algorithm) }}</span>
+                          <code class="ml-1.5 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">{{ maskingAlgorithmPreview(rule.algorithm) }}</code>
+                        </td>
+                        <td class="px-3 py-2 text-right whitespace-nowrap space-x-1">
+                          <Button size="sm" variant="ghost" class="h-7 px-2 text-xs" @click="startEditMaskingRule(rule)">
+                            <Pencil class="h-3 w-3 mr-1" />
+                            {{ isZh ? "编辑" : "Edit" }}
+                          </Button>
+                          <Button size="sm" variant="ghost" class="h-7 px-2 text-xs text-destructive hover:text-destructive" @click="requestDeleteMaskingRule(rule)">
+                            <Trash2 class="h-3 w-3 mr-1" />
+                            {{ isZh ? "删除" : "Delete" }}
+                          </Button>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <!-- SUB-VIEW 2: SCREEN WATERMARK -->
+            <div v-else class="flex-1 min-h-0 grid grid-cols-12 gap-4 overflow-auto">
             <div class="col-span-12 lg:col-span-6 border rounded-lg p-4 space-y-4 bg-muted/10">
               <div class="flex items-start justify-between gap-3 border-b pb-3">
                 <div class="space-y-1">
@@ -3877,6 +4601,7 @@ async function handleChangeOwnPassword() {
                 </table>
                 <TeamScreenWatermark preview-only :user="currentUser" :client-ip="clientIp || '10.24.8.15'" :settings="watermarkDraft" />
               </div>
+            </div>
             </div>
           </div>
 
@@ -4008,6 +4733,9 @@ async function handleChangeOwnPassword() {
                               >
                                 <span>{{ act.label }}</span>
                                 <span class="ml-1 font-mono text-[10px] opacity-75">{{ act.code }}</span>
+                              </Badge>
+                              <Badge variant="secondary" class="rounded px-2 py-0.5 text-[11px] font-medium whitespace-nowrap" :class="clearanceBadgeClass(scope.clearanceLevel)">
+                                {{ clearanceShortLabel(scope.clearanceLevel) }}
                               </Badge>
                             </div>
                           </td>

@@ -9,8 +9,9 @@ use axum::Json;
 use dbx_core::team::{
     canonical_team_db_type, current_principal, AuditCategory, AuditChainVerifyResult, AuditDecision,
     AuditFacetsResponse, AuditQueryFilter, AuditQueryPage, AuditStatus, ConnectionGrant, CreateTeamUserInput,
-    EffectiveConnectionAccess, IssuedTeamMcpToken, SaveConnectionGrantInput, SaveTeamGroupInput, TeamGroup,
-    TeamMcpMode, TeamMcpTokenInfo, TeamRole, TeamSessionInfo, TeamUser, TeamWatermarkSettings, UpdateTeamUserInput,
+    DataMaskingRule, EffectiveConnectionAccess, IssuedTeamMcpToken, SaveConnectionGrantInput, SaveDataMaskingRuleInput,
+    SaveTeamGroupInput, TeamGroup, TeamMaskingPolicy, TeamMcpMode, TeamMcpTokenInfo, TeamRole, TeamSessionInfo,
+    TeamUser, TeamWatermarkSettings, UpdateTeamUserInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -454,7 +455,7 @@ pub async fn upsert_grant(
             AuditCategory::Management,
             "IAM:UPSERT_GRANT",
             &format!(
-                "Granted connection='{}' dbs='{}' to {}:{} (query={}, dml={}, ddl={}, export={}, admin={}, {})",
+                "Granted connection='{}' dbs='{}' to {}:{} (query={}, dml={}, ddl={}, export={}, admin={}, clearance={}, {})",
                 grant.connection_id,
                 scope_desc,
                 grant.subject_type.as_str(),
@@ -464,6 +465,7 @@ pub async fn upsert_grant(
                 grant.perms.can_ddl,
                 grant.perms.can_export,
                 grant.perms.can_admin,
+                grant.clearance_level.as_str(),
                 expiry_desc
             ),
             AuditDecision::Allowed,
@@ -542,6 +544,141 @@ pub async fn delete_grant(
             AuditCategory::Management,
             "IAM:DELETE_GRANT",
             &format!("Revoked grant_id='{grant_id}' (removed={removed})"),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(serde_json::json!({ "ok": true, "removed": removed })))
+}
+
+#[derive(Deserialize)]
+pub struct ListMaskingRulesQuery {
+    #[serde(default, alias = "connectionId")]
+    pub connection_id: Option<String>,
+}
+
+async fn notify_cluster_masking_sync(team: &dbx_core::team::TeamRuntime) {
+    if let Some(ref cluster) = team.cluster {
+        if let Err(err) = cluster.publish_event("masking_sync", &serde_json::json!({})).await {
+            log::warn!("[team-cluster] Failed to publish masking_sync event: {err}");
+        }
+    }
+}
+
+pub async fn get_masking_policy(State(state): State<Arc<WebState>>) -> Result<Json<TeamMaskingPolicy>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    if !actor.role.is_admin() {
+        return Err(AppError::forbidden("Administrator role required"));
+    }
+    let policy = team.iam.get_masking_policy().map_err(AppError::internal)?;
+    Ok(Json(policy))
+}
+
+pub async fn update_masking_policy(
+    State(state): State<Arc<WebState>>,
+    Json(input): Json<TeamMaskingPolicy>,
+) -> Result<Json<TeamMaskingPolicy>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    if !actor.role.is_admin() {
+        return Err(AppError::forbidden("Administrator role required"));
+    }
+    let saved = team.iam.save_masking_policy(&input).map_err(AppError::bad_request)?;
+    team.reload_masking_engine().map_err(AppError::internal)?;
+    notify_cluster_masking_sync(team).await;
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Management,
+            "IAM:UPDATE_MASKING_POLICY",
+            &format!(
+                "Updated dynamic data masking policy (enabled={}, enforce_on_mcp_and_ai={}, apply_to_admins={}, block_where_on_sensitive={}, unresolved_query_mode={})",
+                saved.enabled,
+                saved.enforce_on_mcp_and_ai,
+                saved.apply_to_admins,
+                saved.block_where_on_sensitive,
+                saved.unresolved_query_mode.as_str()
+            ),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(saved))
+}
+
+pub async fn list_masking_rules(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<ListMaskingRulesQuery>,
+) -> Result<Json<Vec<DataMaskingRule>>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    if !actor.role.is_admin() {
+        return Err(AppError::forbidden("Administrator role required"));
+    }
+    let filter_conn = query.connection_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let rules = team.iam.list_masking_rules(filter_conn).map_err(AppError::internal)?;
+    Ok(Json(rules))
+}
+
+pub async fn upsert_masking_rule(
+    State(state): State<Arc<WebState>>,
+    Json(input): Json<SaveDataMaskingRuleInput>,
+) -> Result<Json<DataMaskingRule>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    if !actor.role.is_admin() {
+        return Err(AppError::forbidden("Administrator role required"));
+    }
+    let rule = team.iam.upsert_masking_rule(input, &actor.username).map_err(AppError::bad_request)?;
+    team.reload_masking_engine().map_err(AppError::internal)?;
+    notify_cluster_masking_sync(team).await;
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Management,
+            "IAM:UPSERT_MASKING_RULE",
+            &format!(
+                "Saved masking rule id='{}' name='{}' scope='{}:{}.{}.{}' cols=[{}] level={} algo={} enabled={}",
+                rule.id,
+                rule.name,
+                rule.connection_id,
+                rule.database_pattern,
+                rule.schema_pattern,
+                rule.table_pattern,
+                rule.column_patterns.join(","),
+                rule.sensitivity_level.as_str(),
+                rule.algorithm.as_str(),
+                rule.enabled
+            ),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(rule))
+}
+
+pub async fn delete_masking_rule(
+    State(state): State<Arc<WebState>>,
+    Path(rule_id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    if !actor.role.is_admin() {
+        return Err(AppError::forbidden("Administrator role required"));
+    }
+    let removed = team.iam.delete_masking_rule(&rule_id).map_err(AppError::internal)?;
+    team.reload_masking_engine().map_err(AppError::internal)?;
+    notify_cluster_masking_sync(team).await;
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Management,
+            "IAM:DELETE_MASKING_RULE",
+            &format!("Deleted masking rule id='{rule_id}' (removed={removed})"),
             AuditDecision::Allowed,
             AuditStatus::Ok,
             None,

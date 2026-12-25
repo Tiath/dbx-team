@@ -839,6 +839,27 @@ pub async fn find_documents_core_with_total(
         }
     }
     .await;
+    let mut res = res;
+    match &mut res {
+        Ok(doc_res) => {
+            crate::team::team_mask_document_query_result(
+                state,
+                connection_id,
+                auth_db.as_deref().unwrap_or(database),
+                Some(collection),
+                doc_res,
+                ticket.as_ref(),
+            );
+        }
+        Err(err) => {
+            *err = crate::team::team_sanitize_error_string(
+                state,
+                connection_id,
+                auth_db.as_deref().unwrap_or(database),
+                err,
+            );
+        }
+    }
     crate::team::team_finish_result(state, ticket, &res, false, |r| (None, Some(r.documents.len() as u64)));
     res
 }

@@ -268,6 +268,14 @@ pub async fn mongo_rename_collection_core(
     )
     .await?;
     let res = async {
+        crate::team::team_check_table_or_collection_laundering(
+            state,
+            connection_id,
+            database,
+            None,
+            collection,
+            "renameCollection",
+        )?;
         ensure_document_pool(state, connection_id).await?;
         let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
         match &pool {
@@ -315,6 +323,14 @@ pub async fn mongo_clone_collection_core(
     )
     .await?;
     let res = async {
+        crate::team::team_check_table_or_collection_laundering(
+            state,
+            connection_id,
+            database,
+            None,
+            source_collection,
+            "cloneCollection",
+        )?;
         mongo_driver::validate_clone_collection_names(database, source_collection, target_collection)?;
         ensure_document_pool(state, connection_id).await?;
         let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
@@ -396,12 +412,15 @@ pub async fn mongo_run_command_core(
     command_json: &str,
 ) -> Result<MongoDocumentResult, String> {
     let ticket = crate::team::team_begin_mongo_run_command(state, connection_id, database, command_json).await?;
-    let res = async {
+    let mut res = async {
         ensure_document_pool(state, connection_id).await?;
         let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
         mongo_run_command_with_existing_pool(&pool, database, command_json).await
     }
     .await;
+    if let Ok(ref mut doc_res) = res {
+        crate::team::team_mask_document_query_result(state, connection_id, database, None, doc_res, ticket.as_ref());
+    }
     crate::team::team_finish_result(state, ticket, &res, false, |r| (None, Some(r.documents.len() as u64)));
     res
 }
@@ -577,6 +596,17 @@ async fn mongo_find_documents_without_total_core(
         Ok(result)
     }
     .await;
+    let mut res = res;
+    if let Ok(ref mut doc_res) = res {
+        crate::team::team_mask_document_query_result(
+            state,
+            connection_id,
+            database,
+            Some(collection),
+            doc_res,
+            ticket.as_ref(),
+        );
+    }
     crate::team::team_finish_result(state, ticket, &res, false, |r| (None, Some(r.documents.len() as u64)));
     res
 }
@@ -628,6 +658,17 @@ pub async fn mongo_find_one_core(
         Ok(result)
     }
     .await;
+    let mut res = res;
+    if let Ok(ref mut doc_res) = res {
+        crate::team::team_mask_document_query_result(
+            state,
+            connection_id,
+            database,
+            Some(collection),
+            doc_res,
+            ticket.as_ref(),
+        );
+    }
     crate::team::team_finish_result(state, ticket, &res, false, |r| (None, Some(r.documents.len() as u64)));
     res
 }
@@ -817,6 +858,17 @@ pub async fn mongo_find_documents_extended_json_core(
         Ok(result)
     }
     .await;
+    let mut res = res;
+    if let Ok(ref mut doc_res) = res {
+        crate::team::team_mask_document_query_result(
+            state,
+            connection_id,
+            database,
+            Some(collection),
+            doc_res,
+            ticket.as_ref(),
+        );
+    }
     crate::team::team_finish_result(state, ticket, &res, false, |r| (None, Some(r.documents.len() as u64)));
     res
 }
@@ -844,7 +896,18 @@ pub async fn mongo_aggregate_documents_core(
 ) -> Result<MongoDocumentResult, String> {
     let ticket =
         crate::team::team_begin_mongo_aggregate(state, connection_id, database, collection, pipeline_json).await?;
-    let res = async {
+    let mut res = async {
+        let classified = crate::team::classify_mongo_aggregate(pipeline_json);
+        if classified.perm != crate::team::OperationPerm::Query {
+            crate::team::team_check_table_or_collection_laundering(
+                state,
+                connection_id,
+                database,
+                None,
+                collection,
+                "aggregate $out/$merge",
+            )?;
+        }
         ensure_document_pool(state, connection_id).await?;
         let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
         let result = match &pool {
@@ -879,6 +942,16 @@ pub async fn mongo_aggregate_documents_core(
         Ok(result)
     }
     .await;
+    if let Ok(ref mut doc_res) = res {
+        crate::team::team_mask_document_query_result(
+            state,
+            connection_id,
+            database,
+            Some(collection),
+            doc_res,
+            ticket.as_ref(),
+        );
+    }
     crate::team::team_finish_result(state, ticket, &res, false, |r| (None, Some(r.documents.len() as u64)));
     res
 }
@@ -920,6 +993,18 @@ pub async fn mongo_distinct_core(
         Ok(result)
     }
     .await;
+    let mut res = res;
+    if let Ok(ref mut doc_res) = res {
+        crate::team::team_mask_mongo_distinct_result(
+            state,
+            connection_id,
+            database,
+            collection,
+            field,
+            doc_res,
+            ticket.as_ref(),
+        );
+    }
     crate::team::team_finish_result(state, ticket, &res, false, |r| (None, Some(r.documents.len() as u64)));
     res
 }
@@ -1571,6 +1656,17 @@ pub async fn mongo_find_one_and_update_core(
         }
     }
     .await;
+    let mut res = res;
+    if let Ok(ref mut doc_res) = res {
+        crate::team::team_mask_document_query_result(
+            state,
+            connection_id,
+            database,
+            Some(collection),
+            doc_res,
+            ticket.as_ref(),
+        );
+    }
     crate::team::team_finish_result(state, ticket, &res, false, |r| (Some(1), Some(r.documents.len() as u64)));
     res
 }
@@ -1623,6 +1719,17 @@ pub async fn mongo_find_one_and_replace_core(
         }
     }
     .await;
+    let mut res = res;
+    if let Ok(ref mut doc_res) = res {
+        crate::team::team_mask_document_query_result(
+            state,
+            connection_id,
+            database,
+            Some(collection),
+            doc_res,
+            ticket.as_ref(),
+        );
+    }
     crate::team::team_finish_result(state, ticket, &res, false, |r| (Some(1), Some(r.documents.len() as u64)));
     res
 }
@@ -1661,6 +1768,17 @@ pub async fn mongo_find_one_and_delete_core(
         }
     }
     .await;
+    let mut res = res;
+    if let Ok(ref mut doc_res) = res {
+        crate::team::team_mask_document_query_result(
+            state,
+            connection_id,
+            database,
+            Some(collection),
+            doc_res,
+            ticket.as_ref(),
+        );
+    }
     crate::team::team_finish_result(state, ticket, &res, false, |r| (Some(1), Some(r.documents.len() as u64)));
     res
 }

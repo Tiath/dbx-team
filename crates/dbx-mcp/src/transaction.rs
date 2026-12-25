@@ -153,17 +153,48 @@ impl TransactionIo for MysqlTransactionIo {
         )
         .await;
         match execution {
-            Ok(execution) => {
+            Ok(mut execution) => {
+                let mut outcome: Result<QueryResult, dbx_core::query::QueryExecutionError> = Ok(execution.result);
+                dbx_core::team::team_postprocess_sql_outcome(
+                    &self.state,
+                    &self.connection_id,
+                    &self.database,
+                    None,
+                    sql,
+                    audit_ticket.as_ref(),
+                    &mut outcome,
+                )
+                .await;
+                let masked_result = outcome.expect("Ok QueryResult remains Ok after postprocess");
                 dbx_core::team::team_finish_ok(
                     &self.state,
                     audit_ticket,
-                    Some(execution.result.affected_rows),
-                    Some(execution.result.rows.len() as u64),
+                    Some(masked_result.affected_rows),
+                    Some(masked_result.rows.len() as u64),
                 );
+                execution.result = masked_result;
                 Ok(TransactionIoSuccess { result: execution.result, in_transaction: execution.in_transaction })
             }
             Err(error) => {
-                let mapped = map_mysql_transaction_error(error);
+                let mut mapped = map_mysql_transaction_error(error);
+                match &mut mapped {
+                    TransactionIoError::Policy(msg) | TransactionIoError::Transport(msg) => {
+                        *msg = dbx_core::team::team_sanitize_error_string(
+                            &self.state,
+                            &self.connection_id,
+                            &self.database,
+                            msg,
+                        );
+                    }
+                    TransactionIoError::Server { message, .. } => {
+                        *message = dbx_core::team::team_sanitize_error_string(
+                            &self.state,
+                            &self.connection_id,
+                            &self.database,
+                            message,
+                        );
+                    }
+                }
                 let err_msg = match &mapped {
                     TransactionIoError::Policy(msg) | TransactionIoError::Transport(msg) => msg.clone(),
                     TransactionIoError::Server { code, message } => format!("MySQL error {code}: {message}"),

@@ -84,6 +84,97 @@ impl TeamMcpMode {
     }
 }
 
+/// Data classification & plaintext clearance level:
+/// - `L1` (Public / Default): sees all L2/L3/L4 columns dynamically masked.
+/// - `L2` (Internal): sees L2 in plaintext; L3/L4 remain masked.
+/// - `L3` (Sensitive, e.g. phone/email/name): sees L2/L3 in plaintext; L4 remains masked.
+/// - `L4` (Restricted/Secret, e.g. national ID/bank card/secret): sees L2/L3/L4 in plaintext.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SensitivityLevel {
+    #[default]
+    L1 = 1,
+    L2 = 2,
+    L3 = 3,
+    L4 = 4,
+}
+
+impl SensitivityLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::L1 => "L1",
+            Self::L2 => "L2",
+            Self::L3 => "L3",
+            Self::L4 => "L4",
+        }
+    }
+
+    pub const fn as_i64(self) -> i64 {
+        match self {
+            Self::L1 => 1,
+            Self::L2 => 2,
+            Self::L3 => 3,
+            Self::L4 => 4,
+        }
+    }
+
+    pub const fn from_i64(raw: i64) -> Self {
+        match raw {
+            2 => Self::L2,
+            3 => Self::L3,
+            4.. => Self::L4,
+            _ => Self::L1,
+        }
+    }
+
+    pub fn from_str_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "L1" | "1" | "PUBLIC" | "MASKED" => Some(Self::L1),
+            "L2" | "2" | "INTERNAL" => Some(Self::L2),
+            "L3" | "3" | "SENSITIVE" => Some(Self::L3),
+            "L4" | "4" | "SECRET" | "RESTRICTED" | "CONFIDENTIAL" => Some(Self::L4),
+            _ => None,
+        }
+    }
+
+    pub fn merge(self, other: Self) -> Self {
+        self.max(other)
+    }
+
+    pub fn allows_plaintext(self, column_level: Self) -> bool {
+        self >= column_level
+    }
+}
+
+impl Serialize for SensitivityLevel {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SensitivityLevel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawLevel {
+            Text(String),
+            Num(i64),
+        }
+        match Option::<RawLevel>::deserialize(deserializer)? {
+            None => Ok(Self::L1),
+            Some(RawLevel::Num(n)) => Ok(Self::from_i64(n)),
+            Some(RawLevel::Text(s)) if s.trim().is_empty() => Ok(Self::L1),
+            Some(RawLevel::Text(s)) => Self::from_str_name(&s)
+                .ok_or_else(|| serde::de::Error::custom(format!("Invalid sensitivity level '{s}' (expected L1..L4)"))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationPerm {
@@ -192,6 +283,7 @@ tokio::task_local! {
     static CURRENT_PRINCIPAL: Arc<Principal>;
     static SQL_AUDIT_ACTIVE: bool;
     static MCP_AUDIT_CAPTURE: Arc<std::sync::atomic::AtomicBool>;
+    static AI_MASKING_CHANNEL_ACTIVE: bool;
 }
 
 pub async fn with_principal<F>(principal: Arc<Principal>, future: F) -> F::Output
@@ -225,24 +317,43 @@ pub fn mark_mcp_audit_recorded() {
     });
 }
 
+pub async fn with_ai_masking_channel_active<F>(future: F) -> F::Output
+where
+    F: Future,
+{
+    AI_MASKING_CHANNEL_ACTIVE.scope(true, future).await
+}
+
+pub fn is_ai_masking_channel_active() -> bool {
+    AI_MASKING_CHANNEL_ACTIVE.try_with(|active| *active).unwrap_or(false)
+}
+
 pub fn inherit_current_principal<F>(future: F) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
     let captured = current_principal();
     let captured_audit = MCP_AUDIT_CAPTURE.try_with(Arc::clone).ok();
+    let captured_ai = is_ai_masking_channel_active();
     async move {
-        let fut = async move {
+        let base_fut = async move {
             if let Some(principal) = captured {
                 with_principal(principal, future).await
             } else {
                 future.await
             }
         };
+        let ai_fut = async move {
+            if captured_ai {
+                with_ai_masking_channel_active(base_fut).await
+            } else {
+                base_fut.await
+            }
+        };
         if let Some(flag) = captured_audit {
-            with_mcp_audit_capture(flag, fut).await
+            with_mcp_audit_capture(flag, ai_fut).await
         } else {
-            fut.await
+            ai_fut.await
         }
     }
 }

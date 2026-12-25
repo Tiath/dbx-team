@@ -235,6 +235,11 @@ pub fn start_cluster_subscriber(state: Arc<WebState>, stop: CancellationToken) {
                             "storage_sync" => {
                                 need_storage_pull = true;
                             }
+                            "masking_sync" => {
+                                if let Err(err) = team.reload_masking_engine() {
+                                    log::warn!("[team-cluster] Failed to reload dynamic masking engine: {err}");
+                                }
+                            }
                             "cancel_query" => {
                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.payload_json) {
                                     if let Some(exec_id) = v.get("execution_id").and_then(|s| s.as_str()) {

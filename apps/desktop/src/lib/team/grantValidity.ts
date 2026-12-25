@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { calendarDateTimeToUnixSeconds, isValidLocalDateTime, parseLocalDateTime, unixSecondsToCalendarDateTime, type CalendarDateTimeLike } from "@/components/ui/date-time-picker";
 import { normalizeAuditDbType, resolveAuditEngineLabel, type AuditConnectionOption } from "@/lib/team/auditFilterOptions";
-import type { AdminConnectionSummary, EffectiveConnectionAccess, PermSet } from "@/lib/team/teamApi";
+import type { AdminConnectionSummary, EffectiveConnectionAccess, PermSet, SensitivityLevel } from "@/lib/team/teamApi";
 
 export interface GrantDeadlineQuickChip {
   id: string;
@@ -22,6 +22,7 @@ export interface EffectiveGrantScopeRow {
   isWildcard: boolean;
   database: string;
   perms: PermSet;
+  clearanceLevel: SensitivityLevel;
   actions: EffectiveGrantActionTag[];
   expiresAt: number | null;
 }
@@ -43,6 +44,19 @@ function pad2(value: number): string {
 function hasAnyPerm(perms?: PermSet | null): boolean {
   if (!perms) return false;
   return Boolean(perms.canQuery || perms.canDml || perms.canDdl || perms.canExport || perms.canAdmin);
+}
+
+const SENSITIVITY_RANK: Record<SensitivityLevel, number> = { L1: 1, L2: 2, L3: 3, L4: 4 };
+
+export function normalizeSensitivityLevel(raw?: string | null): SensitivityLevel {
+  if (raw === "L2" || raw === "L3" || raw === "L4") return raw;
+  return "L1";
+}
+
+export function mergeSensitivityLevels(a?: SensitivityLevel | null, b?: SensitivityLevel | null): SensitivityLevel {
+  const na = normalizeSensitivityLevel(a);
+  const nb = normalizeSensitivityLevel(b);
+  return SENSITIVITY_RANK[na] >= SENSITIVITY_RANK[nb] ? na : nb;
 }
 
 /**
@@ -176,6 +190,7 @@ export function buildEffectiveConnectionGrantItems(
         isWildcard: true,
         database: "*",
         perms: wildcardPerms,
+        clearanceLevel: normalizeSensitivityLevel(acc.allDatabasesClearance),
         actions: buildEffectiveActionTags(wildcardPerms, isZh),
         expiresAt: acc.allDatabasesExpiresAt ?? null,
       });
@@ -190,6 +205,7 @@ export function buildEffectiveConnectionGrantItems(
           isWildcard: false,
           database: dbPerm.database,
           perms: dbPerm.perms,
+          clearanceLevel: mergeSensitivityLevels(acc.allDatabasesClearance, dbPerm.clearanceLevel),
           actions: buildEffectiveActionTags(dbPerm.perms, isZh),
           expiresAt: dbPerm.expiresAt ?? null,
         });
@@ -203,6 +219,7 @@ export function buildEffectiveConnectionGrantItems(
           isWildcard: false,
           database: dbName,
           perms: acc.perms,
+          clearanceLevel: normalizeSensitivityLevel(acc.allDatabasesClearance),
           actions,
           expiresAt: acc.earliestExpiresAt ?? null,
         });
