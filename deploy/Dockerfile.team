@@ -44,7 +44,7 @@ COPY --chmod=0755 artifacts/${TARGETARCH}/dbx-web /usr/local/bin/dbx-web
 COPY artifacts/dist/ /app/static/
 
 # Declared after every RUN layer: a version bump must not invalidate the apt/jlink layers.
-ARG DBX_TEAM_VERSION=0.6.84-team.5.2
+ARG DBX_TEAM_VERSION=0.6.84-team.6
 ENV DBX_TEAM_MODE=1
 ENV DBX_TEAM_VERSION=${DBX_TEAM_VERSION}
 ENV DBX_STATIC_DIR=/app/static

@@ -3,6 +3,13 @@
 All notable changes to **DBX Team Edition** (`Tiath/dbx-team`) are documented in this file.
 Versioning follows `v<upstream-baseline>-team.<revision>`, tracking the upstream [t8y2/dbx](https://github.com/t8y2/dbx) driver baseline alongside Team Edition multi-tenant releases.
 
+## [v0.6.84-team.6] - 2026-12-25
+
+- **动态数据脱敏与 L1–L4 明文许可分级（Dynamic Data Masking & L1–L4 Plaintext Clearance）**：新增服务端透明动态脱敏引擎（全链路覆盖 Web 查询、表数据浏览、数据导出、表数据对比、AI 工具调用与 `/mcp` 网关），内置手机号、身份证/证件、电子邮箱、银行卡号、真实姓名、密钥/口令 6 类快捷规则模板，支持部分掩码、全遮蔽、SHA-256 哈希等算法及按指定成员范围精细化控制；用户与用户组权限矩阵新增库级 `L1 仅脱敏 | L2 内部明文 | L3 敏感明文 | L4 机密明文` 四级许可（可搭配临时有效期实现破冰排障到期秒级回落 `L1`），并提供「AI / MCP 查询强制按 L1 脱敏」与「管理员职责分离（SoD）」安全开关；固定权限矩阵列宽与行高消除切换开关时的布局抖动。
+- **审计日志自动刷新与详情面板交互升级（Audit Stream Auto-Refresh & Resizable Detail Pane, #12）**：统一执行审计台支持 `5 秒` 自动轮询刷新，新增可一键折叠、支持拖拽调节高度的审计语句详情面板。
+- **更新中心更新日志 Markdown 代码块渲染修复（Update Center Changelog Markdown Code Block Fix, #13）**：修复 Team 模式下更新日志解析将多行围栏代码块拆分为列表项及误删 `-n`、`--set` 等命令参数前缀的问题，统一块级代码与行内代码样式并支持原生选区复制。
+- **构建分发瘦身与上游驱动基线同步（Content-Addressed Release Binaries, On-the-Fly Gzip & Upstream Sync）**：前端静态资源改为单份下发并由 `dbx-web` 按需实时 Gzip 压缩，发布流水线支持按后端指纹复用 ThinLTO 精简二进制，并平滑同步上游 `t8y2/dbx` 23 项驱动与工作台改进。
+
 ## [v0.6.84-team.5.2] - 2026-12-24
 
 - **文档引擎与搜索引擎路由网关鉴权修复（Elasticsearch / Document Store Route Gate Fix, #10）**：修复 Team 模式下 `route_gate.rs` 将 `/api/document-store/*` 路由前缀误写为 `"document/"` 触发 Default-Deny、导致包括管理员 `admin` 在内打开 Elasticsearch、Easysearch、MongoDB、DynamoDB、Meilisearch、Solr、CouchDB 及向量数据库时误报 `TEAM_PERMISSION_DENIED`（403）的问题；同步修正会话临时凭据接口路由匹配与 Team 模式 `session_id` 凭据归属键，并新增编译期全量挂载路由分类回归校验防止后续漏配。
