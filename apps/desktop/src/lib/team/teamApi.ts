@@ -28,6 +28,7 @@ export interface DataMaskingRule {
   schemaPattern: string;
   tablePattern: string;
   columnPatterns: string[];
+  targetUserIds: string[];
   sensitivityLevel: SensitivityLevel;
   algorithm: MaskingAlgorithm;
   enabled: boolean;
@@ -44,6 +45,7 @@ export interface SaveDataMaskingRuleInput {
   schemaPattern?: string;
   tablePattern: string;
   columnPatterns: string[];
+  targetUserIds?: string[];
   sensitivityLevel: SensitivityLevel;
   algorithm: MaskingAlgorithm;
   enabled?: boolean;

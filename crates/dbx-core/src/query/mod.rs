@@ -5042,7 +5042,7 @@ async fn execute_multi_core_with_options_for_client_and_progress_typed_inner(
                     };
                 if let Some(team) = state.team_runtime() {
                     let base_id = crate::team::base_connection_id(connection_id);
-                    if team.masking_engine().is_active_for_connection(base_id) {
+                    if team.is_masking_active_for_current_principal(base_id) {
                         match &mut batch_outcome {
                             Ok(items) => {
                                 let mut stmt_plans = Vec::with_capacity(statements.len());
@@ -5180,7 +5180,7 @@ async fn execute_multi_core_with_options_for_client_and_progress_typed_inner(
                             .await;
                         if let Some(team) = state.team_runtime() {
                             let base_id = crate::team::base_connection_id(connection_id);
-                            if team.masking_engine().is_active_for_connection(base_id) {
+                            if team.is_masking_active_for_current_principal(base_id) {
                                 match &mut batch_res {
                                     Ok(qrs) => {
                                         if let Ok(plan) = crate::team::team_plan_sql_masking(
@@ -6440,7 +6440,7 @@ pub async fn execute_statements(
     .await;
     if let Some(team) = state.team_runtime() {
         let base_id = crate::team::base_connection_id(connection_id);
-        if team.masking_engine().is_active_for_connection(base_id) {
+        if team.is_masking_active_for_current_principal(base_id) {
             match &mut result {
                 Ok(qr) => {
                     let plan = plan_sql_batch_merged(state, base_id, database, schema, statements).await;
@@ -7226,7 +7226,7 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
     .await;
     if let Some(team) = state.team_runtime() {
         let base_id = crate::team::base_connection_id(connection_id);
-        if team.masking_engine().is_active_for_connection(base_id) {
+        if team.is_masking_active_for_current_principal(base_id) {
             match &mut tx_outcome {
                 Ok(qr) => {
                     let plan = plan_sql_batch_merged(state, base_id, database, schema, statements).await;
@@ -8482,7 +8482,7 @@ pub async fn execute_in_manual_transaction_with_options(
     .await;
     if let (Some(team), Some(cid)) = (state.team_runtime(), txn_conn_id.as_deref()) {
         let base_id = crate::team::base_connection_id(cid);
-        if team.masking_engine().is_active_for_connection(base_id) {
+        if team.is_masking_active_for_current_principal(base_id) {
             match &mut outcome {
                 Ok(items) => {
                     let plan = crate::team::team_plan_sql_masking(state, base_id, database, schema, sql, "user")

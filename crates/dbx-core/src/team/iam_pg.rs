@@ -9,12 +9,13 @@ use uuid::Uuid;
 
 use super::cluster::{now_unix_secs, ClusterPgBridge};
 use super::iam::{
-    decode_db_scope, encode_db_scope, hash_password, hash_session_token, normalize_masking_rule_input,
-    resolve_effective_mcp_mode, split_column_patterns, validate_username, verify_password_hash, AuthFailure,
-    ConnectionGrant, CreateTeamUserInput, DataMaskingRule, EffectiveConnectionAccess, GrantSubjectType,
-    IssuedTeamMcpToken, MaskingAlgorithm, SaveConnectionGrantInput, SaveDataMaskingRuleInput, SaveTeamGroupInput,
-    ScopedAccessAccumulator, TeamGroup, TeamMaskingPolicy, TeamMcpTokenInfo, TeamSessionInfo, TeamUser,
-    UpdateTeamUserInput, DEFAULT_TENANT_ID, LOGIN_LOCKOUT_SECS, MAX_LOGIN_ATTEMPTS, MAX_MCP_TOKENS_PER_USER,
+    decode_db_scope, decode_target_users_json, encode_db_scope, hash_password, hash_session_token,
+    normalize_masking_rule_input, resolve_effective_mcp_mode, split_column_patterns, validate_username,
+    verify_password_hash, AuthFailure, ConnectionGrant, CreateTeamUserInput, DataMaskingRule,
+    EffectiveConnectionAccess, GrantSubjectType, IssuedTeamMcpToken, MaskingAlgorithm, SaveConnectionGrantInput,
+    SaveDataMaskingRuleInput, SaveTeamGroupInput, ScopedAccessAccumulator, TeamGroup, TeamMaskingPolicy,
+    TeamMcpTokenInfo, TeamSessionInfo, TeamUser, UpdateTeamUserInput, DEFAULT_TENANT_ID, LOGIN_LOCKOUT_SECS,
+    MAX_LOGIN_ATTEMPTS, MAX_MCP_TOKENS_PER_USER,
 };
 use super::principal::{PermSet, SensitivityLevel, TeamMcpMode, TeamRole};
 
@@ -148,6 +149,7 @@ impl PgTeamIamStore {
                          schema_name TEXT NOT NULL DEFAULT '*',
                          table_name TEXT NOT NULL DEFAULT '*',
                          column_expr TEXT NOT NULL,
+                         target_users_json TEXT NOT NULL DEFAULT '[]',
                          sensitivity_level BIGINT NOT NULL DEFAULT 3,
                          algorithm TEXT NOT NULL DEFAULT 'partial',
                          enabled BIGINT NOT NULL DEFAULT 1,
@@ -156,6 +158,8 @@ impl PgTeamIamStore {
                          created_at BIGINT NOT NULL,
                          updated_at BIGINT NOT NULL
                      );
+                     ALTER TABLE team_masking_rules
+                         ADD COLUMN IF NOT EXISTS target_users_json TEXT NOT NULL DEFAULT '[]';
                      CREATE INDEX IF NOT EXISTS idx_team_masking_rules_conn
                          ON team_masking_rules(connection_id);
 
@@ -1710,7 +1714,8 @@ impl PgTeamIamStore {
                 client
                     .query(
                         "SELECT id, tenant_id, connection_id, database_name, schema_name, table_name, column_expr,
-                                sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at
+                                sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at,
+                                COALESCE(target_users_json, '[]')
                          FROM team_masking_rules
                          WHERE connection_id = $1
                          ORDER BY updated_at DESC, id ASC",
@@ -1722,7 +1727,8 @@ impl PgTeamIamStore {
                 client
                     .query(
                         "SELECT id, tenant_id, connection_id, database_name, schema_name, table_name, column_expr,
-                                sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at
+                                sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at,
+                                COALESCE(target_users_json, '[]')
                          FROM team_masking_rules
                          ORDER BY CASE WHEN connection_id = '*' THEN 0 ELSE 1 END, updated_at DESC, id ASC",
                         &[],
@@ -1735,6 +1741,7 @@ impl PgTeamIamStore {
                 let col_expr_raw: String = row.get(6);
                 let alg_raw: String = row.get(8);
                 let desc_raw: String = row.get(10);
+                let target_users_raw: String = row.get(14);
                 let name = if desc_raw.trim().is_empty() { col_expr_raw.clone() } else { desc_raw };
                 out.push(DataMaskingRule {
                     id: row.get(0),
@@ -1745,6 +1752,7 @@ impl PgTeamIamStore {
                     schema_pattern: row.get(4),
                     table_pattern: row.get(5),
                     column_patterns: split_column_patterns(&col_expr_raw),
+                    target_user_ids: decode_target_users_json(&target_users_raw),
                     sensitivity_level: SensitivityLevel::from_i64(row.get::<_, i64>(7)).max(SensitivityLevel::L2),
                     algorithm: MaskingAlgorithm::from_str_name(&alg_raw).unwrap_or(MaskingAlgorithm::Partial),
                     enabled: row.get::<_, i64>(9) != 0,
@@ -1785,6 +1793,7 @@ impl PgTeamIamStore {
                        AND LOWER(schema_name) = LOWER($3)
                        AND LOWER(table_name) = LOWER($4)
                        AND LOWER(column_expr) = LOWER($5)
+                       AND COALESCE(target_users_json, '[]') = $6
                      FOR UPDATE",
                     &[
                         &norm.connection_id,
@@ -1792,6 +1801,7 @@ impl PgTeamIamStore {
                         &norm.schema_pattern,
                         &norm.table_pattern,
                         &norm.column_expr,
+                        &norm.target_users_json,
                     ],
                 )
                 .await
@@ -1808,15 +1818,16 @@ impl PgTeamIamStore {
                     tx.execute(
                         "UPDATE team_masking_rules
                          SET connection_id = $1, database_name = $2, schema_name = $3, table_name = $4,
-                             column_expr = $5, sensitivity_level = $6, algorithm = $7, enabled = $8,
-                             description = $9, updated_at = $10
-                         WHERE id = $11",
+                             column_expr = $5, target_users_json = $6, sensitivity_level = $7, algorithm = $8,
+                             enabled = $9, description = $10, updated_at = $11
+                         WHERE id = $12",
                         &[
                             &norm.connection_id,
                             &norm.database_pattern,
                             &norm.schema_pattern,
                             &norm.table_pattern,
                             &norm.column_expr,
+                            &norm.target_users_json,
                             &level_i64,
                             &alg_s,
                             &enabled_i64,
@@ -1834,8 +1845,8 @@ impl PgTeamIamStore {
                     tx.execute(
                         "INSERT INTO team_masking_rules
                          (id, tenant_id, connection_id, database_name, schema_name, table_name, column_expr,
-                          sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)",
+                          target_users_json, sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)",
                         &[
                             &new_id,
                             &DEFAULT_TENANT_ID,
@@ -1844,6 +1855,7 @@ impl PgTeamIamStore {
                             &norm.schema_pattern,
                             &norm.table_pattern,
                             &norm.column_expr,
+                            &norm.target_users_json,
                             &level_i64,
                             &alg_s,
                             &enabled_i64,
@@ -1867,6 +1879,7 @@ impl PgTeamIamStore {
                 schema_pattern: norm.schema_pattern,
                 table_pattern: norm.table_pattern,
                 column_patterns: norm.column_patterns,
+                target_user_ids: norm.target_user_ids,
                 sensitivity_level: norm.sensitivity_level,
                 algorithm: norm.algorithm,
                 enabled: norm.enabled,

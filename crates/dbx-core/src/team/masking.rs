@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use dbx_types::types::{MaskedColumnMeta, QueryResult};
 use hmac::{Hmac, Mac};
@@ -44,7 +44,7 @@ use crate::query_execution_sql::strip_sql_comments_and_literals;
 
 use super::classifier::ClassifiedOperation;
 use super::iam::{DataMaskingRule, MaskingAlgorithm, TeamMaskingPolicy, UnresolvedQueryMode};
-use super::principal::{OperationPerm, SensitivityLevel};
+use super::principal::{OperationPerm, Principal, SensitivityLevel, TeamRole};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -121,6 +121,7 @@ struct CompiledRule {
     database_lower: Option<String>,
     schema_lower: Option<String>,
     table_lower: Option<String>,
+    target_user_ids: Option<HashSet<String>>,
     patterns: Vec<ColumnPattern>,
     sensitivity_level: SensitivityLevel,
     algorithm: MaskingAlgorithm,
@@ -150,15 +151,43 @@ impl CompiledRule {
         if patterns.is_empty() {
             return None;
         }
+        let target_user_ids = if rule.target_user_ids.is_empty() || rule.target_user_ids.iter().any(|u| u.trim() == "*")
+        {
+            None
+        } else {
+            let set: HashSet<String> =
+                rule.target_user_ids.iter().map(|u| u.trim().to_ascii_lowercase()).filter(|u| !u.is_empty()).collect();
+            if set.is_empty() {
+                None
+            } else {
+                Some(set)
+            }
+        };
         Some(Self {
             connection_lower: norm_opt(&rule.connection_id),
             database_lower: norm_opt(&rule.database_pattern),
             schema_lower: norm_opt(&rule.schema_pattern),
             table_lower: norm_opt(&rule.table_pattern),
+            target_user_ids,
             patterns,
             sensitivity_level: rule.sensitivity_level.max(SensitivityLevel::L2),
             algorithm: rule.algorithm,
         })
+    }
+
+    fn matches_user(&self, user_id: &str) -> bool {
+        match &self.target_user_ids {
+            None => true,
+            Some(set) => {
+                let uid = user_id.trim();
+                !uid.is_empty() && set.contains(&uid.to_ascii_lowercase())
+            }
+        }
+    }
+
+    fn explicitly_targets_user(&self, user_id: &str) -> bool {
+        let uid = user_id.trim();
+        !uid.is_empty() && self.target_user_ids.as_ref().is_some_and(|set| set.contains(&uid.to_ascii_lowercase()))
     }
 
     fn matches_connection(&self, base_conn_id: &str) -> bool {
@@ -213,6 +242,7 @@ pub struct CompiledMaskingEngine {
     pub generation: u64,
     rules: Vec<CompiledRule>,
     has_global_conn_rule: bool,
+    has_user_scoped_rules: bool,
     scoped_connections: HashSet<String>,
     hmac_key: [u8; 32],
 }
@@ -220,24 +250,88 @@ pub struct CompiledMaskingEngine {
 impl CompiledMaskingEngine {
     pub fn new(policy: TeamMaskingPolicy, raw_rules: &[DataMaskingRule], hmac_key: [u8; 32], generation: u64) -> Self {
         let mut rules = Vec::new();
-        let mut has_global_conn_rule = false;
-        let mut scoped_connections = HashSet::new();
         for r in raw_rules {
             if let Some(compiled) = CompiledRule::from_rule(r) {
-                match &compiled.connection_lower {
-                    None => has_global_conn_rule = true,
-                    Some(cid) => {
-                        scoped_connections.insert(cid.clone());
-                    }
-                }
                 rules.push(compiled);
             }
         }
-        Self { policy, generation, rules, has_global_conn_rule, scoped_connections, hmac_key }
+        Self::from_compiled_rules(policy, rules, hmac_key, generation)
+    }
+
+    fn from_compiled_rules(
+        policy: TeamMaskingPolicy,
+        rules: Vec<CompiledRule>,
+        hmac_key: [u8; 32],
+        generation: u64,
+    ) -> Self {
+        let mut has_global_conn_rule = false;
+        let mut has_user_scoped_rules = false;
+        let mut scoped_connections = HashSet::new();
+        for compiled in &rules {
+            if compiled.target_user_ids.is_some() {
+                has_user_scoped_rules = true;
+            }
+            match &compiled.connection_lower {
+                None => has_global_conn_rule = true,
+                Some(cid) => {
+                    scoped_connections.insert(cid.clone());
+                }
+            }
+        }
+        Self { policy, generation, rules, has_global_conn_rule, has_user_scoped_rules, scoped_connections, hmac_key }
     }
 
     pub fn empty() -> Self {
         Self::new(TeamMaskingPolicy::default(), &[], [0u8; 32], 0)
+    }
+
+    /// Return a view of this engine containing ONLY the rules effective for `principal`.
+    /// - Zero-allocation fast path (`Arc::clone`) whenever no user-specific rules exist and `principal`
+    ///   is a regular subject.
+    /// - When `rule.target_user_ids` is non-empty, the rule applies ONLY to the listed users (including
+    ///   an `admin` user if explicitly selected in `target_user_ids`, even when `policy.apply_to_admins`
+    ///   is `false`).
+    pub fn scoped_for_principal(self: &Arc<Self>, principal: &Principal, is_ai_channel: bool) -> Arc<Self> {
+        if principal.is_system || !self.policy.enabled || self.rules.is_empty() {
+            if principal.is_system && self.has_any_active_rules() {
+                return Arc::new(Self::from_compiled_rules(
+                    self.policy.clone(),
+                    Vec::new(),
+                    self.hmac_key,
+                    self.generation,
+                ));
+            }
+            return Arc::clone(self);
+        }
+        let forced_mcp_or_ai = self.policy.enforce_on_mcp_and_ai && (principal.is_mcp() || is_ai_channel);
+        let admin_default_exempt =
+            principal.role == TeamRole::Admin && !self.policy.apply_to_admins && !forced_mcp_or_ai;
+
+        if !self.has_user_scoped_rules {
+            if admin_default_exempt {
+                return Arc::new(Self::from_compiled_rules(
+                    self.policy.clone(),
+                    Vec::new(),
+                    self.hmac_key,
+                    self.generation,
+                ));
+            }
+            return Arc::clone(self);
+        }
+
+        let filtered: Vec<CompiledRule> = self
+            .rules
+            .iter()
+            .filter(|r| {
+                if admin_default_exempt {
+                    r.explicitly_targets_user(&principal.user_id)
+                } else {
+                    r.matches_user(&principal.user_id)
+                }
+            })
+            .cloned()
+            .collect();
+        Arc::new(Self::from_compiled_rules(self.policy.clone(), filtered, self.hmac_key, self.generation))
     }
 
     pub fn is_active_for_connection(&self, base_conn_id: &str) -> bool {
@@ -289,7 +383,8 @@ impl CompiledMaskingEngine {
             let Some(col_spec) = max_col_spec else {
                 continue;
             };
-            let specificity = (u8::from(rule.connection_lower.is_some()) * 32)
+            let specificity = (u8::from(rule.target_user_ids.is_some()) * 64)
+                + (u8::from(rule.connection_lower.is_some()) * 32)
                 + (u8::from(rule.database_lower.is_some()) * 16)
                 + (u8::from(rule.schema_lower.is_some()) * 8)
                 + table_spec
@@ -2924,6 +3019,7 @@ mod tests {
             schema_pattern: "*".to_string(),
             table_pattern: table.to_string(),
             column_patterns: cols.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            target_user_ids: Vec::new(),
             sensitivity_level: level,
             algorithm: alg,
             enabled: true,

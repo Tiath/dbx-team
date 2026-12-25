@@ -131,7 +131,7 @@ async fn enforce_team_transfer_policy(state: &WebState, req: &TransferRequest) -
 
     if transfers_data {
         let src_base = dbx_core::team::base_connection_id(&req.source_connection_id);
-        let engine = team.masking_engine();
+        let engine = team.masking_engine_for(&actor);
         if engine.is_active_for_connection(src_base) {
             let clearance = team.effective_clearance_for(&actor, src_base, src_db_opt).map_err(AppError::forbidden)?;
             if req.tables.is_empty() {

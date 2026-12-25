@@ -1696,6 +1696,7 @@ async fn dynamic_masking_jit_clearance_ai_mcp_ceiling_laundering_export_and_audi
                 schema_pattern: "*".to_string(),
                 table_pattern: "users".to_string(),
                 column_patterns: vec!["user_code".to_string()],
+                target_user_ids: Vec::new(),
                 sensitivity_level: SensitivityLevel::L2,
                 algorithm: MaskingAlgorithm::Hmac,
                 enabled: true,
@@ -1714,6 +1715,7 @@ async fn dynamic_masking_jit_clearance_ai_mcp_ceiling_laundering_export_and_audi
                 schema_pattern: "*".to_string(),
                 table_pattern: "users".to_string(),
                 column_patterns: vec!["phone".to_string()],
+                target_user_ids: Vec::new(),
                 sensitivity_level: SensitivityLevel::L3,
                 algorithm: MaskingAlgorithm::Partial,
                 enabled: true,
@@ -1732,6 +1734,7 @@ async fn dynamic_masking_jit_clearance_ai_mcp_ceiling_laundering_export_and_audi
                 schema_pattern: "*".to_string(),
                 table_pattern: "users".to_string(),
                 column_patterns: vec!["id_card".to_string()],
+                target_user_ids: Vec::new(),
                 sensitivity_level: SensitivityLevel::L4,
                 algorithm: MaskingAlgorithm::Redact,
                 enabled: true,
@@ -2273,6 +2276,7 @@ async fn legacy_team_and_audit_databases_upgrade_preserving_users_grants_infligh
                 schema_pattern: "*".to_string(),
                 table_pattern: "*".to_string(),
                 column_patterns: vec!["phone".to_string()],
+                target_user_ids: Vec::new(),
                 sensitivity_level: SensitivityLevel::L3,
                 algorithm: MaskingAlgorithm::Partial,
                 enabled: true,
@@ -2326,4 +2330,221 @@ async fn legacy_team_and_audit_databases_upgrade_preserving_users_grants_infligh
     let verify_mixed = runtime.audit.verify_hash_chain(None).expect("verify mixed legacy + masked chain");
     assert!(verify_mixed.valid, "mixed legacy + post-upgrade hash chain must be valid: {}", verify_mixed.message);
     assert_eq!(verify_mixed.checked_count, 4);
+}
+
+#[tokio::test]
+async fn masking_rule_multi_select_target_users_scopes_members_and_admins_and_migrates_old_rules_table() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let iam_path = dir.path().join("team.db");
+    let audit_path = dir.path().join("audit.db");
+
+    // Pre-create `team_masking_rules` WITHOUT `target_users_json` to verify live upgrade from first masking release
+    {
+        let conn = rusqlite::Connection::open(&iam_path).expect("open team.db");
+        conn.execute_batch(
+            "CREATE TABLE team_masking_rules (
+                 id TEXT PRIMARY KEY,
+                 tenant_id TEXT NOT NULL DEFAULT 'default',
+                 connection_id TEXT NOT NULL DEFAULT '*',
+                 database_name TEXT NOT NULL DEFAULT '*',
+                 schema_name TEXT NOT NULL DEFAULT '*',
+                 table_name TEXT NOT NULL DEFAULT '*',
+                 column_expr TEXT NOT NULL,
+                 sensitivity_level INTEGER NOT NULL DEFAULT 3,
+                 algorithm TEXT NOT NULL DEFAULT 'partial',
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 description TEXT NOT NULL DEFAULT '',
+                 created_by TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             INSERT INTO team_masking_rules (
+                 id, tenant_id, connection_id, database_name, schema_name, table_name,
+                 column_expr, sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at
+             ) VALUES (
+                 'r-legacy-all', 'default', '*', '*', '*', '*',
+                 'email', 2, 'partial', 1, 'Legacy Email', 'admin', 1700000000, 1700000000
+             );",
+        )
+        .expect("seed pre-target_users_json team_masking_rules");
+    }
+
+    let runtime = Arc::new(
+        TeamRuntime::open(TeamRuntimeConfig {
+            iam_db_path: iam_path,
+            audit_db_path: audit_path,
+            audit_metadata: false,
+            session_ttl_secs: 3600,
+            session_idle_secs: 1800,
+            cluster: None,
+            object_store: None,
+        })
+        .await
+        .expect("upgrade team_masking_rules with target_users_json"),
+    );
+
+    let admin = runtime.iam.bootstrap_admin("admin", "AdminPass#2026").expect("bootstrap admin");
+    let alice = runtime
+        .iam
+        .create_user(CreateTeamUserInput {
+            username: "alice".to_string(),
+            display_name: Some("Alice".to_string()),
+            password: "AlicePassword#1".to_string(),
+            role: TeamRole::Member,
+            enabled: true,
+            must_change_password: false,
+            group_ids: Vec::new(),
+            mcp_mode: None,
+        })
+        .expect("create alice");
+    let bob = runtime
+        .iam
+        .create_user(CreateTeamUserInput {
+            username: "bob".to_string(),
+            display_name: Some("Bob".to_string()),
+            password: "BobPassword#1".to_string(),
+            role: TeamRole::Member,
+            enabled: true,
+            must_change_password: false,
+            group_ids: Vec::new(),
+            mcp_mode: None,
+        })
+        .expect("create bob");
+
+    for uid in [&alice.id, &bob.id] {
+        runtime
+            .iam
+            .upsert_grant(
+                SaveConnectionGrantInput {
+                    id: None,
+                    connection_id: "sr-prod".to_string(),
+                    subject_type: GrantSubjectType::User,
+                    subject_id: uid.clone(),
+                    all_databases: false,
+                    databases: vec!["analytics".to_string()],
+                    perms: PermSet {
+                        can_query: true,
+                        can_dml: false,
+                        can_ddl: false,
+                        can_export: false,
+                        can_admin: false,
+                    },
+                    clearance_level: SensitivityLevel::L1,
+                    expires_at: None,
+                },
+                "admin",
+            )
+            .expect("grant query");
+    }
+
+    // Verify migrated legacy rule defaulted to `target_user_ids: []` (all users)
+    let initial_rules = runtime.iam.list_masking_rules(None).expect("list rules");
+    assert_eq!(initial_rules.len(), 1);
+    assert!(initial_rules[0].target_user_ids.is_empty());
+
+    // Add a user-scoped rule targeting ONLY `[alice, admin]` on `phone` (`Redact`)
+    runtime
+        .iam
+        .upsert_masking_rule(
+            SaveDataMaskingRuleInput {
+                id: None,
+                name: "Scoped Phone Redact".to_string(),
+                connection_id: "sr-prod".to_string(),
+                database_pattern: "analytics".to_string(),
+                schema_pattern: "*".to_string(),
+                table_pattern: "users".to_string(),
+                column_patterns: vec!["phone".to_string()],
+                target_user_ids: vec![alice.id.clone(), admin.id.clone()],
+                sensitivity_level: SensitivityLevel::L3,
+                algorithm: MaskingAlgorithm::Redact,
+                enabled: true,
+            },
+            "admin",
+        )
+        .expect("upsert scoped rule");
+    runtime.reload_masking_engine().expect("reload engine");
+
+    let make_principal = |u: &super::iam::TeamUser| {
+        Arc::new(Principal {
+            user_id: u.id.clone(),
+            username: u.username.clone(),
+            display_name: u.display_name.clone(),
+            role: u.role,
+            session_id: format!("sess-{}", u.username),
+            client_ip: None,
+            user_agent: None,
+            is_system: false,
+            mcp_mode: None,
+        })
+    };
+    let alice_p = make_principal(&alice);
+    let bob_p = make_principal(&bob);
+    let admin_p = make_principal(&admin);
+    let sr_cfg = sample_starrocks_config();
+
+    // 1. Alice (selected): blocked from `WHERE phone = ...` AND `phone` is masked to `[REDACTED]`!
+    with_principal(alice_p.clone(), async {
+        assert!(runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "analytics",
+                None,
+                "SELECT phone FROM users WHERE phone = '13800138000'",
+                "editor",
+                "user",
+                None,
+            )
+            .is_err());
+    })
+    .await;
+
+    // 2. Bob (NOT selected in `phone` rule): `WHERE phone = ...` is ALLOWED and `phone` stays plaintext,
+    //    while global `email` rule still masks Bob's `email`!
+    with_principal(bob_p.clone(), async {
+        let _ = runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "analytics",
+                None,
+                "SELECT phone, email FROM users WHERE phone = '13800138000'",
+                "editor",
+                "user",
+                None,
+            )
+            .expect("Bob is not targeted by phone rule so WHERE phone must succeed");
+        let bob_engine = runtime.masking_engine_for(&bob_p);
+        let masker = bob_engine.resolve_table_columns(
+            "sr-prod",
+            "analytics",
+            None,
+            "users",
+            &["phone".to_string(), "email".to_string()],
+            SensitivityLevel::L1,
+        );
+        let mut row = vec![serde_json::json!("13800138000"), serde_json::json!("bob@example.com")];
+        masker.mask_row(&mut row);
+        assert_eq!(row[0], serde_json::json!("13800138000"));
+        assert_eq!(row[1], serde_json::json!("b***@example.com"));
+    })
+    .await;
+
+    // 3. Admin (explicitly selected in `phone` rule, NOT in global `email` rule, `apply_to_admins == false`):
+    //    `phone` IS masked to `[REDACTED]` for Admin, while global `email` stays plaintext for Admin!
+    let admin_clr = runtime.effective_clearance_for(&admin_p, "sr-prod", Some("analytics")).unwrap();
+    assert_eq!(admin_clr, SensitivityLevel::L1);
+    let admin_engine = runtime.masking_engine_for(&admin_p);
+    let admin_masker = admin_engine.resolve_table_columns(
+        "sr-prod",
+        "analytics",
+        None,
+        "users",
+        &["phone".to_string(), "email".to_string()],
+        admin_clr,
+    );
+    let mut admin_row = vec![serde_json::json!("13800138000"), serde_json::json!("admin@example.com")];
+    admin_masker.mask_row(&mut admin_row);
+    assert_eq!(admin_row[0], serde_json::json!("[REDACTED]"));
+    assert_eq!(admin_row[1], serde_json::json!("admin@example.com"));
 }

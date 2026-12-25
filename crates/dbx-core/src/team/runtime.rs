@@ -166,6 +166,22 @@ impl TeamRuntime {
         self.masking_engine.load_full()
     }
 
+    pub fn masking_engine_for(&self, principal: &Principal) -> Arc<CompiledMaskingEngine> {
+        let base = self.masking_engine.load_full();
+        base.scoped_for_principal(principal, is_ai_masking_channel_active())
+    }
+
+    pub fn is_masking_active_for_current_principal(&self, connection_id: &str) -> bool {
+        let Some(principal) = current_principal() else {
+            return false;
+        };
+        if principal.is_system {
+            return false;
+        }
+        let base_id = base_connection_id(connection_id);
+        self.masking_engine_for(&principal).is_active_for_connection(base_id)
+    }
+
     pub fn reload_masking_engine(&self) -> Result<Arc<CompiledMaskingEngine>, String> {
         let gen = self.masking_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let compiled = Arc::new(build_compiled_masking_engine(&self.iam, self.masking_hmac_key, gen)?);
@@ -193,7 +209,11 @@ impl TeamRuntime {
             return Ok(SensitivityLevel::L1);
         }
         if principal.role == TeamRole::Admin && !engine.policy.apply_to_admins {
-            return Ok(SensitivityLevel::L4);
+            let scoped = engine.scoped_for_principal(principal, is_ai_masking_channel_active());
+            let base_id = base_connection_id(connection_id);
+            if !scoped.is_active_for_connection(base_id) {
+                return Ok(SensitivityLevel::L4);
+            }
         }
         if !principal.role.can_access_databases() {
             return Ok(SensitivityLevel::L1);
@@ -274,7 +294,7 @@ impl TeamRuntime {
         // clearance if the database has active sensitive rules so expired JIT grants cut off LOB streaming immediately!
         let base_id = base_connection_id(connection_id);
         let clearance = self.effective_clearance_for(&principal, base_id, Some(database))?;
-        let engine = self.masking_engine.load();
+        let engine = self.masking_engine_for(&principal);
         if !value_ref.is_empty() {
             if let Some(req_lvl) = engine.database_restricted_level(base_id, database, clearance) {
                 // Only block un-registered LOB handles if `unresolved_query_mode == Reject` and no safe proof exists?
@@ -483,7 +503,7 @@ impl TeamRuntime {
             maybe_deny = validate_sql_access(&principal, &access, config, database, sql, classified).err();
         }
         if maybe_deny.is_none() && !principal.is_system {
-            let engine = self.masking_engine.load();
+            let engine = self.masking_engine_for(&principal);
             if engine.is_active_for_connection(base_id) {
                 maybe_deny = engine
                     .analyze_and_plan_sql(base_id, database, schema, db_type, sql, classified, origin, |db| {
@@ -794,7 +814,7 @@ impl TeamRuntime {
             && !principal.is_system
             && matches!(export_kind, "EXPORT:DATABASE" | "EXPORT:MONGO_DUMP" | "EXPORT:MONGO")
         {
-            let engine = self.masking_engine.load();
+            let engine = self.masking_engine_for(&principal);
             if engine.is_active_for_connection(base_id) {
                 let db_opt = if db_name.trim().is_empty() { None } else { Some(db_name.trim()) };
                 let clearance = self.effective_clearance_for(&principal, base_id, db_opt)?;
@@ -1110,7 +1130,7 @@ pub async fn team_check_sql_permission_only(state: &AppState, pool_or_conn_id: &
         let access = team.iam.effective_access(&principal.user_id, principal.role, base_id)?;
         validate_sql_access(&principal, &access, cfg.as_ref(), db_from_pool, sql, classified)?;
     }
-    let engine = team.masking_engine.load();
+    let engine = team.masking_engine_for(&principal);
     if engine.is_active_for_connection(base_id) {
         engine.analyze_and_plan_sql(base_id, db_from_pool, None, db_type, sql, classified, "user", |db| {
             let db_opt = if db.trim().is_empty() { None } else { Some(db.trim()) };
@@ -1383,7 +1403,7 @@ pub async fn team_plan_sql_masking(
         return Ok(SqlMaskingPlan::passthrough());
     }
     let base_id = base_connection_id(connection_id);
-    let engine = team.masking_engine();
+    let engine = team.masking_engine_for(&principal);
     if !engine.is_active_for_connection(base_id) {
         return Ok(SqlMaskingPlan::passthrough());
     }
@@ -1408,7 +1428,7 @@ pub fn team_sanitize_error_string(state: &AppState, connection_id: &str, databas
         return err_msg.to_string();
     }
     let base_id = base_connection_id(connection_id);
-    let engine = team.masking_engine();
+    let engine = team.masking_engine_for(&principal);
     if !engine.is_active_for_connection(base_id) {
         return err_msg.to_string();
     }
@@ -1433,7 +1453,7 @@ pub async fn team_postprocess_sql_outcome(
         return;
     };
     let base_id = base_connection_id(connection_id);
-    if !team.masking_engine().is_active_for_connection(base_id) {
+    if !team.is_masking_active_for_current_principal(base_id) {
         return;
     }
     match outcome {
@@ -1474,7 +1494,7 @@ pub fn team_resolve_table_export_masker(
         return Ok(None);
     }
     let base_id = base_connection_id(connection_id);
-    let engine = team.masking_engine();
+    let engine = team.masking_engine_for(&principal);
     if !engine.is_active_for_connection(base_id) {
         return Ok(None);
     }
@@ -1527,7 +1547,7 @@ pub fn team_mask_json_documents(
         return;
     };
     let base_id = base_connection_id(connection_id);
-    let engine = team.masking_engine();
+    let engine = team.masking_engine_for(&principal);
     if !engine.is_active_for_connection(base_id) {
         return;
     }
@@ -1564,7 +1584,7 @@ pub fn team_mask_document_query_result(
         return;
     }
     let base_id = base_connection_id(connection_id);
-    let engine = team.masking_engine();
+    let engine = team.masking_engine_for(&principal);
     if !engine.is_active_for_connection(base_id) {
         return;
     }
@@ -1627,7 +1647,7 @@ pub fn team_mask_mongo_distinct_result(
         return;
     }
     let base_id = base_connection_id(connection_id);
-    let engine = team.masking_engine();
+    let engine = team.masking_engine_for(&principal);
     if !engine.is_active_for_connection(base_id) {
         return;
     }
@@ -1687,7 +1707,7 @@ pub fn team_check_table_or_collection_laundering(
         return Ok(());
     }
     let base_id = base_connection_id(connection_id);
-    let engine = team.masking_engine();
+    let engine = team.masking_engine_for(&principal);
     if !engine.is_active_for_connection(base_id) {
         return Ok(());
     }
@@ -1722,7 +1742,7 @@ pub fn team_resolve_snapshot_masker(
         return Ok(None);
     }
     let base_id = base_connection_id(connection_id);
-    let engine = team.masking_engine();
+    let engine = team.masking_engine_for(&principal);
     if !engine.is_active_for_connection(base_id) {
         return Ok(None);
     }

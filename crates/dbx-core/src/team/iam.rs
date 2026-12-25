@@ -245,6 +245,8 @@ pub struct DataMaskingRule {
     pub schema_pattern: String,
     pub table_pattern: String,
     pub column_patterns: Vec<String>,
+    #[serde(default)]
+    pub target_user_ids: Vec<String>,
     pub sensitivity_level: SensitivityLevel,
     pub algorithm: MaskingAlgorithm,
     pub enabled: bool,
@@ -270,6 +272,8 @@ pub struct SaveDataMaskingRuleInput {
     pub table_pattern: String,
     #[serde(default)]
     pub column_patterns: Vec<String>,
+    #[serde(default)]
+    pub target_user_ids: Vec<String>,
     #[serde(default = "default_rule_sensitivity_level")]
     pub sensitivity_level: SensitivityLevel,
     #[serde(default)]
@@ -287,9 +291,27 @@ pub(crate) struct NormalizedMaskingRuleInput {
     pub table_pattern: String,
     pub column_patterns: Vec<String>,
     pub column_expr: String,
+    pub target_user_ids: Vec<String>,
+    pub target_users_json: String,
     pub sensitivity_level: SensitivityLevel,
     pub algorithm: MaskingAlgorithm,
     pub enabled: bool,
+}
+
+pub(crate) fn decode_target_users_json(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "[]" || trimmed == "*" || trimmed == "\"*\"" {
+        return Vec::new();
+    }
+    let parsed: Vec<String> = serde_json::from_str(trimmed).unwrap_or_default();
+    let mut out = Vec::new();
+    for uid in parsed {
+        let u = uid.trim();
+        if !u.is_empty() && u != "*" && !out.iter().any(|e: &String| e == u) {
+            out.push(u.to_string());
+        }
+    }
+    out
 }
 
 pub(crate) fn split_column_patterns(raw: &str) -> Vec<String> {
@@ -346,6 +368,19 @@ pub(crate) fn normalize_masking_rule_input(
         return Err("Global rule (*.*.*) must specify explicit column names or patterns instead of '*'".to_string());
     }
     let column_expr = column_patterns.join(", ");
+    let target_user_ids: Vec<String> = if input.target_user_ids.iter().any(|u| u.trim() == "*") {
+        Vec::new()
+    } else {
+        input
+            .target_user_ids
+            .iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    let target_users_json = serde_json::to_string(&target_user_ids).unwrap_or_else(|_| "[]".to_string());
     let sensitivity_level = input.sensitivity_level.max(SensitivityLevel::L2);
     let trimmed_name = input.name.trim();
     let name: String = if trimmed_name.is_empty() {
@@ -364,6 +399,8 @@ pub(crate) fn normalize_masking_rule_input(
         table_pattern,
         column_patterns,
         column_expr,
+        target_user_ids,
+        target_users_json,
         sensitivity_level,
         algorithm: input.algorithm,
         enabled: input.enabled,
@@ -863,6 +900,7 @@ impl TeamIamStore {
                      schema_name TEXT NOT NULL DEFAULT '*',
                      table_name TEXT NOT NULL DEFAULT '*',
                      column_expr TEXT NOT NULL,
+                     target_users_json TEXT NOT NULL DEFAULT '[]',
                      sensitivity_level INTEGER NOT NULL DEFAULT 3,
                      algorithm TEXT NOT NULL DEFAULT 'partial',
                      enabled INTEGER NOT NULL DEFAULT 1,
@@ -885,6 +923,7 @@ impl TeamIamStore {
             migrate_legacy_grants_unique_constraint(conn)?;
             migrate_grants_expires_at(conn)?;
             migrate_grants_clearance_level(conn)?;
+            migrate_masking_rules_target_users(conn)?;
             migrate_mcp_schema(conn)
         })?;
         Ok(Self { backend: TeamIamBackend::Sqlite(db) })
@@ -2577,13 +2616,15 @@ impl TeamIamStore {
         db.with_connection(|conn| {
             let sql = if filter_cid.is_some() {
                 "SELECT id, tenant_id, connection_id, database_name, schema_name, table_name, column_expr,
-                        sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at
+                        sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at,
+                        COALESCE(target_users_json, '[]')
                  FROM team_masking_rules
                  WHERE connection_id = ?1
                  ORDER BY updated_at DESC, id ASC"
             } else {
                 "SELECT id, tenant_id, connection_id, database_name, schema_name, table_name, column_expr,
-                        sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at
+                        sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at,
+                        COALESCE(target_users_json, '[]')
                  FROM team_masking_rules
                  ORDER BY CASE WHEN connection_id = '*' THEN 0 ELSE 1 END, updated_at DESC, id ASC"
             };
@@ -2592,6 +2633,7 @@ impl TeamIamStore {
                 let col_expr_raw: String = row.get(6)?;
                 let alg_raw: String = row.get(8)?;
                 let desc_raw: String = row.get(10)?;
+                let target_users_raw: String = row.get(14)?;
                 let name = if desc_raw.trim().is_empty() { col_expr_raw.clone() } else { desc_raw };
                 Ok(DataMaskingRule {
                     id: row.get(0)?,
@@ -2602,6 +2644,7 @@ impl TeamIamStore {
                     schema_pattern: row.get(4)?,
                     table_pattern: row.get(5)?,
                     column_patterns: split_column_patterns(&col_expr_raw),
+                    target_user_ids: decode_target_users_json(&target_users_raw),
                     sensitivity_level: SensitivityLevel::from_i64(row.get::<_, i64>(7)?).max(SensitivityLevel::L2),
                     algorithm: MaskingAlgorithm::from_str_name(&alg_raw).unwrap_or(MaskingAlgorithm::Partial),
                     enabled: row.get::<_, i64>(9)? != 0,
@@ -2654,13 +2697,15 @@ impl TeamIamStore {
                        AND LOWER(database_name) = LOWER(?2)
                        AND LOWER(schema_name) = LOWER(?3)
                        AND LOWER(table_name) = LOWER(?4)
-                       AND LOWER(column_expr) = LOWER(?5)",
+                       AND LOWER(column_expr) = LOWER(?5)
+                       AND COALESCE(target_users_json, '[]') = ?6",
                     params![
                         norm.connection_id,
                         norm.database_pattern,
                         norm.schema_pattern,
                         norm.table_pattern,
-                        norm.column_expr
+                        norm.column_expr,
+                        norm.target_users_json
                     ],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
@@ -2673,15 +2718,16 @@ impl TeamIamStore {
                     tx.execute(
                         "UPDATE team_masking_rules
                          SET connection_id = ?1, database_name = ?2, schema_name = ?3, table_name = ?4,
-                             column_expr = ?5, sensitivity_level = ?6, algorithm = ?7, enabled = ?8,
-                             description = ?9, updated_at = ?10
-                         WHERE id = ?11",
+                             column_expr = ?5, target_users_json = ?6, sensitivity_level = ?7, algorithm = ?8,
+                             enabled = ?9, description = ?10, updated_at = ?11
+                         WHERE id = ?12",
                         params![
                             norm.connection_id,
                             norm.database_pattern,
                             norm.schema_pattern,
                             norm.table_pattern,
                             norm.column_expr,
+                            norm.target_users_json,
                             norm.sensitivity_level.as_i64(),
                             norm.algorithm.as_str(),
                             i64::from(norm.enabled),
@@ -2698,8 +2744,8 @@ impl TeamIamStore {
                     tx.execute(
                         "INSERT INTO team_masking_rules
                          (id, tenant_id, connection_id, database_name, schema_name, table_name, column_expr,
-                          sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                          target_users_json, sensitivity_level, algorithm, enabled, description, created_by, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
                         params![
                             new_id,
                             DEFAULT_TENANT_ID,
@@ -2708,6 +2754,7 @@ impl TeamIamStore {
                             norm.schema_pattern,
                             norm.table_pattern,
                             norm.column_expr,
+                            norm.target_users_json,
                             norm.sensitivity_level.as_i64(),
                             norm.algorithm.as_str(),
                             i64::from(norm.enabled),
@@ -2730,6 +2777,7 @@ impl TeamIamStore {
                 schema_pattern: norm.schema_pattern,
                 table_pattern: norm.table_pattern,
                 column_patterns: norm.column_patterns,
+                target_user_ids: norm.target_user_ids,
                 sensitivity_level: norm.sensitivity_level,
                 algorithm: norm.algorithm,
                 enabled: norm.enabled,
@@ -2995,6 +3043,14 @@ fn migrate_grants_clearance_level(conn: &rusqlite::Connection) -> Result<(), Str
     if !table_has_column(conn, "team_connection_grants", "clearance_level")? {
         conn.execute("ALTER TABLE team_connection_grants ADD COLUMN clearance_level INTEGER NOT NULL DEFAULT 1", [])
             .map_err(|e| format!("Failed to migrate team_connection_grants.clearance_level: {e}"))?;
+    }
+    Ok(())
+}
+
+fn migrate_masking_rules_target_users(conn: &rusqlite::Connection) -> Result<(), String> {
+    if !table_has_column(conn, "team_masking_rules", "target_users_json")? {
+        conn.execute("ALTER TABLE team_masking_rules ADD COLUMN target_users_json TEXT NOT NULL DEFAULT '[]'", [])
+            .map_err(|e| format!("Failed to migrate team_masking_rules.target_users_json: {e}"))?;
     }
     Ok(())
 }

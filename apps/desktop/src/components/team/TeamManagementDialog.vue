@@ -16,6 +16,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import LightTooltip from "@/components/ui/LightTooltip.vue";
 import PasswordInput from "@/components/ui/PasswordInput.vue";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { SearchableSelect } from "@/components/ui/searchable-select";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
@@ -259,6 +260,9 @@ const ruleDraftConnectionId = ref("*");
 const ruleDraftDatabasePattern = ref("*");
 const ruleDraftTablePattern = ref("*");
 const ruleDraftColumnsInput = ref("");
+const ruleDraftTargetUserIds = ref<string[]>([]);
+const ruleTargetUserPopoverOpen = ref(false);
+const ruleTargetUserSearch = ref("");
 const ruleDraftLevel = ref<SensitivityLevel>("L3");
 const ruleDraftAlgorithm = ref<MaskingAlgorithm>("partial");
 const ruleDraftEnabled = ref(true);
@@ -863,13 +867,114 @@ const ruleDraftDiscoveredDbs = computed<string[]>(() => {
   return connectionDatabasesMap.value[cid] ?? [];
 });
 
+const teamUserByIdMap = computed<Map<string, TeamUser>>(() => new Map(users.value.map((u) => [u.id, u])));
+
+const selectableMaskingUsers = computed<TeamUser[]>(() => {
+  const selectedSet = new Set(ruleDraftTargetUserIds.value);
+  return [...users.value]
+    .filter((u) => u.role !== "auditor" || selectedSet.has(u.id))
+    .sort((a, b) => {
+      if (a.role !== b.role) return a.role === "member" ? -1 : 1;
+      return a.username.localeCompare(b.username);
+    });
+});
+
+const filteredSelectableMaskingUsers = computed<TeamUser[]>(() => {
+  const kw = ruleTargetUserSearch.value.trim().toLowerCase();
+  if (!kw) return selectableMaskingUsers.value;
+  return selectableMaskingUsers.value.filter((u) => `${u.username} ${u.displayName} ${u.role}`.toLowerCase().includes(kw));
+});
+
+function formatMaskingTargetUserShort(userId: string): string {
+  const u = teamUserByIdMap.value.get(userId);
+  return u ? `@${u.username}` : isZh.value ? `已删除(${userId.slice(0, 6)})` : `Deleted(${userId.slice(0, 6)})`;
+}
+
+function formatRuleTargetUsersTooltip(userIds?: string[]): string {
+  if (!userIds || userIds.length === 0) {
+    return isZh.value ? "对全部受控用户生效（默认）" : "Applies to all governed users (default)";
+  }
+  return userIds
+    .map((uid) => {
+      const u = teamUserByIdMap.value.get(uid);
+      if (!u) return formatMaskingTargetUserShort(uid);
+      return u.displayName && u.displayName !== u.username ? `@${u.username} (${u.displayName})` : `@${u.username}`;
+    })
+    .join(", ");
+}
+
+const ruleDraftTargetUsersSummary = computed<string>(() => {
+  const ids = ruleDraftTargetUserIds.value;
+  if (ids.length === 0) {
+    return isZh.value ? "* 全部用户 (默认)" : "* All Users (Default)";
+  }
+  const head = ids.slice(0, 2).map(formatMaskingTargetUserShort).join(", ");
+  if (ids.length <= 2) return head;
+  return isZh.value ? `${head} 等 ${ids.length} 人` : `${head} +${ids.length - 2}`;
+});
+
+function toggleRuleDraftTargetUser(userId: string) {
+  const idx = ruleDraftTargetUserIds.value.indexOf(userId);
+  if (idx >= 0) {
+    ruleDraftTargetUserIds.value = ruleDraftTargetUserIds.value.filter((id) => id !== userId);
+  } else {
+    ruleDraftTargetUserIds.value = [...ruleDraftTargetUserIds.value, userId];
+  }
+}
+
+function selectAllMemberUsersForRuleDraft() {
+  ruleDraftTargetUserIds.value = selectableMaskingUsers.value.filter((u) => u.role === "member").map((u) => u.id);
+}
+
+function isGroupFullySelectedInRuleDraft(grp: TeamGroup): boolean {
+  const validIds = grp.memberUserIds.filter((uid) => teamUserByIdMap.value.get(uid)?.role !== "auditor");
+  if (validIds.length === 0) return false;
+  const set = new Set(ruleDraftTargetUserIds.value);
+  return validIds.every((uid) => set.has(uid));
+}
+
+function toggleGroupInRuleDraft(grp: TeamGroup) {
+  const validIds = grp.memberUserIds.filter((uid) => teamUserByIdMap.value.get(uid)?.role !== "auditor");
+  if (validIds.length === 0) return;
+  if (isGroupFullySelectedInRuleDraft(grp)) {
+    const removeSet = new Set(validIds);
+    ruleDraftTargetUserIds.value = ruleDraftTargetUserIds.value.filter((uid) => !removeSet.has(uid));
+  } else {
+    const merged = new Set([...ruleDraftTargetUserIds.value, ...validIds]);
+    ruleDraftTargetUserIds.value = [...merged];
+  }
+}
+
+const maskingTargetUsersTriggerClass = "flex h-8 w-full items-center justify-between gap-1.5 rounded-md border border-input bg-transparent px-2.5 py-1 text-xs shadow-xs transition-colors hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring cursor-pointer";
+
+function maskingAllUsersOptionClass(): string {
+  const base = "flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left transition-colors cursor-pointer";
+  return ruleDraftTargetUserIds.value.length === 0 ? `${base} dbx-choice-selected font-medium` : `${base} bg-muted/15 text-muted-foreground hover:bg-muted/40 hover:text-foreground`;
+}
+
+function maskingGroupChipClass(grp: TeamGroup): string {
+  const base = "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] cursor-pointer transition-colors";
+  return isGroupFullySelectedInRuleDraft(grp) ? `${base} dbx-choice-selected font-medium` : `${base} bg-muted/20 text-muted-foreground hover:bg-muted/50`;
+}
+
+function maskingUserRowClass(userId: string): string {
+  const base = "flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-muted/45 cursor-pointer";
+  return ruleDraftTargetUserIds.value.includes(userId) ? `${base} bg-primary/8` : base;
+}
+
+function maskingUserCheckboxClass(userId: string): string {
+  const base = "flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-xs border transition-colors";
+  return ruleDraftTargetUserIds.value.includes(userId) ? `${base} border-primary bg-primary text-primary-foreground` : `${base} border-muted-foreground/40`;
+}
+
 const filteredMaskingRules = computed<DataMaskingRule[]>(() => {
   const connFilter = maskingFilterConnectionId.value;
   const kw = maskingFilterKeyword.value.trim().toLowerCase();
   return maskingRules.value.filter((r) => {
     if (connFilter && r.connectionId !== connFilter) return false;
     if (kw) {
-      const hay = `${r.name} ${r.connectionId} ${r.databasePattern} ${r.tablePattern} ${r.columnPatterns.join(" ")}`.toLowerCase();
+      const userNames = (r.targetUserIds ?? []).map(formatMaskingTargetUserShort).join(" ");
+      const hay = `${r.name} ${r.connectionId} ${r.databasePattern} ${r.tablePattern} ${r.columnPatterns.join(" ")} ${userNames}`.toLowerCase();
       if (!hay.includes(kw)) return false;
     }
     return true;
@@ -883,6 +988,8 @@ function resetMaskingRuleDraft() {
   ruleDraftDatabasePattern.value = "*";
   ruleDraftTablePattern.value = "*";
   ruleDraftColumnsInput.value = "";
+  ruleDraftTargetUserIds.value = [];
+  ruleTargetUserSearch.value = "";
   ruleDraftLevel.value = "L3";
   ruleDraftAlgorithm.value = "partial";
   ruleDraftEnabled.value = true;
@@ -895,6 +1002,8 @@ function startEditMaskingRule(rule: DataMaskingRule) {
   ruleDraftDatabasePattern.value = rule.databasePattern || "*";
   ruleDraftTablePattern.value = rule.tablePattern || "*";
   ruleDraftColumnsInput.value = rule.columnPatterns.join(", ");
+  ruleDraftTargetUserIds.value = [...(rule.targetUserIds ?? [])];
+  ruleTargetUserSearch.value = "";
   ruleDraftLevel.value = normalizeSensitivityLevel(rule.sensitivityLevel) === "L1" ? "L3" : normalizeSensitivityLevel(rule.sensitivityLevel);
   ruleDraftAlgorithm.value = rule.algorithm;
   ruleDraftEnabled.value = rule.enabled;
@@ -951,6 +1060,7 @@ async function handleSubmitMaskingRule() {
       schemaPattern: "*",
       tablePattern: ruleDraftTablePattern.value.trim() || "*",
       columnPatterns: cols,
+      targetUserIds: ruleDraftTargetUserIds.value,
       sensitivityLevel: ruleDraftLevel.value,
       algorithm: ruleDraftAlgorithm.value,
       enabled: ruleDraftEnabled.value,
@@ -978,6 +1088,7 @@ async function handleToggleMaskingRuleEnabled(rule: DataMaskingRule, enabled: bo
       schemaPattern: rule.schemaPattern,
       tablePattern: rule.tablePattern,
       columnPatterns: rule.columnPatterns,
+      targetUserIds: rule.targetUserIds ?? [],
       sensitivityLevel: rule.sensitivityLevel,
       algorithm: rule.algorithm,
       enabled,
@@ -4608,18 +4719,68 @@ async function handleChangeOwnPassword() {
                   </div>
 
                   <div class="md:col-span-3 space-y-1">
-                    <Label class="text-[11px] text-muted-foreground">{{ isZh ? "规则名称 (可选)" : "Rule Name (optional)" }}</Label>
-                    <Input v-model="ruleDraftName" class="h-8 text-xs" :placeholder="isZh ? '如：手机号脱敏' : 'e.g. Phone Masking'" @keydown.enter.prevent="handleSubmitMaskingRule" />
+                    <Label class="text-[11px] text-muted-foreground">{{ isZh ? "生效用户 (可多选，默认全部)" : "Effective Users (multi-select)" }}</Label>
+                    <Popover v-model:open="ruleTargetUserPopoverOpen">
+                      <PopoverTrigger as-child>
+                        <button type="button" data-team-masking-target-users :class="maskingTargetUsersTriggerClass">
+                          <span class="flex items-center gap-1.5 min-w-0 truncate">
+                            <Users class="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                            <span class="truncate" :class="ruleDraftTargetUserIds.length > 0 ? 'font-medium text-primary' : ''">{{ ruleDraftTargetUsersSummary }}</span>
+                          </span>
+                          <ChevronDown class="h-3.5 w-3.5 shrink-0 opacity-60" />
+                        </button>
+                      </PopoverTrigger>
+                      <PopoverContent align="start" class="w-76 p-2.5 space-y-2 text-xs">
+                        <div class="flex items-center justify-between gap-1.5">
+                          <span class="font-semibold">{{ isZh ? "选择规则生效用户" : "Select Effective Users" }}</span>
+                          <div class="flex items-center gap-1">
+                            <button v-if="selectableMaskingUsers.some((u) => u.role === 'member')" type="button" class="rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-primary/10 cursor-pointer" @click="selectAllMemberUsersForRuleDraft">{{ isZh ? "全选成员" : "All Members" }}</button>
+                            <button v-if="ruleDraftTargetUserIds.length > 0" type="button" class="rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted cursor-pointer" @click="ruleDraftTargetUserIds = []">{{ isZh ? "恢复全部" : "Reset All" }}</button>
+                          </div>
+                        </div>
+
+                        <button type="button" :class="maskingAllUsersOptionClass()" @click="ruleDraftTargetUserIds = []">
+                          <span>{{ isZh ? "* 全部受控用户 (默认，不限特定账号)" : "* All Governed Users (Default)" }}</span>
+                          <Check v-if="ruleDraftTargetUserIds.length === 0" class="h-3.5 w-3.5 shrink-0 text-primary" />
+                        </button>
+
+                        <div v-if="groups.length > 0" class="flex flex-wrap items-center gap-1 pt-0.5">
+                          <span class="text-[11px] text-muted-foreground">{{ isZh ? "按组快选：" : "Groups:" }}</span>
+                          <button v-for="grp in groups" :key="`mr-grp-${grp.id}`" type="button" :class="maskingGroupChipClass(grp)" @click="toggleGroupInRuleDraft(grp)">
+                            <Check v-if="isGroupFullySelectedInRuleDraft(grp)" class="h-3 w-3 shrink-0" />
+                            <span>{{ grp.name }}</span>
+                          </button>
+                        </div>
+
+                        <Input v-if="selectableMaskingUsers.length > 4" v-model="ruleTargetUserSearch" class="h-7 text-xs" :placeholder="isZh ? '搜索用户名 / 姓名...' : 'Search username / name...'" />
+
+                        <div class="max-h-52 overflow-y-auto divide-y rounded-md border">
+                          <div v-if="filteredSelectableMaskingUsers.length === 0" class="px-3 py-4 text-center text-muted-foreground">{{ isZh ? "无匹配用户" : "No matching users" }}</div>
+                          <button v-for="u in filteredSelectableMaskingUsers" :key="`mr-usr-${u.id}`" type="button" role="checkbox" :aria-checked="ruleDraftTargetUserIds.includes(u.id)" :class="maskingUserRowClass(u.id)" @click="toggleRuleDraftTargetUser(u.id)">
+                            <div class="flex items-center gap-2 min-w-0">
+                              <span :class="maskingUserCheckboxClass(u.id)">
+                                <Check v-if="ruleDraftTargetUserIds.includes(u.id)" class="h-2.5 w-2.5" />
+                              </span>
+                              <span class="font-medium truncate">@{{ u.username }}</span>
+                              <span v-if="u.displayName && u.displayName !== u.username" class="text-muted-foreground truncate">({{ u.displayName }})</span>
+                            </div>
+                            <Badge variant="secondary" class="rounded px-1.5 py-0 text-[10px] shrink-0" :class="u.role === 'admin' ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' : ''">{{ u.role }}</Badge>
+                          </button>
+                        </div>
+
+                        <p class="text-[11px] text-muted-foreground leading-snug">{{ isZh ? "勾选具体用户后，本条规则仅对所选用户生效（未勾选用户不受限制；勾选管理员也会对该管理员生效）。" : "When specific users are checked, this rule applies only to them (including explicitly checked admins)." }}</p>
+                      </PopoverContent>
+                    </Popover>
                   </div>
 
-                  <div class="md:col-span-3 space-y-1">
-                    <Label class="text-[11px] text-muted-foreground">{{ isZh ? "敏感分级 (决定谁能看明文)" : "Sensitivity Level" }}</Label>
+                  <div class="md:col-span-2 space-y-1">
+                    <Label class="text-[11px] text-muted-foreground">{{ isZh ? "敏感分级" : "Sensitivity Level" }}</Label>
                     <Select :model-value="ruleDraftLevel" @update:model-value="(val) => (ruleDraftLevel = String(val) as SensitivityLevel)">
                       <SelectTrigger :class="`h-8 w-full ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部 (需 L2+ 明文许可)" : "L2 Internal (needs L2+)" }}</SelectItem>
-                        <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感 (需 L3+ 明文许可)" : "L3 Sensitive (needs L3+)" }}</SelectItem>
-                        <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密 (仅 L4 明文许可)" : "L4 Secret (needs L4)" }}</SelectItem>
+                        <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部 (需 L2+ 许可)" : "L2 Internal (needs L2+)" }}</SelectItem>
+                        <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感 (需 L3+ 许可)" : "L3 Sensitive (needs L3+)" }}</SelectItem>
+                        <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密 (仅 L4 许可)" : "L4 Secret (needs L4)" }}</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
@@ -4636,14 +4797,19 @@ async function handleChangeOwnPassword() {
                     </Select>
                   </div>
 
-                  <div class="md:col-span-3 flex items-center justify-end gap-1.5">
-                    <Button v-if="editingMaskingRuleId" size="sm" variant="ghost" class="h-8 px-2.5 text-xs" :disabled="maskingRuleSaving" @click="resetMaskingRuleDraft">
+                  <div class="md:col-span-2 space-y-1">
+                    <Label class="text-[11px] text-muted-foreground">{{ isZh ? "规则名称 (可选)" : "Rule Name (optional)" }}</Label>
+                    <Input v-model="ruleDraftName" class="h-8 text-xs" :placeholder="isZh ? '如：手机号脱敏' : 'e.g. Phone Masking'" @keydown.enter.prevent="handleSubmitMaskingRule" />
+                  </div>
+
+                  <div class="md:col-span-2 flex items-center justify-end gap-1.5">
+                    <Button v-if="editingMaskingRuleId" size="sm" variant="ghost" class="h-8 px-2 text-xs" :disabled="maskingRuleSaving" @click="resetMaskingRuleDraft">
                       {{ isZh ? "取消" : "Cancel" }}
                     </Button>
-                    <Button size="sm" class="h-8 px-3.5 text-xs flex-1 md:flex-none" :disabled="maskingRuleSaving || !ruleDraftColumnsInput.trim()" @click="handleSubmitMaskingRule">
+                    <Button size="sm" class="h-8 px-3 text-xs flex-1" :disabled="maskingRuleSaving || !ruleDraftColumnsInput.trim()" @click="handleSubmitMaskingRule">
                       <Loader2 v-if="maskingRuleSaving" class="h-3.5 w-3.5 animate-spin mr-1" />
                       <Plus v-else-if="!editingMaskingRuleId" class="h-3.5 w-3.5 mr-1" />
-                      {{ editingMaskingRuleId ? (isZh ? "保存规则修改" : "Update Rule") : isZh ? "添加脱敏规则" : "Add Rule" }}
+                      {{ editingMaskingRuleId ? (isZh ? "保存修改" : "Update") : isZh ? "添加规则" : "Add Rule" }}
                     </Button>
                   </div>
                 </div>
@@ -4676,6 +4842,7 @@ async function handleChangeOwnPassword() {
                         <th class="px-3 py-2 font-medium whitespace-nowrap w-16">{{ isZh ? "启用" : "Active" }}</th>
                         <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "规则名称" : "Rule Name" }}</th>
                         <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "生效范围 (连接 / 库 / 表)" : "Scope (Conn / DB / Table)" }}</th>
+                        <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "生效用户" : "Effective Users" }}</th>
                         <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "匹配敏感字段" : "Column Patterns" }}</th>
                         <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "敏感分级" : "Level" }}</th>
                         <th class="px-3 py-2 font-medium whitespace-nowrap">{{ isZh ? "脱敏方式" : "Algorithm" }}</th>
@@ -4684,7 +4851,7 @@ async function handleChangeOwnPassword() {
                     </thead>
                     <tbody>
                       <tr v-if="filteredMaskingRules.length === 0">
-                        <td colspan="7" class="px-4 py-10 text-center text-muted-foreground">
+                        <td colspan="8" class="px-4 py-10 text-center text-muted-foreground">
                           {{ isZh ? "暂无脱敏规则。点击上方「手机号 / 身份证 / 邮箱 / 密钥」模板可一键创建全局或指定连接的动态脱敏规则。" : "No masking rules configured yet. Click any template chip above to create your first rule." }}
                         </td>
                       </tr>
@@ -4702,6 +4869,15 @@ async function handleChangeOwnPassword() {
                             <span class="text-muted-foreground">/</span>
                             <span>{{ rule.tablePattern }}</span>
                           </div>
+                        </td>
+                        <td class="px-3 py-2 whitespace-nowrap">
+                          <Badge v-if="!rule.targetUserIds || rule.targetUserIds.length === 0" variant="outline" class="rounded px-1.5 py-0 text-[10px] text-muted-foreground">{{ isZh ? "* 全部用户" : "* All Users" }}</Badge>
+                          <LightTooltip v-else :text="formatRuleTargetUsersTooltip(rule.targetUserIds)">
+                            <div class="inline-flex flex-wrap items-center gap-1">
+                              <Badge v-for="uid in rule.targetUserIds.slice(0, 2)" :key="`${rule.id}-u-${uid}`" variant="secondary" class="rounded bg-primary/10 text-primary px-1.5 py-0 text-[10px] font-medium">{{ formatMaskingTargetUserShort(uid) }}</Badge>
+                              <Badge v-if="rule.targetUserIds.length > 2" variant="secondary" class="rounded px-1.5 py-0 text-[10px] text-muted-foreground">+{{ rule.targetUserIds.length - 2 }}</Badge>
+                            </div>
+                          </LightTooltip>
                         </td>
                         <td class="px-3 py-2 max-w-[260px]">
                           <div class="flex flex-wrap gap-1">

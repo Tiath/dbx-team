@@ -179,7 +179,7 @@ async fn start(
         let actor = team.require_principal().map_err(AppError::unauthorized)?;
         if !actor.is_system {
             let base_id = dbx_core::team::base_connection_id(&request.connection_id);
-            let engine = team.masking_engine();
+            let engine = team.masking_engine_for(&actor);
             if engine.is_active_for_connection(base_id) {
                 let clearance = team.effective_clearance_for(&actor, base_id, db_opt).map_err(AppError::forbidden)?;
                 if let Some(req_lvl) = engine.database_restricted_level(base_id, &request.database, clearance) {

@@ -641,7 +641,7 @@ pub async fn upsert_masking_rule(
             AuditCategory::Management,
             "IAM:UPSERT_MASKING_RULE",
             &format!(
-                "Saved masking rule id='{}' name='{}' scope='{}:{}.{}.{}' cols=[{}] level={} algo={} enabled={}",
+                "Saved masking rule id='{}' name='{}' scope='{}:{}.{}.{}' cols=[{}] users=[{}] level={} algo={} enabled={}",
                 rule.id,
                 rule.name,
                 rule.connection_id,
@@ -649,6 +649,7 @@ pub async fn upsert_masking_rule(
                 rule.schema_pattern,
                 rule.table_pattern,
                 rule.column_patterns.join(","),
+                if rule.target_user_ids.is_empty() { "*".to_string() } else { rule.target_user_ids.join(",") },
                 rule.sensitivity_level.as_str(),
                 rule.algorithm.as_str(),
                 rule.enabled
