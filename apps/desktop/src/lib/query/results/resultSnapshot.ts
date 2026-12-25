@@ -71,6 +71,7 @@ export function snapshotMetadata(result: SnapshotMetadata): SnapshotMetadata {
     spatial_columns: result.spatial_columns?.map((entry) => ({ column_index: entry.column_index, srid: entry.srid })),
     spatial_values: result.spatial_values?.map((row) => [...row]),
     large_value_cells: result.large_value_cells?.map((cell) => ({ ...cell })),
+    masked_columns: result.masked_columns?.map((col) => ({ ...col })),
     raw_key_cells: result.raw_key_cells?.map((cell) => ({ ...cell })),
     mongo_documents: result.mongo_documents ? clonePlain(result.mongo_documents) : undefined,
     mongo_copy_documents: result.mongo_copy_documents ? clonePlain(result.mongo_copy_documents) : undefined,

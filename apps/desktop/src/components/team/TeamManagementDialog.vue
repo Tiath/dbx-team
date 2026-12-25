@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowRight, CalendarClock, Check, CheckCircle2, ChevronDown, Clock, Copy, Database, Download, Eye, EyeOff, History, KeyRound, Loader2, Pencil, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Sparkles, Trash2, UserCheck, Users } from "@lucide/vue";
+import { ArrowRight, CalendarClock, Check, CheckCircle2, ChevronDown, ChevronRight, Clock, Copy, Database, Download, Eye, EyeOff, History, KeyRound, Loader2, Maximize2, Minimize2, Pencil, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Sparkles, Trash2, UserCheck, Users } from "@lucide/vue";
 import DangerConfirmDialog from "@/components/editor/DangerConfirmDialog.vue";
 import DatabaseIcon from "@/components/icons/DatabaseIcon.vue";
 import McpHttpClientConfigPanel from "@/components/settings/McpHttpClientConfigPanel.vue";
@@ -26,6 +26,20 @@ import { loadWebMcpHttpStatus, saveWebMcpHttpSettings, type WebMcpHttpStatus } f
 import { copyToClipboard } from "@/lib/common/clipboard";
 import type { McpHttpClientTab } from "@/lib/mcp/mcpConfigTemplates";
 import { defaultTeamWatermarkSettings, type AuthenticatedTeamUser, type TeamRole, type TeamWatermarkSettings, type WatermarkDensity } from "@/lib/startup/startupAuthentication";
+import {
+  clampAuditDetailPaneWidth,
+  createAuditAutoRefreshController,
+  DEFAULT_AUDIT_AUTO_REFRESH_SEC,
+  DEFAULT_AUDIT_DETAIL_PANE_RATIO,
+  formatAuditRefreshClock,
+  hasUnseenAuditFacetInEvents,
+  normalizeAuditAutoRefreshSec,
+  reconcileAuditDetailState,
+  resolveAuditRowClick,
+  shouldRunAuditAutoRefresh,
+  WIDE_AUDIT_DETAIL_PANE_RATIO,
+  type AuditAutoRefreshIntervalSec,
+} from "@/lib/team/auditAutoRefresh";
 import { buildAuditConnectionOptions, buildAuditEngineOptions, normalizeAuditDbType, resolveAuditEngineLabel, type AuditConnectionOption, type AuditEngineOption } from "@/lib/team/auditFilterOptions";
 import { buildEffectiveConnectionGrantItems, defaultCustomGrantExpirySec, formatGrantDeadlineMinute, mergeSensitivityLevels, normalizeSensitivityLevel } from "@/lib/team/grantValidity";
 import {
@@ -259,6 +273,19 @@ const auditTotal = ref(0);
 const auditOffset = ref(0);
 const auditLimit = 50;
 const selectedAuditEvent = ref<AuditEvent | null>(null);
+const auditDetailExpanded = ref(false);
+const auditDetailWideMode = ref(false);
+const auditSplitContainerRef = ref<HTMLElement | null>(null);
+const auditDetailWidthPx = ref<number | null>(null);
+const isResizingAuditDetail = ref(false);
+let auditResizeStartX = 0;
+let auditResizeStartWidth = 0;
+const auditAutoRefreshSec = ref<AuditAutoRefreshIntervalSec>(DEFAULT_AUDIT_AUTO_REFRESH_SEC);
+const auditSilentRefreshing = ref(false);
+const auditLastRefreshedAtMs = ref(0);
+const isDocumentHidden = ref(typeof document !== "undefined" ? document.visibilityState === "hidden" : false);
+let auditQuerySeq = 0;
+let lastCommittedAuditFilter: AuditQueryFilter | null = null;
 const verifyResult = ref<AuditChainVerifyResult | null>(null);
 const auditFacets = ref<AuditFacetsResponse>({ dbTypes: [], connections: [] });
 const auditFilterUsername = ref("");
@@ -466,7 +493,15 @@ const filteredGrants = computed<ConnectionGrant[]>(() => {
   });
 });
 
-const highlightedSelectedStatement = computed<string>(() => (selectedAuditEvent.value ? highlightSql(selectedAuditEvent.value.statementText) : ""));
+const highlightedSelectedStatement = computed<string>(() => (auditDetailExpanded.value && selectedAuditEvent.value ? highlightSql(selectedAuditEvent.value.statementText) : ""));
+const auditLastRefreshedClock = computed<string>(() => formatAuditRefreshClock(auditLastRefreshedAtMs.value));
+const auditDetailPaneStyle = computed<Record<string, string>>(() => {
+  if (auditDetailWidthPx.value !== null) {
+    return { "--audit-detail-w": `${auditDetailWidthPx.value}px` };
+  }
+  const pct = auditDetailWideMode.value ? Math.round(WIDE_AUDIT_DETAIL_PANE_RATIO * 100) : Math.round(DEFAULT_AUDIT_DETAIL_PANE_RATIO * 100);
+  return { "--audit-detail-w": `${pct}%` };
+});
 
 const confirmDialogMeta = computed(() => {
   const action = pendingDangerAction.value;
@@ -2003,22 +2038,156 @@ async function loadAuditFilterContext() {
 
 async function loadAuditPage(resetOffset = false) {
   if (resetOffset) auditOffset.value = 0;
+  const filter = buildAuditFilter();
+  lastCommittedAuditFilter = { ...filter };
+  const requestSeq = ++auditQuerySeq;
+  auditAutoRefreshController.resetTimer();
   loading.value = true;
   clearMessages();
   try {
-    const page = await queryAuditEvents(buildAuditFilter());
+    const page = await queryAuditEvents(filter);
+    if (requestSeq !== auditQuerySeq) return;
     auditItems.value = page.items;
     auditTotal.value = page.total;
-    if (selectedAuditEvent.value) {
-      selectedAuditEvent.value = page.items.find((item) => item.eventId === selectedAuditEvent.value?.eventId) ?? page.items[0] ?? null;
-    } else {
-      selectedAuditEvent.value = page.items[0] ?? null;
-    }
+    auditLastRefreshedAtMs.value = Date.now();
+    const reconciled = reconcileAuditDetailState(selectedAuditEvent.value, auditDetailExpanded.value, page.items, { silent: false });
+    selectedAuditEvent.value = reconciled.selected;
+    auditDetailExpanded.value = reconciled.expanded;
   } catch (err) {
+    if (requestSeq !== auditQuerySeq) return;
     errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
-    loading.value = false;
+    if (requestSeq === auditQuerySeq) {
+      loading.value = false;
+    }
   }
+}
+
+async function refreshAuditSilently(options?: { forceFacets?: boolean }) {
+  if (loading.value) return;
+  const filter = lastCommittedAuditFilter ? { ...lastCommittedAuditFilter } : buildAuditFilter();
+  const requestSeq = ++auditQuerySeq;
+  auditSilentRefreshing.value = true;
+  try {
+    const page = await queryAuditEvents(filter);
+    if (requestSeq !== auditQuerySeq) return;
+    auditItems.value = page.items;
+    auditTotal.value = page.total;
+    auditLastRefreshedAtMs.value = Date.now();
+    const reconciled = reconcileAuditDetailState(selectedAuditEvent.value, auditDetailExpanded.value, page.items, { silent: true });
+    selectedAuditEvent.value = reconciled.selected;
+    auditDetailExpanded.value = reconciled.expanded;
+
+    const knownDbTypes = new Set(auditEngineOptions.value.map((opt) => opt.dbType));
+    const knownConnectionIds = new Set(allAuditConnectionMap.value.keys());
+    if (options?.forceFacets || hasUnseenAuditFacetInEvents(page.items, knownDbTypes, knownConnectionIds)) {
+      await loadAuditFilterContext();
+    }
+  } catch {
+    /* keep current audit list on transient background refresh error */
+  } finally {
+    if (requestSeq === auditQuerySeq) {
+      auditSilentRefreshing.value = false;
+    }
+  }
+}
+
+function canAutoRefreshAudit(): boolean {
+  return shouldRunAuditAutoRefresh({
+    open: props.open,
+    active: props.active,
+    activeTab: activeTab.value,
+    initialized: initializedOnce.value,
+    intervalSec: auditAutoRefreshSec.value,
+    documentHidden: isDocumentHidden.value,
+  });
+}
+
+const auditAutoRefreshController = createAuditAutoRefreshController({
+  canRefresh: canAutoRefreshAudit,
+  getIntervalMs: () => auditAutoRefreshSec.value * 1000,
+  isBusy: () => loading.value || auditSilentRefreshing.value,
+  onRefresh: () => refreshAuditSilently(),
+});
+
+function onSelectAuditAutoRefresh(val: unknown) {
+  auditAutoRefreshSec.value = normalizeAuditAutoRefreshSec(val);
+}
+
+function handleAuditRowClick(ev: AuditEvent) {
+  const next = resolveAuditRowClick(selectedAuditEvent.value, auditDetailExpanded.value, ev);
+  selectedAuditEvent.value = next.selected;
+  auditDetailExpanded.value = next.expanded;
+}
+
+function collapseAuditDetailPane() {
+  auditDetailExpanded.value = false;
+}
+
+function expandLastSelectedAuditDetail() {
+  const target = selectedAuditEvent.value ?? auditItems.value[0] ?? null;
+  if (!target) return;
+  selectedAuditEvent.value = target;
+  auditDetailExpanded.value = true;
+}
+
+function auditSplitContainerWidth(): number {
+  return auditSplitContainerRef.value?.getBoundingClientRect().width ?? 0;
+}
+
+function toggleAuditDetailWideMode() {
+  auditDetailWideMode.value = !auditDetailWideMode.value;
+  const containerWidth = auditSplitContainerWidth();
+  if (containerWidth > 0) {
+    const ratio = auditDetailWideMode.value ? WIDE_AUDIT_DETAIL_PANE_RATIO : DEFAULT_AUDIT_DETAIL_PANE_RATIO;
+    auditDetailWidthPx.value = clampAuditDetailPaneWidth(containerWidth, null, ratio);
+  } else {
+    auditDetailWidthPx.value = null;
+  }
+}
+
+function startAuditDetailResize(event: MouseEvent) {
+  const containerWidth = auditSplitContainerWidth();
+  if (containerWidth <= 0) return;
+  event.preventDefault();
+  const fallbackRatio = auditDetailWideMode.value ? WIDE_AUDIT_DETAIL_PANE_RATIO : DEFAULT_AUDIT_DETAIL_PANE_RATIO;
+  isResizingAuditDetail.value = true;
+  auditResizeStartX = event.clientX;
+  auditResizeStartWidth = clampAuditDetailPaneWidth(containerWidth, auditDetailWidthPx.value, fallbackRatio);
+  auditDetailWidthPx.value = auditResizeStartWidth;
+  document.body.classList.add("select-none", "cursor-col-resize");
+  window.addEventListener("mousemove", moveAuditDetailResize);
+  window.addEventListener("mouseup", endAuditDetailResize);
+}
+
+function moveAuditDetailResize(event: MouseEvent) {
+  if (!isResizingAuditDetail.value) return;
+  const containerWidth = auditSplitContainerWidth();
+  if (containerWidth <= 0) return;
+  const deltaLeft = auditResizeStartX - event.clientX;
+  auditDetailWidthPx.value = clampAuditDetailPaneWidth(containerWidth, auditResizeStartWidth + deltaLeft);
+}
+
+function endAuditDetailResize() {
+  if (!isResizingAuditDetail.value) return;
+  isResizingAuditDetail.value = false;
+  if (typeof document !== "undefined") {
+    document.body.classList.remove("select-none", "cursor-col-resize");
+  }
+  if (typeof window !== "undefined") {
+    window.removeEventListener("mousemove", moveAuditDetailResize);
+    window.removeEventListener("mouseup", endAuditDetailResize);
+  }
+}
+
+function resetAuditDetailWidth() {
+  auditDetailWideMode.value = false;
+  auditDetailWidthPx.value = null;
+}
+
+function handleDocumentVisibilityChange() {
+  if (typeof document === "undefined") return;
+  isDocumentHidden.value = document.visibilityState === "hidden";
 }
 
 async function loadAdminData() {
@@ -2117,10 +2286,19 @@ onMounted(() => {
   expiryClockTimer = setInterval(() => {
     nowUnixSec.value = Math.floor(Date.now() / 1000);
   }, 15_000);
+  if (typeof document !== "undefined") {
+    isDocumentHidden.value = document.visibilityState === "hidden";
+    document.addEventListener("visibilitychange", handleDocumentVisibilityChange);
+  }
 });
 
 onBeforeUnmount(() => {
   if (expiryClockTimer) clearInterval(expiryClockTimer);
+  auditAutoRefreshController.stop();
+  endAuditDetailResize();
+  if (typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", handleDocumentVisibilityChange);
+  }
 });
 
 async function handleSaveWatermarkSettings() {
@@ -2160,11 +2338,17 @@ watch(
   async (open) => {
     if (!open) {
       initializedOnce.value = false;
+      auditDetailExpanded.value = false;
+      selectedAuditEvent.value = null;
+      auditAutoRefreshController.stop();
+      endAuditDetailResize();
       return;
     }
     clearMessages();
     resetDatabaseDiscoveryState();
     verifyResult.value = null;
+    auditDetailExpanded.value = false;
+    selectedAuditEvent.value = null;
     if (props.currentUser?.mustChangePassword) {
       activeTab.value = "profile";
     } else if (!availableTabs.value.some((tab) => tab.id === activeTab.value)) {
@@ -2172,6 +2356,7 @@ watch(
     }
     await Promise.all([loadAuditFilterContext(), loadAuditPage(true), loadProfileGrants(), isAdmin.value ? loadAdminData() : Promise.resolve()]);
     initializedOnce.value = true;
+    auditAutoRefreshController.resetTimer();
   },
   { immediate: true },
 );
@@ -2179,21 +2364,24 @@ watch(
 watch(
   () => props.active,
   async (active) => {
-    if (!active || !props.open || !initializedOnce.value) return;
-    try {
-      const [, page] = await Promise.all([loadAuditFilterContext(), queryAuditEvents(buildAuditFilter())]);
-      auditItems.value = page.items;
-      auditTotal.value = page.total;
-      if (selectedAuditEvent.value) {
-        selectedAuditEvent.value = page.items.find((item) => item.eventId === selectedAuditEvent.value?.eventId) ?? page.items[0] ?? null;
-      } else {
-        selectedAuditEvent.value = page.items[0] ?? null;
-      }
-    } catch {
-      /* keep current audit list on transient background refresh error */
+    if (!props.open || !initializedOnce.value) return;
+    if (!active) {
+      auditAutoRefreshController.sync();
+      return;
+    }
+    auditAutoRefreshController.resetTimer();
+    if (activeTab.value === "audit") {
+      await refreshAuditSilently({ forceFacets: true });
+    } else {
+      await loadAuditFilterContext();
     }
   },
 );
+
+watch([activeTab, auditAutoRefreshSec, isDocumentHidden], () => {
+  if (!props.open || !initializedOnce.value) return;
+  auditAutoRefreshController.sync({ refreshOnResume: true });
+});
 
 async function copySelectedAuditStatement() {
   if (!selectedAuditEvent.value) return;
@@ -2850,15 +3038,35 @@ async function handleChangeOwnPassword() {
               </Button>
               <Button size="sm" variant="ghost" class="h-8 text-xs" :disabled="loading" @click="resetAuditFilters">{{ isZh ? "重置" : "Reset" }}</Button>
 
-              <div v-if="canViewGlobalAudit" class="ml-auto flex items-center gap-2">
-                <Button size="sm" variant="outline" class="h-8 text-xs" :disabled="loading" @click="handleVerifyChain">
-                  <ShieldCheck class="h-3.5 w-3.5 mr-1" />
-                  {{ isZh ? "校验哈希链" : "Verify Hash Chain" }}
-                </Button>
-                <Button size="sm" variant="outline" class="h-8 text-xs" :disabled="loading" @click="handleExportAuditCsv">
-                  <Download class="h-3.5 w-3.5 mr-1" />
-                  {{ isZh ? "导出 CSV" : "Export CSV" }}
-                </Button>
+              <div class="ml-auto flex flex-wrap items-center gap-2">
+                <Select :model-value="String(auditAutoRefreshSec)" @update:model-value="onSelectAuditAutoRefresh">
+                  <SelectTrigger data-team-audit-auto-refresh :class="`h-8 w-auto min-w-[132px] ${teamSelectTriggerClass}`">
+                    <RefreshCw v-if="auditSilentRefreshing" class="size-3.5 shrink-0 animate-spin text-primary" />
+                    <span v-else-if="auditAutoRefreshSec > 0" class="relative flex h-2 w-2 shrink-0">
+                      <span class="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                      <span class="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+                    </span>
+                    <Clock v-else class="size-3.5 shrink-0 text-muted-foreground" />
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="0" class="text-xs">{{ isZh ? "自动刷新：关闭" : "Auto: Off" }}</SelectItem>
+                    <SelectItem value="3" class="text-xs">{{ isZh ? "自动刷新：3 秒" : "Auto: 3s" }}</SelectItem>
+                    <SelectItem value="5" class="text-xs">{{ isZh ? "自动刷新：5 秒" : "Auto: 5s" }}</SelectItem>
+                    <SelectItem value="10" class="text-xs">{{ isZh ? "自动刷新：10 秒" : "Auto: 10s" }}</SelectItem>
+                    <SelectItem value="30" class="text-xs">{{ isZh ? "自动刷新：30 秒" : "Auto: 30s" }}</SelectItem>
+                  </SelectContent>
+                </Select>
+                <template v-if="canViewGlobalAudit">
+                  <Button size="sm" variant="outline" class="h-8 text-xs" :disabled="loading" @click="handleVerifyChain">
+                    <ShieldCheck class="h-3.5 w-3.5 mr-1" />
+                    {{ isZh ? "校验哈希链" : "Verify Hash Chain" }}
+                  </Button>
+                  <Button size="sm" variant="outline" class="h-8 text-xs" :disabled="loading" @click="handleExportAuditCsv">
+                    <Download class="h-3.5 w-3.5 mr-1" />
+                    {{ isZh ? "导出 CSV" : "Export CSV" }}
+                  </Button>
+                </template>
               </div>
             </div>
 
@@ -2868,8 +3076,8 @@ async function handleChangeOwnPassword() {
               <span>{{ verifyResult.message }} ({{ isZh ? `已校验 ${verifyResult.checkedCount} 条审计记录` : `Verified ${verifyResult.checkedCount} events` }})</span>
             </div>
 
-            <div class="flex-1 min-h-0 grid grid-cols-12 gap-3 overflow-hidden">
-              <div class="col-span-7 border rounded-lg flex flex-col min-h-0 overflow-hidden">
+            <div ref="auditSplitContainerRef" class="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden" :class="auditDetailExpanded ? 'gap-2 lg:gap-0' : ''" :style="auditDetailPaneStyle">
+              <div class="flex-1 min-w-0 border rounded-lg flex flex-col min-h-0 overflow-hidden">
                 <div class="flex-1 overflow-auto">
                   <table class="w-full text-xs">
                     <thead class="sticky top-0 z-10 bg-muted/90 backdrop-blur border-b text-left text-muted-foreground">
@@ -2880,15 +3088,27 @@ async function handleChangeOwnPassword() {
                         <th class="px-2.5 py-2 font-medium whitespace-nowrap">{{ isZh ? "引擎 / 库" : "Engine / DB" }}</th>
                         <th class="px-2.5 py-2 font-medium whitespace-nowrap">{{ isZh ? "操作" : "Action" }}</th>
                         <th class="px-2.5 py-2 font-medium whitespace-nowrap">{{ isZh ? "决策 / 状态" : "Decision" }}</th>
-                        <th class="px-2.5 py-2 font-medium whitespace-nowrap">{{ isZh ? "语句摘要" : "Statement" }}</th>
+                        <th class="px-2.5 py-2 font-medium whitespace-nowrap">
+                          <div class="flex items-center justify-between gap-2">
+                            <span>{{ isZh ? "语句摘要" : "Statement" }}</span>
+                            <span v-if="!auditDetailExpanded && auditItems.length > 0" class="text-[11px] font-normal text-muted-foreground/80">{{ isZh ? "点击具体日志语句展开详情" : "Click statement to expand details" }}</span>
+                          </div>
+                        </th>
                       </tr>
                     </thead>
                     <tbody>
                       <tr v-if="auditItems.length === 0">
                         <td colspan="7" class="px-4 py-10 text-center text-muted-foreground">{{ isZh ? "暂无匹配的审计记录" : "No matching audit events" }}</td>
                       </tr>
-                      <tr v-for="ev in auditItems" :key="ev.eventId" class="border-b last:border-b-0 cursor-pointer transition-colors hover:bg-muted/50" :class="{ 'bg-primary/10': selectedAuditEvent?.eventId === ev.eventId }" @click="selectedAuditEvent = ev">
-                        <td class="px-2.5 py-2 font-mono text-muted-foreground">{{ ev.seq }}</td>
+                      <tr
+                        v-for="ev in auditItems"
+                        :key="ev.eventId"
+                        data-team-audit-row
+                        class="group/row border-b last:border-b-0 cursor-pointer transition-colors hover:bg-muted/50"
+                        :class="{ 'bg-primary/10': auditDetailExpanded && selectedAuditEvent?.eventId === ev.eventId }"
+                        @click="handleAuditRowClick(ev)"
+                      >
+                        <td class="px-2.5 py-2 font-mono text-muted-foreground whitespace-nowrap">{{ ev.seq }}</td>
                         <td class="px-2.5 py-2 whitespace-nowrap">{{ formatTimeMs(ev.tsStartMs) }}</td>
                         <td class="px-2.5 py-2 font-medium whitespace-nowrap">
                           <span>{{ ev.username }}</span>
@@ -2922,15 +3142,28 @@ async function handleChangeOwnPassword() {
                             </Badge>
                           </div>
                         </td>
-                        <td class="px-2.5 py-2 max-w-[220px]">
-                          <TruncatedTextTooltip :text="ev.statementText" class="block max-w-[220px] font-mono text-[11px]" />
+                        <td class="px-2.5 py-2 w-full max-w-0 min-w-[200px]">
+                          <div class="flex items-center gap-1.5 min-w-0">
+                            <TruncatedTextTooltip :text="ev.statementText" class="block flex-1 min-w-0 font-mono text-[11px] transition-colors group-hover/row:text-primary" />
+                            <ChevronRight
+                              class="h-3.5 w-3.5 shrink-0 text-muted-foreground/60 transition-all duration-150 group-hover/row:text-primary"
+                              :class="auditDetailExpanded && selectedAuditEvent?.eventId === ev.eventId ? 'rotate-180 text-primary opacity-100' : 'opacity-0 group-hover/row:opacity-100'"
+                            />
+                          </div>
                         </td>
                       </tr>
                     </tbody>
                   </table>
                 </div>
-                <div class="border-t px-3 py-2 flex items-center justify-between text-xs bg-muted/20 shrink-0">
-                  <span class="text-muted-foreground">{{ isZh ? `共 ${auditTotal} 条记录` : `Total ${auditTotal} events` }}</span>
+                <div class="border-t px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs bg-muted/20 shrink-0">
+                  <div class="flex flex-wrap items-center gap-2 text-muted-foreground">
+                    <span>{{ isZh ? `共 ${auditTotal} 条记录` : `Total ${auditTotal} events` }}</span>
+                    <span v-if="auditLastRefreshedClock" class="text-[11px] text-muted-foreground/80">· {{ isZh ? `最后更新 ${auditLastRefreshedClock}` : `Updated ${auditLastRefreshedClock}` }}</span>
+                    <button v-if="!auditDetailExpanded && (selectedAuditEvent || auditItems.length > 0)" type="button" class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-primary/10 transition-colors cursor-pointer" @click="expandLastSelectedAuditDetail">
+                      <Eye class="h-3 w-3" />
+                      <span>{{ selectedAuditEvent ? (isZh ? `展开详情 (#${selectedAuditEvent.seq})` : `Show Detail (#${selectedAuditEvent.seq})`) : isZh ? "展开最新详情" : "Show Latest Detail" }}</span>
+                    </button>
+                  </div>
                   <div class="flex items-center gap-2">
                     <Button
                       size="sm"
@@ -2960,10 +3193,36 @@ async function handleChangeOwnPassword() {
                 </div>
               </div>
 
-              <div class="col-span-5 border rounded-lg p-3.5 overflow-auto flex flex-col gap-2.5 bg-muted/10">
-                <div class="text-xs font-semibold flex items-center justify-between border-b pb-2">
-                  <span>{{ isZh ? "执行审计详情 (脱敏语句 · 不记录结果集)" : "Audit Event Detail (Redacted · No Result Set)" }}</span>
-                  <span v-if="selectedAuditEvent" class="font-mono text-muted-foreground">#{{ selectedAuditEvent.seq }}</span>
+              <button
+                v-if="auditDetailExpanded"
+                type="button"
+                class="group hidden lg:flex w-3 shrink-0 cursor-col-resize items-center justify-center focus-visible:outline-none"
+                :aria-label="isZh ? '拖拽调整审计详情栏宽度（双击还原默认宽度）' : 'Drag to resize audit detail pane (double-click to reset)'"
+                :title="isZh ? '拖拽调整宽度 · 双击还原' : 'Drag to resize · Double-click to reset'"
+                @mousedown="startAuditDetailResize"
+                @dblclick.stop="resetAuditDetailWidth"
+              >
+                <span class="h-8 w-1 rounded-full transition-colors" :class="isResizingAuditDetail ? 'bg-primary' : 'bg-border group-hover:bg-primary/60'" />
+              </button>
+
+              <div v-if="auditDetailExpanded" data-team-audit-detail-pane class="w-full lg:w-[var(--audit-detail-w)] lg:min-w-[320px] lg:max-w-[68%] lg:shrink-0 border rounded-lg p-3.5 overflow-auto flex flex-col gap-2.5 bg-muted/10">
+                <div class="text-xs font-semibold flex items-center justify-between gap-2 border-b pb-2">
+                  <div class="flex items-center gap-2 min-w-0">
+                    <span class="truncate">{{ isZh ? "执行审计详情 (脱敏语句 · 不记录结果集)" : "Audit Event Detail (Redacted · No Result Set)" }}</span>
+                    <span v-if="selectedAuditEvent" class="font-mono text-muted-foreground shrink-0">#{{ selectedAuditEvent.seq }}</span>
+                  </div>
+                  <div class="flex items-center gap-1 shrink-0">
+                    <LightTooltip :text="auditDetailWideMode ? (isZh ? '还原标准宽度' : 'Standard width') : isZh ? '加宽详情栏' : 'Widen detail pane'">
+                      <Button variant="ghost" size="icon-xs" class="hidden lg:inline-flex h-6 w-6 text-muted-foreground hover:text-foreground" @click="toggleAuditDetailWideMode">
+                        <Minimize2 v-if="auditDetailWideMode" class="h-3.5 w-3.5" />
+                        <Maximize2 v-else class="h-3.5 w-3.5" />
+                      </Button>
+                    </LightTooltip>
+                    <Button variant="ghost" size="sm" data-team-audit-detail-collapse class="h-6 px-2 text-xs font-normal text-muted-foreground hover:text-foreground" @click="collapseAuditDetailPane">
+                      <ChevronRight class="h-3.5 w-3.5 mr-0.5" />
+                      {{ isZh ? "收起" : "Collapse" }}
+                    </Button>
+                  </div>
                 </div>
                 <div v-if="!selectedAuditEvent" class="flex-1 flex items-center justify-center text-xs text-muted-foreground">
                   {{ isZh ? "点击左侧任意审计记录查看完整执行 SQL / 命令详情" : "Select an audit event on the left to inspect full statement details" }}

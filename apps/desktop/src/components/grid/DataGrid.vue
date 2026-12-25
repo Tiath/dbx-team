@@ -565,7 +565,7 @@ async function hydrateLargeValueCell(rowId: number, columnIndex: number): Promis
   return largeValueRuntime?.hydrateLargeValueCell(rowId, columnIndex) ?? false;
 }
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
 
 // Header chrome strings depend only on the locale. Resolving them inside the per-column v-for costs a
 // vue-i18n call per label per column on every render and for every freshly mounted grid.

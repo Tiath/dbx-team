@@ -1551,7 +1551,7 @@ pub fn team_mask_document_query_result(
     connection_id: &str,
     database: &str,
     collection: Option<&str>,
-    result: &mut dbx_driver_support::document_result::DocumentQueryResult,
+    result: &mut crate::db::document_result::DocumentQueryResult,
     ticket: Option<&AuditTicket>,
 ) {
     let Some(team) = state.team_runtime() else {
@@ -1613,7 +1613,7 @@ pub fn team_mask_mongo_distinct_result(
     database: &str,
     collection: &str,
     field: &str,
-    result: &mut dbx_driver_support::document_result::DocumentQueryResult,
+    result: &mut crate::db::document_result::DocumentQueryResult,
     ticket: Option<&AuditTicket>,
 ) {
     team_mask_document_query_result(state, connection_id, database, Some(collection), result, ticket);
