@@ -18,7 +18,7 @@ import type { ComponentUpdateCategory } from "@/composables/useComponentUpdates"
 import { currentLocale } from "@/i18n";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { displayAppVersion } from "@/lib/app/promotedBuild";
-import { changelogLangFromLocale, createLatestRequestGuard, fetchChangelogIndex, type ChangelogReleaseSummary } from "@/lib/app/changelog";
+import { CHANGELOG_MARKDOWN_CLASS, changelogLangFromLocale, createLatestRequestGuard, fetchChangelogIndex, renderChangelogMarkdownHtml, type ChangelogReleaseSummary } from "@/lib/app/changelog";
 import DriverInstallProgressCircle from "@/components/config/DriverInstallProgressCircle.vue";
 import ChangelogPanel from "@/components/settings/ChangelogPanel.vue";
 import { driverInstallProgressPercent, formatDriverInstallProgressText, type DriverInstallProgress } from "@/lib/connection/driverInstallProgressUi";
@@ -96,7 +96,7 @@ const { t, locale } = useI18n();
 const settingsStore = useSettingsStore();
 const isDesktop = isTauriRuntime() || isUpdatePreviewMockEnabled();
 const selectedTab = ref<UpdateTab>("app");
-const renderedNotes = ref("");
+const renderedNotes = computed(() => (props.updateInfo?.release_notes ? renderChangelogMarkdownHtml(props.updateInfo.release_notes) : ""));
 
 // Native download and install actions stay available without a remote offer (#13562).
 const hasAppUpdate = computed(() => props.isDownloadingUpdate || props.updateDownloaded || props.updateReady || props.updateInfo?.update_available === true);
@@ -353,33 +353,6 @@ function handleReleaseNotesClick(event: MouseEvent) {
   if (!url || !/^https?:\/\//i.test(url)) return;
   openExternalUrl(url);
 }
-
-watch(
-  () => props.updateInfo?.release_notes,
-  async (notes) => {
-    if (!notes) {
-      renderedNotes.value = "";
-      return;
-    }
-    const { Marked } = await import("marked");
-    const escapeHtml = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-    const marked = new Marked({
-      breaks: true,
-      gfm: true,
-      renderer: {
-        html: ({ text }) => escapeHtml(text),
-        link({ href, tokens }) {
-          const text = this.parser.parseInline(tokens);
-          return /^https?:\/\//i.test(href) ? `<a href="${escapeHtml(href)}" rel="noopener noreferrer">${text}</a>` : text;
-        },
-        image: ({ text }) => escapeHtml(text),
-      },
-    });
-    // 已发布正文里的 HTML 注释（如 CNB 镜像幂等标记）在 GitHub 上不可见，转义前先剥离，避免以字面文本露出
-    renderedNotes.value = marked.parse(notes.replace(/<!--[\s\S]*?-->/g, "")) as string;
-  },
-  { immediate: true },
-);
 </script>
 
 <template>
@@ -475,12 +448,7 @@ watch(
                 </template>
                 <template v-else>{{ updateCheckMessage || t("updates.upToDate", { version: displayAppVersion(updateInfo?.current_version || "") }) }}</template>
               </p>
-              <div
-                v-if="updateInfo?.update_available && updateInfo.release_notes"
-                class="max-h-64 overflow-auto rounded-md border bg-muted/30 p-3 text-xs [&_h1]:mb-1 [&_h1]:text-sm [&_h1]:font-semibold [&_h2]:mb-1 [&_h2]:text-sm [&_h2]:font-semibold [&_h3]:mb-1 [&_h3]:text-xs [&_h3]:font-semibold [&_ol]:my-1 [&_ol]:list-decimal [&_ol]:pl-4 [&_p]:my-1 [&_ul]:my-1 [&_ul]:list-disc [&_ul]:pl-4 [&_li]:my-0.5 [&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_code]:py-0.5 [&_code]:text-[11px] [&_a]:text-primary [&_a]:underline"
-                v-html="renderedNotes"
-                @click="handleReleaseNotesClick"
-              />
+              <div v-if="updateInfo?.update_available && updateInfo.release_notes" data-native-clipboard :class="`max-h-64 overflow-auto rounded-md border bg-muted/30 p-3 ${CHANGELOG_MARKDOWN_CLASS}`" v-html="renderedNotes" @click="handleReleaseNotesClick" />
               <p v-if="!isDesktop && updateInfo?.update_available" class="text-xs text-muted-foreground">
                 {{ t("updates.dockerUsersRun") }}
                 <code class="rounded bg-muted px-1 py-0.5 text-[11px]">docker compose pull && docker compose up -d</code>

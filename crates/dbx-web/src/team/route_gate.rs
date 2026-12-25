@@ -528,4 +528,59 @@ mod tests {
             unclassified.join("\n")
         );
     }
+
+    #[test]
+    fn team_release_changelog_preserves_fenced_code_blocks_and_cli_flags() {
+        let body = "\
+## DBX Team Edition v0.6.84-team.5.2
+
+Enterprise multi-tenant IAM built on `v0.6.84`.
+
+### 本次更新亮点 / What's New
+
+- **路由网关修复**：修正 `/api/document-store/*` 匹配规则。
+
+### 1. Single-Node Quick Start
+
+```bash
+curl -fsSLO https://github.com/Tiath/dbx-team/releases/download/v0.6.84-team.5.2/docker-compose.yml
+DBX_ADMIN_PASSWORD='ChangeMe!' docker compose up -d
+```
+
+### 2. Kubernetes HA
+
+```bash
+helm upgrade --install dbx-team ./deploy/helm/dbx-team \\
+  -n dbx-team --create-namespace \\
+  --set mode=cluster --set replicaCount=2
+```
+
+- **Multi-Arch Image**: `ghcr.io/tiath/dbx-team:0.6.84-team.5.2`
+";
+
+        let parsed = crate::routes::update::parse_team_release_changelog(
+            "v0.6.84-team.5.2".to_string(),
+            Some("DBX Team Edition v0.6.84-team.5.2".to_string()),
+            Some("2026-12-24T07:41:01Z".to_string()),
+            Some(body.to_string()),
+        );
+
+        assert_eq!(parsed.release.date, "2026-12-24");
+        let md = parsed.markdown.expect("markdown should be populated");
+        assert!(!md.starts_with("## DBX Team Edition"), "redundant top title should be stripped");
+        assert!(md.contains("```bash\ncurl -fsSLO"));
+        assert!(md.contains("  -n dbx-team --create-namespace \\\n  --set mode=cluster"));
+
+        assert_eq!(parsed.release.sections.len(), 2);
+        assert_eq!(parsed.release.sections[0].title, "本次更新亮点 / What's New");
+        assert_eq!(parsed.release.sections[0].items.len(), 1);
+        assert_eq!(parsed.release.sections[1].title, "2. Kubernetes HA");
+        assert_eq!(parsed.release.sections[1].items.len(), 1);
+        for sec in &parsed.release.sections {
+            for item in &sec.items {
+                assert!(!item.title.starts_with("```"), "fenced code markers must not leak into bullet items");
+                assert!(!item.title.contains("set mode=cluster"), "CLI flags inside fences must not become bullets");
+            }
+        }
+    }
 }

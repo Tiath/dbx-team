@@ -205,25 +205,158 @@ async fn fetch_team_github_releases() -> Result<Vec<GithubTeamRelease>, AppError
     Ok(releases.into_iter().filter(|r| !r.draft).collect())
 }
 
-fn github_release_to_changelog(release: GithubTeamRelease) -> changelog::ChangelogRelease {
-    let date = release.published_at.as_deref().and_then(|ts| ts.split('T').next()).unwrap_or_default().to_string();
-    let name = release.name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| release.tag_name.clone());
-    let mut items = Vec::new();
-    if let Some(body) = release.body {
-        for raw_line in body.lines() {
-            let trimmed = raw_line.trim().trim_start_matches(['-', '*', '•']).trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            items.push(changelog::ChangelogItem { title: trimmed.to_string(), desc: String::new() });
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WebChangelogRelease {
+    #[serde(flatten)]
+    pub release: changelog::ChangelogRelease,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebChangelogData {
+    pub updated_at: String,
+    pub releases: Vec<WebChangelogRelease>,
+}
+
+fn parse_fence_marker(trimmed_start: &str) -> Option<(char, usize)> {
+    let first = trimmed_start.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed_start.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    if first == '`' && trimmed_start[count..].contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_closing_fence(trimmed_start: &str, fence_char: char, min_count: usize) -> bool {
+    let count = trimmed_start.chars().take_while(|&c| c == fence_char).count();
+    count >= min_count && trimmed_start[count..].trim().is_empty()
+}
+
+fn strip_markdown_bullet(trimmed_start: &str) -> Option<&str> {
+    for prefix in ["- ", "-\t", "* ", "*\t", "• ", "•\t"] {
+        if let Some(rest) = trimmed_start.strip_prefix(prefix) {
+            return Some(rest);
         }
     }
-    let sections = if items.is_empty() {
-        Vec::new()
-    } else {
-        vec![changelog::ChangelogSection { r#type: "feat".to_string(), title: "DBX Team Edition".to_string(), items }]
-    };
-    changelog::ChangelogRelease { tag: release.tag_name, name, date, sections }
+    None
+}
+
+fn section_type_for_title(title: &str) -> &'static str {
+    match title {
+        "新功能" | "Added" => "added",
+        "改进" | "Improved" => "improved",
+        "修复" | "问题修复" | "Fixed" => "fixed",
+        "变更" | "Changed" => "changed",
+        "移除" | "Removed" => "removed",
+        _ => "feat",
+    }
+}
+
+fn clean_release_markdown(body: &str, tag: &str, release_name: &str) -> Option<String> {
+    let normalized = body.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (first_line, rest) = trimmed.split_once('\n').unwrap_or((trimmed, ""));
+    let first_trimmed = first_line.trim();
+    if let Some(heading) = first_trimmed.strip_prefix("# ").or_else(|| first_trimmed.strip_prefix("## ")) {
+        let heading_trimmed = heading.trim();
+        let tag_trimmed = tag.trim();
+        let name_trimmed = release_name.trim();
+        let matches_release = (!name_trimmed.is_empty() && heading_trimmed.eq_ignore_ascii_case(name_trimmed))
+            || (!tag_trimmed.is_empty()
+                && (heading_trimmed.eq_ignore_ascii_case(tag_trimmed)
+                    || heading_trimmed.to_ascii_lowercase().contains(&tag_trimmed.to_ascii_lowercase())));
+        if matches_release {
+            let remaining = rest.trim();
+            return (!remaining.is_empty()).then(|| remaining.to_string());
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+fn parse_release_sections(body: &str) -> Vec<changelog::ChangelogSection> {
+    let mut sections: Vec<changelog::ChangelogSection> = Vec::new();
+    let mut current: Option<changelog::ChangelogSection> = None;
+    let mut active_fence: Option<(char, usize)> = None;
+
+    for raw_line in body.lines() {
+        let trimmed_start = raw_line.trim_start();
+        if let Some((fence_char, min_count)) = active_fence {
+            if is_closing_fence(trimmed_start, fence_char, min_count) {
+                active_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = parse_fence_marker(trimmed_start) {
+            active_fence = Some(fence);
+            continue;
+        }
+        if let Some(h3) = trimmed_start.strip_prefix("### ") {
+            if let Some(sec) = current.take() {
+                if !sec.items.is_empty() {
+                    sections.push(sec);
+                }
+            }
+            let title = h3.trim();
+            if !title.is_empty() {
+                current = Some(changelog::ChangelogSection {
+                    r#type: section_type_for_title(title).to_string(),
+                    title: title.to_string(),
+                    items: Vec::new(),
+                });
+            }
+            continue;
+        }
+        if let Some(bullet) = strip_markdown_bullet(trimmed_start) {
+            let item_text = bullet.trim();
+            if !item_text.is_empty() {
+                let sec = current.get_or_insert_with(|| changelog::ChangelogSection {
+                    r#type: "feat".to_string(),
+                    title: "DBX Team Edition".to_string(),
+                    items: Vec::new(),
+                });
+                sec.items.push(changelog::ChangelogItem { title: item_text.to_string(), desc: String::new() });
+            }
+        }
+    }
+
+    if let Some(sec) = current {
+        if !sec.items.is_empty() {
+            sections.push(sec);
+        }
+    }
+    sections
+}
+
+pub(crate) fn parse_team_release_changelog(
+    tag_name: String,
+    name: Option<String>,
+    published_at: Option<String>,
+    body: Option<String>,
+) -> WebChangelogRelease {
+    let date = published_at.as_deref().and_then(|ts| ts.split('T').next()).unwrap_or_default().to_string();
+    let resolved_name = name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| tag_name.clone());
+    let raw_body = body.unwrap_or_default();
+    let markdown = clean_release_markdown(&raw_body, &tag_name, &resolved_name);
+    let sections = parse_release_sections(&raw_body);
+    WebChangelogRelease {
+        release: changelog::ChangelogRelease { tag: tag_name, name: resolved_name, date, sections },
+        markdown,
+    }
+}
+
+fn github_release_to_changelog(release: GithubTeamRelease) -> WebChangelogRelease {
+    parse_team_release_changelog(release.tag_name, release.name, release.published_at, release.body)
 }
 
 pub async fn check_for_updates(
@@ -255,16 +388,17 @@ pub struct ChangelogParams {
 pub async fn fetch_changelog(
     State(state): State<Arc<WebState>>,
     Query(params): Query<ChangelogParams>,
-) -> Result<Json<changelog::ChangelogData>, AppError> {
+) -> Result<Json<WebChangelogData>, AppError> {
     if state.is_team_mode() {
         let gh_releases = fetch_team_github_releases().await?;
         let updated_at = gh_releases.first().and_then(|r| r.published_at.clone()).unwrap_or_default();
         let releases = gh_releases.into_iter().map(github_release_to_changelog).collect();
-        return Ok(Json(changelog::ChangelogData { updated_at, releases }));
+        return Ok(Json(WebChangelogData { updated_at, releases }));
     }
     let lang = params.lang.unwrap_or_else(|| "en".to_string());
     let data = changelog::fetch_changelog(&lang).await.map_err(AppError::from)?;
-    Ok(Json(data))
+    let releases = data.releases.into_iter().map(|release| WebChangelogRelease { release, markdown: None }).collect();
+    Ok(Json(WebChangelogData { updated_at: data.updated_at, releases }))
 }
 
 pub async fn fetch_changelog_index(
@@ -294,20 +428,23 @@ pub async fn fetch_changelog_release(
     State(state): State<Arc<WebState>>,
     Path(tag): Path<String>,
     Query(params): Query<ChangelogParams>,
-) -> Result<Json<changelog::ChangelogRelease>, AppError> {
+) -> Result<Json<WebChangelogRelease>, AppError> {
     if state.is_team_mode() {
         let gh_releases = fetch_team_github_releases().await?;
         if let Some(found) = gh_releases.into_iter().find(|r| r.tag_name == tag) {
             return Ok(Json(github_release_to_changelog(found)));
         }
-        return Ok(Json(changelog::ChangelogRelease {
-            tag: tag.clone(),
-            name: tag,
-            date: String::new(),
-            sections: Vec::new(),
+        return Ok(Json(WebChangelogRelease {
+            release: changelog::ChangelogRelease {
+                tag: tag.clone(),
+                name: tag,
+                date: String::new(),
+                sections: Vec::new(),
+            },
+            markdown: None,
         }));
     }
     let lang = params.lang.unwrap_or_else(|| "en".to_string());
     let release = changelog::fetch_changelog_release(&lang, &tag).await.map_err(AppError::from)?;
-    Ok(Json(release))
+    Ok(Json(WebChangelogRelease { release, markdown: None }))
 }
