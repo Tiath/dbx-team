@@ -2524,7 +2524,7 @@ async fn masking_rule_multi_select_target_users_scopes_members_and_admins_and_mi
             SensitivityLevel::L1,
         );
         let mut row = vec![serde_json::json!("13800138000"), serde_json::json!("bob@example.com")];
-        masker.mask_row(&mut row);
+        masker.mask_row_in_place(&mut row);
         assert_eq!(row[0], serde_json::json!("13800138000"));
         assert_eq!(row[1], serde_json::json!("b***@example.com"));
     })
@@ -2544,7 +2544,7 @@ async fn masking_rule_multi_select_target_users_scopes_members_and_admins_and_mi
         admin_clr,
     );
     let mut admin_row = vec![serde_json::json!("13800138000"), serde_json::json!("admin@example.com")];
-    admin_masker.mask_row(&mut admin_row);
+    admin_masker.mask_row_in_place(&mut admin_row);
     assert_eq!(admin_row[0], serde_json::json!("[REDACTED]"));
     assert_eq!(admin_row[1], serde_json::json!("admin@example.com"));
 }

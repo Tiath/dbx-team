@@ -4768,7 +4768,9 @@ async function handleChangeOwnPassword() {
                           </button>
                         </div>
 
-                        <p class="text-[11px] text-muted-foreground leading-snug">{{ isZh ? "勾选具体用户后，本条规则仅对所选用户生效（未勾选用户不受限制；勾选管理员也会对该管理员生效）。" : "When specific users are checked, this rule applies only to them (including explicitly checked admins)." }}</p>
+                        <p class="text-[11px] text-muted-foreground leading-snug">
+                          {{ isZh ? "勾选具体用户后，本条规则仅对所选用户生效（未勾选用户不受限制；勾选管理员也会对该管理员生效）。" : "When specific users are checked, this rule applies only to them (including explicitly checked admins)." }}
+                        </p>
                       </PopoverContent>
                     </Popover>
                   </div>
