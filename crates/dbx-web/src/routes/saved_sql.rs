@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::Json;
-use dbx_core::saved_sql::{SavedSqlFile, SavedSqlFolder, SavedSqlLibrary, SavedSqlScope};
+use dbx_core::saved_sql::{SavedSqlFile, SavedSqlFolder, SavedSqlLibrary, SavedSqlScope, SavedSqlTargetUpdate};
 use dbx_core::team::{AuditCategory, AuditDecision, AuditStatus, EffectiveConnectionAccess, TeamRole};
 
 use crate::error::AppError;
@@ -328,6 +328,39 @@ pub async fn save_saved_sql_file(
 
     state.app.storage.save_saved_sql_file(&file).await.map_err(AppError::from)?;
     Ok(Json(file))
+}
+
+pub async fn update_saved_sql_targets(
+    State(state): State<Arc<WebState>>,
+    Json(updates): Json<Vec<SavedSqlTargetUpdate>>,
+) -> Result<Json<Vec<Option<String>>>, AppError> {
+    if let Some(team) = state.app.team_runtime() {
+        let principal = team.require_principal().map_err(AppError::unauthorized)?;
+        if principal.role == TeamRole::Auditor {
+            return Err(AppError::forbidden("Auditor role cannot modify saved SQL scripts"));
+        }
+        let (errors, team_updated) = state
+            .app
+            .storage
+            .update_team_saved_sql_targets(&principal.user_id, principal.role.is_admin(), updates)
+            .await
+            .map_err(map_team_saved_sql_error)?;
+        if team_updated > 0 {
+            let _ = team.audit.record_management_event(
+                &principal,
+                AuditCategory::Management,
+                "IAM:UPDATE_TEAM_SQL_TARGETS",
+                &format!("Batch-updated execution target for {team_updated} team SQL script(s)"),
+                AuditDecision::Allowed,
+                AuditStatus::Ok,
+                None,
+            );
+        }
+        return Ok(Json(errors));
+    }
+
+    let errors = state.app.storage.update_saved_sql_targets(updates).await.map_err(AppError::from)?;
+    Ok(Json(errors))
 }
 
 pub async fn delete_saved_sql_file(

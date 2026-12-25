@@ -94,6 +94,12 @@ impl PgBackupStore {
                     runs.push(decode(r.get::<_, String>(0))?);
                 }
 
+                let q_rows = client
+                    .query("SELECT id FROM team_backup_runs WHERE state = 'queued'", &[])
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let queued_run_ids = q_rows.into_iter().map(|r| r.get::<_, String>(0)).collect();
+
                 let migrated: bool = client
                     .query_one("SELECT EXISTS(SELECT 1 FROM team_backup_metadata WHERE key = 'migrated')", &[])
                     .await
@@ -105,7 +111,7 @@ impl PgBackupStore {
                     .map_err(|e| e.to_string())?
                     .map(|r| r.get::<_, String>(0));
 
-                Ok(BackupSnapshot { schedules, runs, migrated, heartbeat })
+                Ok(BackupSnapshot { schedules, runs, queued_run_ids, migrated, heartbeat })
             })
             .await
     }
@@ -326,10 +332,42 @@ impl PgBackupStore {
             .await
     }
 
-    pub async fn claim(&self) -> Result<Option<Job>, String> {
+    pub async fn has_pending_work(&self) -> Result<bool, String> {
         self.ensure_schema().await?;
         self.pg
             .run_async(|pool| async move {
+                let client = pool.get().await.map_err(|e| e.to_string())?;
+                let pending: bool = client
+                    .query_one(
+                        "SELECT EXISTS(SELECT 1 FROM team_backup_runs WHERE state IN ('queued', 'running'))",
+                        &[],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .get(0);
+                if pending {
+                    return Ok(true);
+                }
+                let now = Utc::now();
+                let s_rows = client
+                    .query("SELECT payload FROM team_backup_schedules ORDER BY id", &[])
+                    .await
+                    .map_err(|e| e.to_string())?;
+                for r in s_rows {
+                    let schedule: BackupSchedule = decode(r.get(0))?;
+                    if schedule.is_due(now)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .await
+    }
+
+    pub async fn claim(&self, desktop_fallback: bool) -> Result<Option<Job>, String> {
+        self.ensure_schema().await?;
+        self.pg
+            .run_async(move |pool| async move {
                 let mut client = pool.get().await.map_err(|e| e.to_string())?;
                 let tx = client.transaction().await.map_err(|e| e.to_string())?;
                 let row = tx
@@ -348,11 +386,16 @@ impl PgBackupStore {
                 };
                 let id: String = row.get(0);
                 let payload: Option<String> = row.get(1);
-                let job: Option<Job> = payload.map(decode).transpose()?;
-                if job.is_some() {
-                    tx.execute("UPDATE team_backup_runs SET state = 'running' WHERE id = $1", &[&id])
-                        .await
-                        .map_err(|e| e.to_string())?;
+                let mut job: Option<Job> = payload.map(decode).transpose()?;
+                if let Some(job) = &mut job {
+                    job.run.desktop_fallback = desktop_fallback;
+                    let run_enc = encode(&job.run)?;
+                    tx.execute(
+                        "UPDATE team_backup_runs SET state = 'running', payload = $1 WHERE id = $2",
+                        &[&run_enc, &id],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
                 }
                 tx.commit().await.map_err(|e| e.to_string())?;
                 Ok(job)
@@ -601,18 +644,18 @@ impl PgBackupStore {
             .await
     }
 
-    pub async fn recover(&self) -> Result<(), String> {
+    pub async fn recover_interrupted(&self, include_deletions: bool) -> Result<(), String> {
         self.ensure_schema().await?;
         self.pg
-            .run_async(|pool| async move {
+            .run_async(move |pool| async move {
                 let mut client = pool.get().await.map_err(|e| e.to_string())?;
                 let tx = client.transaction().await.map_err(|e| e.to_string())?;
                 let rows = tx
                     .query(
                         "SELECT payload FROM team_backup_runs
-                         WHERE state IN ('running', 'deleting')
+                         WHERE state = 'running' OR ($1 AND state = 'deleting')
                          FOR UPDATE",
-                        &[],
+                        &[&include_deletions],
                     )
                     .await
                     .map_err(|e| e.to_string())?;
@@ -675,6 +718,7 @@ async fn insert_job_pg(
         destination_directory: config.destination_directory.clone(),
         trigger: trigger.into(),
         source: if schedule.is_some() { "scheduled" } else { "one-shot" }.into(),
+        desktop_fallback: false,
         status: "running".into(),
         started_at: Utc::now().to_rfc3339(),
         completed_at: None,

@@ -1873,6 +1873,9 @@ export interface QueryResult {
   /** Manual-transaction UX marker for the same dialects: set on the synthetic
    *  successful result of an empty/whitespace/comments-only manual script. */
   manual_transaction_no_statement?: true;
+  /** Set on every preserved result when a failed statement ends the manual
+   *  transaction session. The error result reports the separate rollback outcome. */
+  manual_transaction_session_ended?: true;
   /** MySQL auto-commit tab session state reported by the backend for this
    *  execution: true = the tab connection still holds a transaction the user
    *  opened explicitly (`BEGIN` / `START TRANSACTION`) and DBX kept it open;
@@ -1994,6 +1997,13 @@ export interface QueryResult {
   /** 结果集来源的对象名（通常为表名），关闭“结果集名称包含数据库名”时用于展示短名称。 */
   sourceName?: string;
   sourceStatement?: string;
+  /**
+   * The result came from a batch that could not be attributed to one source
+   * statement (a multi-statement SQL Server GO batch after a rollback). Without
+   * a safe single-statement replay target, per-result actions must not fall
+   * back to the whole submitted script.
+   */
+  sourceStatementAmbiguous?: true;
   /** Absolute offsets in the editor document at execution time. */
   sourceFrom?: number;
   sourceTo?: number;
@@ -3217,6 +3227,8 @@ export interface QueryTab extends ResultPayload, ResultViewState, ResultResidenc
   pendingDataChangeCount?: number;
   /** Ephemeral editor draft that has not yet been applied to the data grid. */
   hasPendingDataEditorDraft?: boolean;
+  /** Ephemeral nested editor draft (e.g. Oracle trigger Full Source dialog) inside a structure tab. */
+  hasPendingNestedDraft?: boolean;
   /** 冷缓存打开表数据时元数据仍在途：行标识未知，编辑/保存必须等待其落地 */
   tableMetaPending?: boolean;
   /** 取消请求单调计数：isCancelling 是瞬态的（取消失败/查询先完成会被清），
@@ -3311,6 +3323,8 @@ export interface SavedSqlFile {
   updatedAt: string;
   scope?: SavedSqlScope;
 }
+
+export type SavedSqlTargetUpdate = Pick<SavedSqlFile, "id" | "connectionId" | "database" | "catalog" | "schema" | "folderId" | "orderIndex" | "updatedAt">;
 
 export interface SavedSqlLibrary {
   folders: SavedSqlFolder[];

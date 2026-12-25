@@ -137,6 +137,7 @@ import {
   metadataSchemaForConnection,
   quoteFoldingDatabaseTypeForConnection,
   sqlServerQualifiesSqlWithTabSchema,
+  isMaxComputeJdbcConnection,
 } from "@/lib/database/jdbcDialect";
 import { frontendDeadlineForConnection, queryTimeoutSecsForConnection } from "@/lib/sql/queryTimeout";
 import { queryResultNameFromPreamble, queryResultSourceLabel, queryResultSourceNameParts } from "@/lib/sql/queryResultSource";
@@ -155,14 +156,14 @@ import type { SqlParameterOptions } from "@/lib/sql/sqlParameters";
 import { replaceSqlServerLeadingUseQuery, sqlServerLeadingUseScript, switchesDatabaseWithUseStatement, useDatabaseFromStatement } from "@/lib/sql/sqlCompletionLookupTarget";
 import { classifySqlRisk } from "@/lib/sql/sqlRisk";
 import { externalSqlFileDisplayTitles, normalizeExternalSqlPath, relocateExternalSqlPathWithinFolder } from "@/lib/sql/sqlFileOpen";
-import { clearDataGridPendingSnapshot, clearDataGridPendingSnapshotsForTab } from "@/composables/useDataGridEditor";
+import { clearDataGridPendingSnapshot, clearDataGridPendingSnapshotsForTab, dataGridPendingChangesState } from "@/composables/useDataGridEditor";
 import { combineDataGridOrderByInputs, copyDataGridSortBuilderStatesForTab } from "@/composables/useDataGridSortBuilder";
 import { beginClosingDataGridViewSnapshotsForTab, clearDataGridViewSnapshot } from "@/lib/dataGrid/dataGridViewStateCache";
 import { beginClosingBrowserState, restoreDocumentBrowserState, saveDocumentBrowserState } from "@/lib/tabs/documentBrowserStateCache";
 import { clearDataGridStructuredFilterStatesForTab, copyDataGridStructuredFilterStatesForTab } from "@/lib/dataGrid/dataGridFilterBuilderPersistence";
 import { clearDataGridSearchStatesForTab } from "@/lib/dataGrid/dataGridSearchStatePersistence";
 import { buildTabResultSnapshot, deleteTabResultSnapshot, pruneTabResultSnapshots, readTabResultSnapshot, tabResultCacheKey, writeTabResultSnapshot } from "@/lib/tabs/tabResultCache";
-import { queryResultBaseSql, queryResultExecutionSql, resultGroupGridInstanceKeys, syncTabTitleNumbers, TAB_TITLE_SUFFIX_MAX_LENGTH, tabDisplayTitle } from "@/lib/tabs/tabPresentation";
+import { queryResultBaseSql, queryResultExecutionSql, queryResultHasAmbiguousSource, resultGroupGridInstanceKeys, syncTabTitleNumbers, TAB_TITLE_SUFFIX_MAX_LENGTH, tabDisplayTitle } from "@/lib/tabs/tabPresentation";
 import { isQueryExecutionErrorResult } from "@/lib/query/queryResultError";
 import { batchSqlRecoverySql, batchSqlRecoveryState, mergeBatchQueryResults, offsetBatchQueryResultIndexes, prepareBatchSqlRecovery, type BatchSqlRecoveryAction } from "@/lib/query/batchSqlRecovery";
 import { decodeQueryResultArchive, type DecodedQueryResultArchive } from "@/lib/query/queryResultArchive";
@@ -538,6 +539,15 @@ function annotateQueryResultSources(results: QueryResult[], sql: string, databas
   let useDatabase: string | undefined;
   for (const result of results) {
     const explicitIndex = Number.isInteger(result.statement_index) && result.statement_index! >= 0 ? result.statement_index : undefined;
+    if (explicitIndex === undefined && databaseType === "sqlserver" && result.manual_transaction_session_ended === true) {
+      // A multi-statement GO batch yields several result sets (or an error) that
+      // cannot be attributed to one source statement; without a backend
+      // statement index they must not be mapped to another statement by
+      // sequential fallback, nor fall back to replaying the whole script.
+      result.sourceStatementAmbiguous = true;
+      continue;
+    }
+    delete result.sourceStatementAmbiguous;
     const sourceIndex = explicitIndex ?? statementIndex;
     statementIndex = Math.max(statementIndex, sourceIndex + 1);
     const statement = statements[sourceIndex];
@@ -781,6 +791,18 @@ function postgresTransactionBoundary(statement: string): { action: "begin" | "co
   const match = /^(commit|end|rollback|abort)(?: (?:work|transaction))?(?: and (chain|no chain))?(?: ;)?$/.exec(command);
   if (!match) return undefined;
   return { action: match[1] === "commit" || match[1] === "end" ? "commit" : "rollback", open: match[2] === "chain" };
+}
+
+/** Forms that leave nothing uncommitted. `ROLLBACK TO` a savepoint keeps the
+ *  transaction open, and `FORCE` settles another, in-doubt transaction. */
+function endsOracleTransaction(statement: string | undefined): boolean {
+  const sql = sqlStatementWithoutLeadingComments(statement);
+  if (!/^(?:COMMIT|ROLLBACK)\b/i.test(sql)) return false;
+  const command = tokenizeSqlSemantic(sql, "oracle")
+    .filter((token) => token.kind !== "comment")
+    .map((token) => token.normalized)
+    .join(" ");
+  return /^(?:commit(?: work)?(?: comment .+| write(?: .+)?)?|rollback(?: work)?)(?: ;)?$/s.test(command);
 }
 
 function isOracleCurrentSchemaStatement(statement: string | undefined): boolean {
@@ -5584,15 +5606,21 @@ export const useQueryStore = defineStore("query", () => {
     return targetSchemas.has(normalizeOptionalSchema(tableMeta.schema ?? tab.schema));
   }
 
-  function closeDroppedTableObjectTabs(target: DroppedTableObjectTarget) {
-    // A dropped table-like object makes existing data/structure tabs stale; close
-    // them immediately instead of letting the next refresh fail against a missing object.
-    closeTabsWhere((tab) => tabMatchesDroppedTableObject(tab, target));
+  function hasDataTabPendingChanges(tab: QueryTab): boolean {
+    return (tab.pendingDataChangeCount ?? 0) > 0 || !!tab.hasPendingDataEditorDraft || (tab.mode === "data" && dataGridPendingChangesState(tab.id, tab.id, tab.resultViewGeneration) !== undefined);
   }
 
-  async function refreshDataTabInternal(id: string, options?: { supersedeBusy?: boolean; propagateBuildError?: boolean }): Promise<boolean> {
+  function closeDroppedTableObjectTabs(target: DroppedTableObjectTarget, options?: { skipPendingChanges?: boolean }) {
+    // A dropped table-like object makes existing data/structure tabs stale; close
+    // them immediately instead of letting the next refresh fail against a missing object.
+    // Background drops (dismissed modals) preserve tabs with unsaved grid or structure edits.
+    closeTabsWhere((tab) => tabMatchesDroppedTableObject(tab, target) && !(options?.skipPendingChanges && (hasDataTabPendingChanges(tab) || !!tab.hasPendingNestedDraft || isTabDirty(tab))));
+  }
+
+  async function refreshDataTabInternal(id: string, options?: { supersedeBusy?: boolean; propagateBuildError?: boolean; skipPendingChanges?: boolean }): Promise<boolean> {
     const tab = tabs.value.find((candidate) => candidate.id === id);
     if (!tab || tab.mode !== "data" || (tab.isExecuting && !options?.supersedeBusy)) return false;
+    if (options?.skipPendingChanges && hasDataTabPendingChanges(tab)) return false;
 
     const connStore = useConnectionStore();
     const conn = connStore.getConfig(tab.connectionId);
@@ -5602,7 +5630,7 @@ export const useQueryStore = defineStore("query", () => {
 
     // Reserve the tab synchronously before SQL construction yields so repeated
     // refresh requests cannot build and execute duplicate queries.
-    const preparation = beginExecution(tab, refreshPreparationId);
+    const preparation = beginExecution(tab, refreshPreparationId, tab.connectionId, null, Date.now(), options?.skipPendingChanges ? { preserveResult: hasDataTabPendingChanges } : undefined);
     try {
       let tableMeta = tableMetaForDataTab(tab);
       if (!tableMeta?.tableName) return false;
@@ -5629,6 +5657,7 @@ export const useQueryStore = defineStore("query", () => {
         // 二次写回 tab（PR #6640 review blocker 1 的 tab-local 半边）
         if (connStore.metadataGenerationFor(tab.connectionId, tab.database) !== metadataGenerationAtStart) return false;
         if (preparation.cancelled()) return false;
+        if (options?.skipPendingChanges && hasDataTabPendingChanges(tab)) return false;
         setTableMeta(tab.id, tableMetadataToDataTabMeta(reloadedMetadata.metadata, { schema: tableMeta.schema }));
         tableMeta = tableMetaForDataTab(tab) ?? tableMeta;
       }
@@ -5671,12 +5700,14 @@ export const useQueryStore = defineStore("query", () => {
       const sql = await buildRefreshSql(useRowId);
       if (!sql.trim()) throw new Error("Failed to build table refresh SQL");
       if (preparation.cancelled()) return false;
+      if (options?.skipPendingChanges && hasDataTabPendingChanges(tab)) return false;
       updateSql(tab.id, sql);
       const executeOptions = {
         pagination: { limit, offset },
         preserveResultDuringExecution: true,
         publicationOrigin: "refresh" as const,
         reapplyLocalSort: !orderBy?.trim() ? captureLocalResultSort(tab) : undefined,
+        skipPublishIfPendingChanges: options?.skipPendingChanges,
       };
       let refreshExecuteError: unknown = undefined;
       let refreshExecutePublished: boolean | undefined;
@@ -5686,11 +5717,12 @@ export const useQueryStore = defineStore("query", () => {
         refreshExecuteError = error;
       }
       const executedTab = tabs.value.find((candidate) => candidate.id === id);
-      if (refreshExecuteError !== undefined && executedTab === tab && !executedTab.isExecuting && !executedTab.result) {
+      if (refreshExecuteError !== undefined && executedTab === tab && !executedTab.isExecuting && !executedTab.result && !(options?.skipPendingChanges && hasDataTabPendingChanges(executedTab))) {
         // 执行失败以异常上抛且尚未落结果时，先转成标准错误结果再统一判定。
         setErrorResult(id, refreshExecuteError);
       }
       if (refreshExecutePublished === false || executedTab !== tab || executedTab.isExecuting) return false;
+      if (options?.skipPendingChanges && hasDataTabPendingChanges(executedTab)) return false;
       const failedResult = executedTab.result;
       const failedResultGeneration = executedTab.resultViewGeneration;
       const stillOwnsFailedResult = () => {
@@ -5704,6 +5736,7 @@ export const useQueryStore = defineStore("query", () => {
         try {
           const fallbackSql = await buildRefreshSql(false);
           if (!stillOwnsFailedResult()) return false;
+          if (options?.skipPendingChanges && hasDataTabPendingChanges(executedTab)) return false;
           updateSql(tab.id, fallbackSql);
           const fallbackPublished = await executeTabSql(tab.id, fallbackSql, executeOptions);
           const retryTab = tabs.value.find((candidate) => candidate.id === id);
@@ -5720,7 +5753,7 @@ export const useQueryStore = defineStore("query", () => {
       }
       return true;
     } catch (error) {
-      if (preparation.current()) setErrorResult(id, error);
+      if (preparation.current() && !(options?.skipPendingChanges && hasDataTabPendingChanges(tab))) setErrorResult(id, error);
       if (options?.propagateBuildError) throw error;
       return false;
     } finally {
@@ -5733,14 +5766,18 @@ export const useQueryStore = defineStore("query", () => {
   }
 
   async function refreshDataTabsForTable(target: TableDataRefreshTarget, options?: { skipPendingChanges?: boolean }): Promise<number> {
-    const matchingTabs = tabs.value.filter((tab) => tabMatchesTableDataRefreshTarget(tab, target));
-    if (matchingTabs.length === 0) return 0;
+    const matchingTabIds = tabs.value.filter((tab) => tabMatchesTableDataRefreshTarget(tab, target)).map((tab) => tab.id);
+    if (matchingTabIds.length === 0) return 0;
 
     let refreshed = 0;
-    for (const tab of matchingTabs) {
-      // Background imports must preserve unsaved grid edits and cell drafts.
-      if (options?.skipPendingChanges && ((tab.pendingDataChangeCount ?? 0) > 0 || tab.hasPendingDataEditorDraft)) continue;
-      if (await refreshDataTabInternal(tab.id, { supersedeBusy: true, propagateBuildError: true })) refreshed += 1;
+    for (const tabId of matchingTabIds) {
+      // Re-resolve each tab before refreshing: active-tab reuse or closing
+      // while an earlier tab's refresh was in flight can repurpose or remove it.
+      const tab = tabs.value.find((candidate) => candidate.id === tabId);
+      if (!tab || !tabMatchesTableDataRefreshTarget(tab, target)) continue;
+      // Background imports and sidebar mutations must preserve unsaved grid edits and cell drafts.
+      if (options?.skipPendingChanges && hasDataTabPendingChanges(tab)) continue;
+      if (await refreshDataTabInternal(tab.id, { supersedeBusy: true, propagateBuildError: true, skipPendingChanges: options?.skipPendingChanges })) refreshed += 1;
     }
 
     return refreshed;
@@ -7748,6 +7785,8 @@ export const useQueryStore = defineStore("query", () => {
       publicationOrigin?: ResultPublicationOrigin;
       /** Keep the requested page sort across publication and locator fallback. */
       reapplyLocalSort?: ReturnType<typeof captureLocalResultSort>;
+      /** Skip publishing replacement rows/errors if pending grid edits or cell drafts appeared mid-refresh. */
+      skipPublishIfPendingChanges?: boolean;
       mongoSafety?: MongoAggregateSafetyOptions;
       preserveResultDuringExecution?: boolean;
       preserveTotalRowCountDuringExecution?: boolean;
@@ -7905,7 +7944,7 @@ export const useQueryStore = defineStore("query", () => {
     const resumedExecutionTarget = batchResume?.batch.executionTarget;
     const executionConnectionId = resumedExecutionTarget?.connectionId ?? options?.executionTarget?.connectionId ?? tab.connectionId;
     resultSelection.invalidate(tab);
-    const execution = beginExecution(tab, executionId, executionConnectionId, !captureResultRun && updateActiveResultRun ? tab.activeResultRunId : null, tab.queryExecutionStartedAt ?? Date.now());
+    const execution = beginExecution(tab, executionId, executionConnectionId, !captureResultRun && updateActiveResultRun ? tab.activeResultRunId : null, tab.queryExecutionStartedAt ?? Date.now(), options?.skipPublishIfPendingChanges ? { preserveResult: hasDataTabPendingChanges } : undefined);
     // The run this execution updates in place, locked before any await. Completion
     // must not write into a different run the user switched to mid-execution.
     const lockedResultRunId = tab.executingResultRunId;
@@ -9174,12 +9213,12 @@ export const useQueryStore = defineStore("query", () => {
                 ] as const;
                 const reportCompilationErrors = tab.mode === "query" && shouldReportOracleCompilationErrors(effectiveDbType, sqlToExecute);
                 const results = await (effectiveDbType === "sqlserver"
-                  ? api.executeInManualTransaction(...args, executionId, transactionReadTimeoutSecs)
+                  ? api.executeInManualTransaction(...args, executionId, transactionReadTimeoutSecs, undefined, undefined, undefined, true)
                   : deferLobs
-                    ? api.executeInManualTransaction(...args, executionId, transactionReadTimeoutSecs, undefined, true, ...(reportCompilationErrors ? [true] : []))
+                    ? api.executeInManualTransaction(...args, executionId, transactionReadTimeoutSecs, undefined, true, reportCompilationErrors ? true : undefined, true)
                     : reportCompilationErrors
-                      ? api.executeInManualTransaction(...args, undefined, undefined, undefined, undefined, true)
-                      : api.executeInManualTransaction(...args));
+                      ? api.executeInManualTransaction(...args, undefined, undefined, undefined, undefined, true, true)
+                      : api.executeInManualTransaction(...args, undefined, undefined, undefined, undefined, undefined, true));
                 bindLargeValueContext(results, sessionId);
                 for (const result of results) {
                   if (result.session_id) result.manual_transaction_session_id = sessionId;
@@ -9206,6 +9245,20 @@ export const useQueryStore = defineStore("query", () => {
             try {
               if (effectiveDbType === "sqlserver") tab.txnStatus = "executing";
               const results = await executeInTransaction(txnSessionId);
+              const lateSessionFailure = results.find((result) => result.execution_error === true && result.manual_transaction_session_ended === true);
+              if (effectiveDbType === "sqlserver" && writeWaitExpired && lateSessionFailure) {
+                // The local write deadline already returned to the caller, but
+                // the backend has now removed the session. Keep the typed outcome
+                // with the same ownership checks as the late rejection path.
+                // Abandoned results are released by the caller.
+                for (const result of results) {
+                  if (result.manual_transaction_session_ended === true && result.large_value_context?.txnSessionId) result.large_value_context = undefined;
+                }
+                if (findExecutionTab(id) === tab && tab.txnSessionId === txnSessionId) {
+                  reportSqlServerTransactionError(tab, lateSessionFailure.error ?? queryResultErrorText(lateSessionFailure));
+                }
+                return results;
+              }
               if (effectiveDbType === "sqlserver" && tab.txnSessionId === txnSessionId) tab.txnStatus = "active";
               return results;
             } catch (error) {
@@ -9213,7 +9266,7 @@ export const useQueryStore = defineStore("query", () => {
                 // The manual transaction endpoint returns only the failing statement
                 // number. Earlier COMMITs survive the rollback of the final transaction.
                 const message = normalizeBackendError(error)?.detail ?? (error instanceof Error ? error.message : String(error));
-                const failure = /^Statement ([1-9]\d*) failed:[\s\S]* The manual transaction was rolled back\.$/.exec(message.trim());
+                const failure = /^Statement ([1-9]\d*) failed:[\s\S]* The manual transaction (?:was rolled back\.$|session was discarded; rollback could not be confirmed\.)/.exec(message.trim());
                 if (failure) {
                   const statements = splitSqlStatementRanges(sqlToExecute, effectiveDbType, sqlStatementParameterOptions);
                   const failedStatement = Number(failure[1]);
@@ -9288,6 +9341,58 @@ export const useQueryStore = defineStore("query", () => {
         void releaseResultLargeValues(...responseResults);
         return false;
       }
+      // Clear the ended manual session before updating transaction state and
+      // publishing the preserved results. The failure carries the rollback outcome.
+      const endedManualBatch = tab.autoCommit === false && responseResults.some((result) => result.manual_transaction_session_ended === true);
+      if (endedManualBatch) {
+        for (const result of responseResults) {
+          if (result.manual_transaction_session_ended !== true || !result.large_value_context?.txnSessionId) continue;
+          // Ending the transaction invalidated its server-side large values. Drop the dead context so reads fail with
+          // the local missing-context guidance instead of asking the backend
+          // for a removed transaction session; truncated previews stay in the
+          // rows with their large-value markers.
+          result.large_value_context = undefined;
+        }
+      }
+      if (endedManualBatch && tab.txnSessionId) {
+        const failedResult = responseResults.find((result) => result.execution_error === true && result.manual_transaction_session_ended === true);
+        if (failedResult) {
+          // The rejection path ran connection-loss detection on every thrown
+          // statement error. The synthesized error result carries the same
+          // original diagnostic, so feed it to the same detection here;
+          // ordinary SQL errors simply leave the connection marked connected.
+          useConnectionStore().recordConnectionLostError(executionConnectionId, queryResultErrorText(failedResult));
+          if (!execution.current()) {
+            void releaseResultLargeValues(...responseResults);
+            return false;
+          }
+        }
+        if (isSqlServerTransactionTab(tab)) {
+          // SQL Server owns typed transaction outcomes (rollback failed,
+          // unknown, connection lost) and its sticky toolbar state; route the
+          // synthesized error through the same reporter as the rejection path.
+          if (failedResult) reportSqlServerTransactionError(tab, failedResult.error ?? queryResultErrorText(failedResult));
+          else clearManualTransactionSession(tab);
+        } else {
+          if (effectiveDbType === "postgres" && tab.mode === "query" && !options?.pagination?.sessionId) {
+            // Earlier explicit COMMITs survive the rollback of the failed final
+            // transaction. Run the rollback-aware index refresh while the session
+            // still owns its pending state, exactly like the rejection path.
+            const failedStatementIndex = responseResults.find((result) => result.execution_error === true && Number.isInteger(result.statement_index))?.statement_index;
+            if (failedStatementIndex !== undefined) {
+              const statements = splitSqlStatementRanges(sqlToExecute, effectiveDbType, sqlStatementParameterOptions);
+              if (failedStatementIndex <= statements.length) {
+                const completed = statements.slice(0, failedStatementIndex).map((statement) => statement.sql);
+                refreshIndexesAfterQuery(tab, completed, indexRefreshScope, conn, effectiveDbType, true);
+              }
+            }
+          }
+          clearTxnPossiblyDirty(tab);
+          tab.txnSessionId = undefined;
+          tab.txnAutoRolledBack = false;
+          discardTransactionIndexRefresh(tab);
+        }
+      }
       // A single result has an unambiguous request boundary. This includes fetch and
       // transport, but excludes SQL preparation and the grid's later render work.
       if (clientRequestStartedAt !== undefined && responseResults.length === 1 && !responseResults[0]?.execution_error) {
@@ -9360,11 +9465,14 @@ export const useQueryStore = defineStore("query", () => {
       // fetch (pagination.sessionId present) must neither set nor clear the
       // bit, and the Core no-op (empty script) must neither set nor clear it.
       // Otherwise any result that is not proven read-only dirties the session
-      // monotonically.
+      // until the transaction ends. A script can end it with its own COMMIT, so
+      // only the statements after the last one count (Oracle, #17730).
       if (tab.autoCommit === false && usesProvenReadOnlyStickyTransactionState(effectiveDbType) && !options?.pagination?.sessionId && tab.txnSessionId) {
         const rawResults = annotatedResults.results;
         const isCoreNoOp = rawResults.length > 0 && rawResults.every((result) => result.manual_transaction_no_statement === true);
-        if (!isCoreNoOp && rawResults.some((result) => result.manual_transaction_proven_read_only !== true)) {
+        const transactionEndIndex = effectiveDbType === "oracle" ? rawResults.map((result) => result.execution_error !== true && endsOracleTransaction(result.executedStatement ?? result.sourceStatement)).lastIndexOf(true) : -1;
+        if (transactionEndIndex >= 0) clearTxnPossiblyDirty(tab);
+        if (!isCoreNoOp && rawResults.slice(transactionEndIndex + 1).some((result) => result.manual_transaction_proven_read_only !== true)) {
           tab.txnPossiblyDirty = true;
         }
       }
@@ -9418,9 +9526,20 @@ export const useQueryStore = defineStore("query", () => {
       }
       const current = execution.current();
       if (current) {
+        if (options?.skipPublishIfPendingChanges && hasDataTabPendingChanges(current)) {
+          releaseReplacedResultLargeValues(current, ...results);
+          for (const result of results) {
+            if (result.session_id) void api.closeQuerySession(executionConnectionId, executionDatabase, result.session_id, executionClientSessionId, executionCatalog).catch(() => undefined);
+          }
+          queryExecutionLog("info", "refresh:preserved-pending-changes", { traceId, elapsed: elapsed() });
+          return false;
+        }
         const hadAutoCommitOpenTransaction = current.autoCommitOpenTransaction === true;
         if (current.autoCommit !== false) applyAutoCommitTransactionReport(current, results);
-        if (current.mode === "query" && !options?.pagination?.sessionId) {
+        // A rolled-back manual batch already ran the rollback-aware index
+        // refresh before its session state was cleared; the ordinary refresh
+        // would misread rolled-back DDL as committed.
+        if (current.mode === "query" && !options?.pagination?.sessionId && !endedManualBatch) {
           const executedStatements = results.flatMap((result) => (result.sourceStatement && !isQueryExecutionErrorResult(result) ? [result.executedStatement ?? result.sourceStatement] : []));
           const autoCommitRolledBack = current.autoCommit !== false && results.some((result) => result.auto_commit_explicit_transaction_rolled_back === true || result.auto_commit_session_autocommit_rolled_back === true);
           refreshIndexesAfterQuery(current, executedStatements, indexRefreshScope, conn, effectiveDbType, autoCommitRolledBack, hadAutoCommitOpenTransaction);
@@ -9719,9 +9838,8 @@ export const useQueryStore = defineStore("query", () => {
         const idleTimeout = isManualTransactionSessionExpired(e) || errMsg.includes("已自动回滚");
         if (idleTimeout) {
           markManualTransactionIdleExpired(tab);
-        } else if (/rolled.?back/i.test(errMsg) || /transaction session not found/i.test(errMsg) || /agent runtime terminated/i.test(errMsg)) {
-          // Statement failure that disposed the manual session: the `rolled back`
-          // message fragment is a frontend cleanup compatibility contract.
+        } else if (/rolled.?back/i.test(errMsg) || /transaction session not found/i.test(errMsg) || errMsg.includes("The manual transaction session was discarded; rollback could not be confirmed.") || /agent runtime terminated/i.test(errMsg)) {
+          // Rejected result requests use the backend's session-ending diagnostic.
           clearTxnPossiblyDirty(tab);
           tab.txnSessionId = undefined;
           tab.txnAutoRolledBack = false;
@@ -9745,6 +9863,9 @@ export const useQueryStore = defineStore("query", () => {
           // A failed background segment must not replace the visible result or
           // silently invalidate pending edits. The next explicit refresh can retry.
           queryExecutionLog("warn", "append-result:preserved-after-error", { traceId, elapsed: elapsed() });
+          return false;
+        } else if (options?.skipPublishIfPendingChanges && hasDataTabPendingChanges(current)) {
+          queryExecutionLog("warn", "refresh:preserved-pending-changes-after-error", { traceId, elapsed: elapsed() });
           return false;
         }
         const errorResult = toErrorResult(e);
@@ -10507,7 +10628,12 @@ export const useQueryStore = defineStore("query", () => {
     if (probeRowLimit && ((tab.autoCommit === false && tab.txnSessionId) || tab.resultSessionId || sourceResult.session_id)) throw new Error(i18n.global.t("grid.exportDatabaseLoadComplete"));
     const sql = queryResultExecutionSql(tab);
     const baseSql = queryResultBaseSql(tab);
-    if (!sql.trim()) return cachedResultForExport();
+    if (!sql.trim()) {
+      // An ambiguous result has no replay SQL. A direct full export must not
+      // silently hand back a truncated snapshot as if it were complete.
+      if (queryResultHasAmbiguousSource(tab) && !sourceSnapshotComplete) throw new Error(i18n.global.t("grid.resultSourceAmbiguous"));
+      return cachedResultForExport();
+    }
 
     const location = capture?.location ?? queryResultExecutionLocation(tab);
     const connStore = useConnectionStore();
@@ -10764,8 +10890,8 @@ export const useQueryStore = defineStore("query", () => {
       const queryBaseSql = effectiveDbType === "mysql" ? stripMysqlClientDisplayCommand(baseSql) : baseSql;
       // SQL pagination can return a full page without setting driver truncation.
       // The backend filters the original batch prefix for supported MySQL
-      // variable assignments or PostgreSQL temporary-table setup.
-      const replaysBatchSetup = effectiveDbType === "mysql" || effectiveDbType === "postgres";
+      // variable assignments, PostgreSQL temporary-table setup, or MaxCompute settings.
+      const replaysBatchSetup = effectiveDbType === "mysql" || effectiveDbType === "postgres" || isMaxComputeJdbcConnection(conn);
       let setupSql: string[] | undefined;
       if (replaysBatchSetup && sourceStatement && Number.isInteger(resultStatementIndex) && resultStatementIndex > 0) {
         const batchStatements = splitSqlStatementRanges(batchSql, effectiveDbType);
@@ -10818,7 +10944,7 @@ export const useQueryStore = defineStore("query", () => {
     return captureQueryResultExportRequest(id)?.(options);
   }
 
-  async function exportQuerySqlDirect(id: string, sql: string, format: "csv" | "xlsx" | "txt", filePath: string, columnComments?: (string | null)[]) {
+  async function exportQuerySqlDirect(id: string, sql: string, format: "csv" | "xlsx" | "txt", filePath: string, columnComments?: (string | null)[], setupSql?: string[]) {
     const source = tabs.value.find((item) => item.id === id);
     if (!source || source.mode !== "query" || !sql.trim()) return;
     const tab = source;
@@ -10839,6 +10965,7 @@ export const useQueryStore = defineStore("query", () => {
       schema: queryExecutionSchemaForTab(tab),
       sql: executableSql,
       queryBaseSql: executableSql,
+      setupSql,
       databaseType: effectiveDbType,
       useAgentCursor: usesAgentCursorForQuery(conn?.db_type, conn?.driver_profile),
       filePath,
