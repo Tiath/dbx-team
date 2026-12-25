@@ -22,6 +22,8 @@ fn decode<T: DeserializeOwned>(value: String) -> Result<T, String> {
     serde_json::from_str(&value).map_err(|e| e.to_string())
 }
 
+const PG_BACKUP_SCHEMA_MIGRATION_LOCK_ID: i64 = 728_194_005;
+
 #[derive(Clone)]
 pub struct PgBackupStore {
     pg: ClusterPgBridge,
@@ -39,31 +41,35 @@ impl PgBackupStore {
         }
         self.pg
             .run_async(|pool| async move {
-                let client = pool.get().await.map_err(|e| e.to_string())?;
-                client
-                    .batch_execute(
-                        "CREATE TABLE IF NOT EXISTS team_backup_schedules (
-                             id TEXT PRIMARY KEY,
-                             payload TEXT NOT NULL
-                         );
-                         CREATE TABLE IF NOT EXISTS team_backup_runs (
-                             id TEXT PRIMARY KEY,
-                             schedule_id TEXT,
-                             state TEXT NOT NULL,
-                             payload TEXT NOT NULL,
-                             job TEXT,
-                             created_at TEXT NOT NULL,
-                             cancel BIGINT NOT NULL DEFAULT 0
-                         );
-                         CREATE INDEX IF NOT EXISTS idx_team_backup_runs_pending
-                             ON team_backup_runs(state, created_at);
-                         CREATE TABLE IF NOT EXISTS team_backup_metadata (
-                             key TEXT PRIMARY KEY,
-                             value TEXT NOT NULL
-                         );",
-                    )
+                let mut client = pool.get().await.map_err(|e| e.to_string())?;
+                let tx = client.transaction().await.map_err(|e| e.to_string())?;
+                tx.execute("SELECT pg_advisory_xact_lock($1)", &[&PG_BACKUP_SCHEMA_MIGRATION_LOCK_ID])
                     .await
-                    .map_err(|e| format!("Failed to initialize PostgreSQL backup store schema: {e}"))?;
+                    .map_err(|e| format!("Failed to acquire PostgreSQL backup store schema lock: {e}"))?;
+                tx.batch_execute(
+                    "CREATE TABLE IF NOT EXISTS team_backup_schedules (
+                         id TEXT PRIMARY KEY,
+                         payload TEXT NOT NULL
+                     );
+                     CREATE TABLE IF NOT EXISTS team_backup_runs (
+                         id TEXT PRIMARY KEY,
+                         schedule_id TEXT,
+                         state TEXT NOT NULL,
+                         payload TEXT NOT NULL,
+                         job TEXT,
+                         created_at TEXT NOT NULL,
+                         cancel BIGINT NOT NULL DEFAULT 0
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_team_backup_runs_pending
+                         ON team_backup_runs(state, created_at);
+                     CREATE TABLE IF NOT EXISTS team_backup_metadata (
+                         key TEXT PRIMARY KEY,
+                         value TEXT NOT NULL
+                     );",
+                )
+                .await
+                .map_err(|e| format!("Failed to initialize PostgreSQL backup store schema: {e}"))?;
+                tx.commit().await.map_err(|e| e.to_string())?;
                 Ok(())
             })
             .await?;

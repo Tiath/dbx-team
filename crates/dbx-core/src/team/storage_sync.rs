@@ -134,40 +134,46 @@ pub struct StorageReplicator {
 impl StorageReplicator {
     pub async fn open(pg: ClusterPgBridge, pod_id: String) -> Result<Arc<Self>, String> {
         pg.run_async(|pool| async move {
-            let client = pool.get().await.map_err(|e| format!("Storage replicator PG checkout failed: {e}"))?;
-            client
-                .batch_execute(
-                    "CREATE TABLE IF NOT EXISTS team_cluster_storage_meta (
-                         scope_id TEXT PRIMARY KEY,
-                         current_rev BIGINT NOT NULL DEFAULT 0,
-                         updated_at_ms BIGINT NOT NULL
-                     );
-
-                     CREATE TABLE IF NOT EXISTS team_cluster_storage_rows (
-                         table_name TEXT NOT NULL,
-                         row_pk TEXT NOT NULL,
-                         row_json TEXT NOT NULL,
-                         deleted BOOLEAN NOT NULL DEFAULT FALSE,
-                         rev BIGINT NOT NULL,
-                         updated_by_pod TEXT NOT NULL,
-                         updated_at_ms BIGINT NOT NULL,
-                         PRIMARY KEY (table_name, row_pk)
-                     );
-                     CREATE INDEX IF NOT EXISTS idx_team_cluster_storage_rows_rev
-                         ON team_cluster_storage_rows(rev ASC);",
-                )
+            let mut client = pool.get().await.map_err(|e| format!("Storage replicator PG checkout failed: {e}"))?;
+            let tx = client
+                .transaction()
                 .await
-                .map_err(|e| format!("Failed to initialize PostgreSQL storage replication schema: {e}"))?;
-
-            client
-                .execute(
-                    "INSERT INTO team_cluster_storage_meta (scope_id, current_rev, updated_at_ms)
-                     VALUES ($1, 0, 0)
-                     ON CONFLICT (scope_id) DO NOTHING",
-                    &[&STORAGE_META_SCOPE],
-                )
+                .map_err(|e| format!("Failed to start PostgreSQL storage replication schema transaction: {e}"))?;
+            tx.execute("SELECT pg_advisory_xact_lock($1)", &[&PG_STORAGE_SYNC_LOCK_ID])
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("Failed to acquire PostgreSQL storage replication schema lock: {e}"))?;
+            tx.batch_execute(
+                "CREATE TABLE IF NOT EXISTS team_cluster_storage_meta (
+                     scope_id TEXT PRIMARY KEY,
+                     current_rev BIGINT NOT NULL DEFAULT 0,
+                     updated_at_ms BIGINT NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS team_cluster_storage_rows (
+                     table_name TEXT NOT NULL,
+                     row_pk TEXT NOT NULL,
+                     row_json TEXT NOT NULL,
+                     deleted BOOLEAN NOT NULL DEFAULT FALSE,
+                     rev BIGINT NOT NULL,
+                     updated_by_pod TEXT NOT NULL,
+                     updated_at_ms BIGINT NOT NULL,
+                     PRIMARY KEY (table_name, row_pk)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_team_cluster_storage_rows_rev
+                     ON team_cluster_storage_rows(rev ASC);",
+            )
+            .await
+            .map_err(|e| format!("Failed to initialize PostgreSQL storage replication schema: {e}"))?;
+
+            tx.execute(
+                "INSERT INTO team_cluster_storage_meta (scope_id, current_rev, updated_at_ms)
+                 VALUES ($1, 0, 0)
+                 ON CONFLICT (scope_id) DO NOTHING",
+                &[&STORAGE_META_SCOPE],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            tx.commit().await.map_err(|e| format!("Failed to commit PostgreSQL storage replication schema: {e}"))?;
             Ok(())
         })
         .await?;

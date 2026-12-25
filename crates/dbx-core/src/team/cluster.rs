@@ -128,28 +128,45 @@ impl ClusterConfig {
     }
 }
 
+struct BackgroundTokioRuntime(Option<tokio::runtime::Runtime>);
+
+impl BackgroundTokioRuntime {
+    fn handle(&self) -> &tokio::runtime::Runtime {
+        self.0.as_ref().expect("ClusterPgBridge runtime active")
+    }
+}
+
+impl Drop for BackgroundTokioRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+const PG_CLUSTER_SCHEMA_MIGRATION_LOCK_ID: i64 = 728_194_004;
+
 /// Dedicated PostgreSQL connection pool and background Tokio runtime bridge.
 #[derive(Clone)]
 pub struct ClusterPgBridge {
     pool: Pool,
     database_url: String,
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: Arc<BackgroundTokioRuntime>,
 }
 
 impl ClusterPgBridge {
     pub async fn connect(database_url: &str, max_connections: usize) -> Result<Self, String> {
-        let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_stack_size(8 * 1024 * 1024)
-                .thread_name("dbx-cluster-pg")
-                .enable_all()
-                .build()
-                .map_err(|e| format!("Failed to build cluster PostgreSQL runtime: {e}"))?,
-        );
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(8 * 1024 * 1024)
+            .thread_name("dbx-cluster-pg")
+            .enable_all()
+            .build()
+            .map_err(|e| format!("Failed to build cluster PostgreSQL runtime: {e}"))?;
+        let runtime = Arc::new(BackgroundTokioRuntime(Some(rt)));
         let url_owned = database_url.to_string();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        runtime.spawn(async move {
+        runtime.handle().spawn(async move {
             let res =
                 crate::db::postgres::connect_with_max_connections(&url_owned, Duration::from_secs(10), max_connections)
                     .await;
@@ -177,7 +194,7 @@ impl ClusterPgBridge {
     {
         let pool = self.pool.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.runtime.spawn(async move {
+        self.runtime.handle().spawn(async move {
             let out = f(pool).await;
             let _ = tx.send(out);
         });
@@ -199,7 +216,7 @@ impl ClusterPgBridge {
     {
         let pool = self.pool.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.runtime.spawn(async move {
+        self.runtime.handle().spawn(async move {
             let out = f(pool).await;
             let _ = tx.send(out);
         });
@@ -262,68 +279,83 @@ impl TeamClusterCoordinator {
                 let pod_id = pod_id.clone();
                 let pod_prefix = pod_prefix.clone();
                 move |pool| async move {
-                    let client = pool.get().await.map_err(|e| format!("Cluster PG bootstrap checkout failed: {e}"))?;
-                    client
-                        .batch_execute(
-                            "CREATE TABLE IF NOT EXISTS team_cluster_pods (
-                                 pod_id TEXT PRIMARY KEY,
-                                 pod_prefix TEXT NOT NULL,
-                                 started_at_ms BIGINT NOT NULL,
-                                 heartbeat_at_ms BIGINT NOT NULL
-                             );
+                    let mut client =
+                        pool.get().await.map_err(|e| format!("Cluster PG bootstrap checkout failed: {e}"))?;
+                    {
+                        let ddl_tx = client
+                            .transaction()
+                            .await
+                            .map_err(|e| format!("Failed to start cluster coordination schema transaction: {e}"))?;
+                        ddl_tx
+                            .execute("SELECT pg_advisory_xact_lock($1)", &[&PG_CLUSTER_SCHEMA_MIGRATION_LOCK_ID])
+                            .await
+                            .map_err(|e| format!("Failed to acquire cluster coordination schema lock: {e}"))?;
+                        ddl_tx
+                            .batch_execute(
+                                "CREATE TABLE IF NOT EXISTS team_cluster_pods (
+                                     pod_id TEXT PRIMARY KEY,
+                                     pod_prefix TEXT NOT NULL,
+                                     started_at_ms BIGINT NOT NULL,
+                                     heartbeat_at_ms BIGINT NOT NULL
+                                 );
 
-                             CREATE TABLE IF NOT EXISTS team_cluster_leases (
-                                 lease_key TEXT PRIMARY KEY,
-                                 holder_pod_id TEXT NOT NULL,
-                                 expires_at_ms BIGINT NOT NULL,
-                                 fencing_token BIGINT NOT NULL DEFAULT 1
-                             );
+                                 CREATE TABLE IF NOT EXISTS team_cluster_leases (
+                                     lease_key TEXT PRIMARY KEY,
+                                     holder_pod_id TEXT NOT NULL,
+                                     expires_at_ms BIGINT NOT NULL,
+                                     fencing_token BIGINT NOT NULL DEFAULT 1
+                                 );
 
-                             CREATE TABLE IF NOT EXISTS team_cluster_handles (
-                                 handle_key TEXT PRIMARY KEY,
-                                 user_id TEXT NOT NULL,
-                                 pod_id TEXT NOT NULL,
-                                 created_at_secs BIGINT NOT NULL,
-                                 expires_at_secs BIGINT NOT NULL
-                             );
-                             CREATE INDEX IF NOT EXISTS idx_team_cluster_handles_exp
-                                 ON team_cluster_handles(expires_at_secs);
+                                 CREATE TABLE IF NOT EXISTS team_cluster_handles (
+                                     handle_key TEXT PRIMARY KEY,
+                                     user_id TEXT NOT NULL,
+                                     pod_id TEXT NOT NULL,
+                                     created_at_secs BIGINT NOT NULL,
+                                     expires_at_secs BIGINT NOT NULL
+                                 );
+                                 CREATE INDEX IF NOT EXISTS idx_team_cluster_handles_exp
+                                     ON team_cluster_handles(expires_at_secs);
 
-                             CREATE TABLE IF NOT EXISTS team_cluster_captchas (
-                                 captcha_id TEXT PRIMARY KEY,
-                                 code_upper TEXT NOT NULL,
-                                 expires_at_ms BIGINT NOT NULL
-                             );
+                                 CREATE TABLE IF NOT EXISTS team_cluster_captchas (
+                                     captcha_id TEXT PRIMARY KEY,
+                                     code_upper TEXT NOT NULL,
+                                     expires_at_ms BIGINT NOT NULL
+                                 );
 
-                             CREATE TABLE IF NOT EXISTS team_cluster_rate_limits (
-                                 scope_key TEXT PRIMARY KEY,
-                                 fail_count BIGINT NOT NULL DEFAULT 0,
-                                 locked_until_ms BIGINT,
-                                 updated_at_ms BIGINT NOT NULL
-                             );
+                                 CREATE TABLE IF NOT EXISTS team_cluster_rate_limits (
+                                     scope_key TEXT PRIMARY KEY,
+                                     fail_count BIGINT NOT NULL DEFAULT 0,
+                                     locked_until_ms BIGINT,
+                                     updated_at_ms BIGINT NOT NULL
+                                 );
 
-                             CREATE TABLE IF NOT EXISTS team_cluster_export_artifacts (
-                                 export_id TEXT PRIMARY KEY,
-                                 object_key TEXT NOT NULL,
-                                 download_filename TEXT NOT NULL,
-                                 format TEXT NOT NULL,
-                                 owner_user_id TEXT,
-                                 created_at_ms BIGINT NOT NULL,
-                                 expires_at_ms BIGINT NOT NULL
-                             );
+                                 CREATE TABLE IF NOT EXISTS team_cluster_export_artifacts (
+                                     export_id TEXT PRIMARY KEY,
+                                     object_key TEXT NOT NULL,
+                                     download_filename TEXT NOT NULL,
+                                     format TEXT NOT NULL,
+                                     owner_user_id TEXT,
+                                     created_at_ms BIGINT NOT NULL,
+                                     expires_at_ms BIGINT NOT NULL
+                                 );
 
-                             CREATE TABLE IF NOT EXISTS team_cluster_events (
-                                 seq BIGSERIAL PRIMARY KEY,
-                                 created_at_ms BIGINT NOT NULL,
-                                 pod_id TEXT NOT NULL,
-                                 kind TEXT NOT NULL,
-                                 payload_json TEXT NOT NULL
-                             );
-                             CREATE INDEX IF NOT EXISTS idx_team_cluster_events_created
-                                 ON team_cluster_events(created_at_ms);",
-                        )
-                        .await
-                        .map_err(|e| format!("Failed to initialize cluster coordination schema: {e}"))?;
+                                 CREATE TABLE IF NOT EXISTS team_cluster_events (
+                                     seq BIGSERIAL PRIMARY KEY,
+                                     created_at_ms BIGINT NOT NULL,
+                                     pod_id TEXT NOT NULL,
+                                     kind TEXT NOT NULL,
+                                     payload_json TEXT NOT NULL
+                                 );
+                                 CREATE INDEX IF NOT EXISTS idx_team_cluster_events_created
+                                     ON team_cluster_events(created_at_ms);",
+                            )
+                            .await
+                            .map_err(|e| format!("Failed to initialize cluster coordination schema: {e}"))?;
+                        ddl_tx
+                            .commit()
+                            .await
+                            .map_err(|e| format!("Failed to commit cluster coordination schema: {e}"))?;
+                    }
 
                     let now = now_unix_ms();
                     client
