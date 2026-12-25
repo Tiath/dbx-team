@@ -175,7 +175,7 @@ describe("auditAutoRefresh helpers", () => {
       const intervalSec = 5;
       let busy = false;
       let refreshCount = 0;
-      let resolvePending: (() => void) | null = null;
+      const pendingResolvers: Array<() => void> = [];
 
       const controller = createAuditAutoRefreshController({
         canRefresh: () => eligible && intervalSec > 0,
@@ -184,7 +184,7 @@ describe("auditAutoRefresh helpers", () => {
         onRefresh: () => {
           refreshCount += 1;
           return new Promise<void>((resolve) => {
-            resolvePending = resolve;
+            pendingResolvers.push(resolve);
           });
         },
       });
@@ -200,13 +200,13 @@ describe("auditAutoRefresh helpers", () => {
       // Another 5s while first poll is still in flight -> skipped (overlap protection)
       vi.advanceTimersByTime(5000);
       expect(refreshCount).toBe(1);
-      resolvePending?.();
+      pendingResolvers.shift()?.();
       await Promise.resolve();
 
       // Next 5s -> triggers second poll
       vi.advanceTimersByTime(5000);
       expect(refreshCount).toBe(2);
-      resolvePending?.();
+      pendingResolvers.shift()?.();
       await Promise.resolve();
 
       // Busy manual query -> skipped
@@ -227,12 +227,12 @@ describe("auditAutoRefresh helpers", () => {
       controller.sync({ refreshOnResume: true });
       expect(controller.isActive()).toBe(true);
       expect(refreshCount).toBe(3);
-      resolvePending?.();
+      pendingResolvers.shift()?.();
       await Promise.resolve();
 
       vi.advanceTimersByTime(5000);
       expect(refreshCount).toBe(4);
-      resolvePending?.();
+      pendingResolvers.shift()?.();
       await Promise.resolve();
 
       controller.stop();
