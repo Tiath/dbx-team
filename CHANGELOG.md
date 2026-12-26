@@ -3,6 +3,13 @@
 All notable changes to **DBX Team Edition** (`Tiath/dbx-team`) are documented in this file.
 Versioning follows `v<upstream-baseline>-team.<revision>`, tracking the upstream [t8y2/dbx](https://github.com/t8y2/dbx) driver baseline alongside Team Edition multi-tenant releases.
 
+## [v0.6.85-team.1] - 2026-12-26
+
+- **SQL 脚本库撤销删除/移动与双空间隔离融合（SQL Library Undo & Dual-Space Scope Guard）**：同步支持 SQL 脚本文件删除与跨目录移动的一键撤销恢复，并在服务端全链路绑定「我的 SQL（个人私有）」与「团队共享（仅管理员可写且自动写入 `IAM:SAVE_TEAM_SQL` / `IAM:DELETE_TEAM_SQL` 管理审计）」双空间所有权校验，防止越权恢复或跨空间序号串扰。
+- **导出防截断代次校验与 L2 集群 S3 跨节点下载整合（Generation-Verified Complete Exports & Cross-Pod S3 Streaming）**：将表数据导出、查询结果导出与整库导出的一次性下载槽位升级为严格 `generation` 代次隔离并拒绝不完整/游标清理失败的残缺产物，同时无缝打通服务端动态数据脱敏流式写入（`QueryResultExportWriter`）与 L2 Kubernetes 多副本 S3/MinIO 跨 Pod 产物同步及跨节点取消广播。
+- **L2 多副本并发冷启动与巨型导出任务稳定性加固（Cluster Cold-Start Serialization & Heap-Boxed Export Futures）**：通过 PostgreSQL 事务级 Advisory Lock 串行化多 Pod 同时冷启动时的集群元数据建表迁移，并在后台异步安全释放桥接运行时；将三类 Web 导出任务的深层异步状态机统一装箱至堆内存（`Box::pin`），彻底消除极端嵌套帧在工作线程栈上的体积膨胀风险。
+- **上游驱动与工作台基线升级至 `v0.6.85`（Upstream `v0.6.85` Baseline Sync, 59 Commits）**：通过无历史三方合并平滑同步上游 `t8y2/dbx` 59 项驱动与工作台改进，涵盖 SQL Server 侧边栏数据库状态展示（按 Team 成员已获授权库范围自动过滤）、桌面端启动自动开启已勾选 SSH 转发、ClickHouse 服务端结果集过滤与 HTTP 写入失败检测、Amazon Redshift JDBC 方言识别、Vastbase 对象统计信息加载及 Windows 无 PowerShell MCP 安装更新等。
+
 ## [v0.6.84-team.6] - 2026-12-25
 
 - **动态数据脱敏与 L1–L4 明文许可分级（Dynamic Data Masking & L1–L4 Plaintext Clearance）**：新增服务端透明动态脱敏引擎（全链路覆盖 Web 查询、表数据浏览、数据导出、表数据对比、AI 工具调用与 `/mcp` 网关），内置手机号、身份证/证件、电子邮箱、银行卡号、真实姓名、密钥/口令 6 类快捷规则模板，支持部分掩码、全遮蔽、SHA-256 哈希等算法及按指定成员范围精细化控制；用户与用户组权限矩阵新增库级 `L1 仅脱敏 | L2 内部明文 | L3 敏感明文 | L4 机密明文` 四级许可（可搭配临时有效期实现破冰排障到期秒级回落 `L1`），并提供「AI / MCP 查询强制按 L1 脱敏」与「管理员职责分离（SoD）」安全开关；固定权限矩阵列宽与行高消除切换开关时的布局抖动。

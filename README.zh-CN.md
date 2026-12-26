@@ -10,7 +10,7 @@
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="Apache-2.0 License" /></a>
-    <img src="https://img.shields.io/badge/Upstream_Baseline-dbx_v0.6.84-0F172A" alt="Upstream Baseline v0.6.84" />
+    <img src="https://img.shields.io/badge/Upstream_Baseline-dbx_v0.6.85-0F172A" alt="Upstream Baseline v0.6.85" />
     <img src="https://img.shields.io/badge/Platform-linux%2Famd64_%7C_linux%2Farm64-2563EB" alt="Multi-arch Docker" />
     <img src="https://img.shields.io/badge/Audit_Gateway-SHA--256_Hash_Chain-059669" alt="SHA-256 Hash Chain" />
     <img src="https://img.shields.io/badge/MCP_Gateway-Per--User_Token_%26_RBAC-7C3AED" alt="Multi-Tenant MCP Gateway" />
@@ -163,7 +163,7 @@
 | **MCP AI 接入管控** | 单一全局共享 Token，拥有全部连接完整权限 | 用户/组独立档位（禁用 / 仅只读 / 跟随权限）+ 个人专属 `dbx_mcp_*` Token + 库级隔离与 SQL 审计 |
 | **高可用与部署架构** | 单进程本地 SQLite | 双模架构：单容器零依赖 SQLite 或 L2 K8s 多副本双活高可用（`PostgreSQL` + `S3/MinIO` + Helm） |
 | **系统安全边界** | 全部设置模块对当前用户开放 | 成员端自动锁定驱动/插件/备份/隧道及全局 `/mcp` 监听配置等主机级模块 |
-| **版本命名** | `v0.6.84` | `v0.6.84-team.6`（清晰对齐上游驱动基线版本） |
+| **版本命名** | `v0.6.85` | `v0.6.85-team.1`（清晰对齐上游驱动基线版本） |
 
 ---
 
@@ -215,8 +215,8 @@ docker compose up -d
 从 [GitHub Releases](https://github.com/Tiath/dbx-team/releases) 下载对应架构的预编译包（已内嵌前端静态资源，单二进制即可运行）：
 
 ```bash
-tar -xzf dbx-team-v0.6.84-team.6-linux-x86_64.tar.gz
-cd dbx-team-v0.6.84-team.6-linux-x86_64
+tar -xzf dbx-team-v0.6.85-team.1-linux-x86_64.tar.gz
+cd dbx-team-v0.6.85-team.1-linux-x86_64
 DBX_ADMIN_PASSWORD='ChangeMe-StrongPassword!' ./dbx-team
 ```
 
@@ -309,7 +309,7 @@ DBX Team Edition 内置原生 Streamable HTTP MCP 服务端点（`/mcp`），让
 
 ## 版本命名与上游同步机制
 
-- **版本规范**：采用 `v<上游基线版本>-team.<修订号>`（例如 `v0.6.84-team.6`），既清晰标识对齐的上游数据库驱动基线版本，又独立追踪 Team 多租户特性的演进版本。
+- **版本规范**：采用 `v<上游基线版本>-team.<修订号>`（例如 `v0.6.85-team.1`），既清晰标识对齐的上游数据库驱动基线版本，又独立追踪 Team 多租户特性的演进版本。
 - **版本更新记录**：各版本的增量功能亮点与升级说明详见 [`CHANGELOG.md`](CHANGELOG.md) 与 [GitHub Releases](https://github.com/Tiath/dbx-team/releases)。
 - **分支模型**：
   - `main`：多租户与统一审计发行版主分支（仓库默认分支）。

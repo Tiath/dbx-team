@@ -29,9 +29,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Semantic release tag (e.g. v0.6.84-team.6). Suffix -dryrun/-bench/-ci with both toggles off to verify without publishing."
+        description: "Semantic release tag (e.g. v0.6.85-team.1). Suffix -dryrun/-bench/-ci with both toggles off to verify without publishing."
         required: true
-        default: "v0.6.84-team.6"
+        default: "v0.6.85-team.1"
         type: string
       publish_github_release:
         description: "Create/update GitHub Release with tarballs, docker-compose.yml, and SHA256SUMS"
