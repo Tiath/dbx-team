@@ -93,6 +93,7 @@ async fn enforce_team_transfer_policy(state: &WebState, req: &TransferRequest) -
     if actor.is_system {
         return Ok(());
     }
+    team.check_mcp_principal_operation(&actor, dbx_core::team::OperationPerm::Query).map_err(AppError::forbidden)?;
     let transfers_data = !matches!(req.content, transfer::TransferContent::StructureOnly);
     let src_db_opt = (!req.source_database.trim().is_empty()).then_some(req.source_database.trim());
     let dst_db_opt = (!req.target_database.trim().is_empty()).then_some(req.target_database.trim());

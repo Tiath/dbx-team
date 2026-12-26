@@ -683,6 +683,7 @@ mod tests {
                 .route("/auth/setup", post(crate::auth::setup))
                 .route("/auth/login", post(crate::auth::login))
                 .route("/connection/list", get(|| async { "connections" }))
+                .route("/transfer/start", post(crate::routes::transfer::start_transfer))
                 .route("/app-settings/mcp-policy", put(|| async { "updated" }))
                 .route("/app-settings/mcp-http-status", get(crate::routes::app_settings::load_web_mcp_http_status))
                 .route("/app-settings/mcp-http", put(crate::routes::app_settings::save_web_mcp_http_settings)),
@@ -761,7 +762,7 @@ mod tests {
                 "subjectId": alice_id,
                 "allDatabases": true,
                 "databases": [],
-                "perms": { "canQuery": true, "canDml": true, "canDdl": false, "canExport": false, "canAdmin": false }
+                "perms": { "canQuery": true, "canDml": true, "canDdl": false, "canExport": true, "canAdmin": false }
             }))
             .send()
             .await
@@ -891,6 +892,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(token_policy_write.status(), StatusCode::FORBIDDEN);
+
+        let token_transfer = client
+            .post(format!("http://{addr}/api/transfer/start"))
+            .header(header::COOKIE, &stdio_cookie)
+            .header("x-dbx-mcp-request", "1")
+            .json(&serde_json::json!({
+                "request": {
+                    "transferId": "read-only-mcp-transfer",
+                    "sourceConnectionId": "sqlite-orders",
+                    "sourceDatabase": "main",
+                    "sourceSchema": "main",
+                    "sourceCatalog": null,
+                    "targetConnectionId": "sqlite-orders",
+                    "targetDatabase": "main",
+                    "targetSchema": "main",
+                    "targetCatalog": null,
+                    "tables": [],
+                    "createTable": false,
+                    "content": "dataOnly",
+                    "batchSize": 100
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(token_transfer.status(), StatusCode::FORBIDDEN);
 
         // 4. Verify `/mcp` under Alice's read_only MCP mode:
         //    - connection management tools hidden
