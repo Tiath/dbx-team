@@ -274,6 +274,7 @@ import type { HistoryEntry } from "@/lib/backend/tauri";
 import { resolveDefaultAiSchema, type AiAction } from "@/lib/ai/ai";
 import { useBackgroundImage } from "@/composables/useBackgroundImage";
 import ExternalSqlFileChangeDialog from "@/components/editor/ExternalSqlFileChangeDialog.vue";
+import { loadStartupSshForwardIds, startupSshForwardPort } from "@/lib/connection/sshStartupForwarding";
 import { resolveWindowContext } from "@/lib/app/windowContext";
 import { openDetachedTabWindow } from "@/lib/app/detachedTabWindow";
 import { DETACH_TAB_REQUEST_EVENT, type DetachTabRequestDetail } from "@/lib/tabs/detachedTableOpen";
@@ -5978,6 +5979,23 @@ async function handleWebLogout() {
   }
 }
 
+async function startConfiguredSshForwards() {
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  if (getCurrentWindow().label !== "main") return;
+  for (const connectionId of await loadStartupSshForwardIds()) {
+    const connection = connectionStore.getConfig(connectionId);
+    if (!connection || startupSshForwardPort(connection) === undefined) continue;
+    try {
+      const port = await api.connectionFinalProxyPort(connection);
+      console.info("[DBX][ssh:startup-forward:ready]", { connectionId: connection.id, port });
+    } catch (error) {
+      const message = translateBackendError(t, error);
+      console.warn("[DBX][ssh:startup-forward:failed]", { connectionId: connection.id, message });
+      toast(t("settings.sshStartupForwardingFailed", { name: connection.name, error: message }), 5000);
+    }
+  }
+}
+
 async function initApp() {
   const t0 = performance.now();
   console.log("[STARTUP] initApp begin");
@@ -6014,6 +6032,9 @@ async function initApp() {
     }
     markStartupPhase("connections-ready");
     console.log(`[STARTUP]   connectionStore.initFromDisk: ${(performance.now() - t0).toFixed(0)}ms`);
+    if (isDesktop) {
+      void startConfiguredSshForwards().catch((error) => console.warn("[DBX][ssh:startup-forward:load-failed]", error));
+    }
     await queryStore.initOpenTabs({ validConnectionIds: connectionStore.connections.map((connection) => connection.id), skipRestore: !!detachedTransfer });
     if (detachedTransfer && queryStore.importTransferredTabs(tabWindowTransferEntries(detachedTransfer), detachedTransfer.activeTabId)) {
       await queryStore.flushPendingPersist();
@@ -7020,6 +7041,7 @@ onUnmounted(() => {
           :driver-progress-map="componentUpdates.driverProgressMap.value"
           :jdbc-update="componentUpdates.jdbcPluginStatus.value"
           :mcp-update="componentUpdates.mcpStatus.value"
+          :mcp-install-error="componentUpdates.mcpInstallError.value"
           :plugin-updates="componentUpdates.pluginUpdates.value"
           :component-updates-loading="componentUpdates.loading.value"
           :component-updates-error="componentUpdates.lastError.value"

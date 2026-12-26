@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::Json;
 use dbx_core::saved_sql::{SavedSqlFile, SavedSqlFolder, SavedSqlLibrary, SavedSqlScope, SavedSqlTargetUpdate};
 use dbx_core::team::{AuditCategory, AuditDecision, AuditStatus, EffectiveConnectionAccess, TeamRole};
@@ -10,7 +10,7 @@ use crate::error::AppError;
 use crate::state::WebState;
 
 fn map_team_saved_sql_error(err: String) -> AppError {
-    if err.contains("belongs to another scope or user") {
+    if err.contains("belongs to another scope or user") || err.contains("Only administrators can") {
         AppError::forbidden(err)
     } else if err.contains("does not exist in target scope") || err.contains("cannot be its own parent") {
         AppError::bad_request(err)
@@ -285,8 +285,15 @@ pub async fn delete_saved_sql_folder(
     Ok(Json(()))
 }
 
+#[derive(serde::Deserialize)]
+pub struct SaveFileOptions {
+    #[serde(default)]
+    restore: bool,
+}
+
 pub async fn save_saved_sql_file(
     State(state): State<Arc<WebState>>,
+    Query(options): Query<SaveFileOptions>,
     Json(file): Json<SavedSqlFile>,
 ) -> Result<Json<SavedSqlFile>, AppError> {
     if let Some(team) = state.app.team_runtime() {
@@ -300,8 +307,11 @@ pub async fn save_saved_sql_file(
             if !principal.role.is_admin() {
                 return Err(AppError::forbidden("Only administrators can create or modify team-shared SQL scripts"));
             }
-            let saved =
-                state.app.storage.save_team_saved_sql_file("", &file).await.map_err(map_team_saved_sql_error)?;
+            let saved = if options.restore {
+                state.app.storage.restore_team_saved_sql_file("", &file).await.map_err(map_team_saved_sql_error)?
+            } else {
+                state.app.storage.save_team_saved_sql_file("", &file).await.map_err(map_team_saved_sql_error)?
+            };
             let _ = team.audit.record_management_event(
                 &principal,
                 AuditCategory::Management,
@@ -317,16 +327,29 @@ pub async fn save_saved_sql_file(
             return Ok(Json(saved));
         }
 
-        let saved = state
-            .app
-            .storage
-            .save_team_saved_sql_file(&principal.user_id, &file)
-            .await
-            .map_err(map_team_saved_sql_error)?;
+        let saved = if options.restore {
+            state
+                .app
+                .storage
+                .restore_team_saved_sql_file(&principal.user_id, &file)
+                .await
+                .map_err(map_team_saved_sql_error)?
+        } else {
+            state
+                .app
+                .storage
+                .save_team_saved_sql_file(&principal.user_id, &file)
+                .await
+                .map_err(map_team_saved_sql_error)?
+        };
         return Ok(Json(saved));
     }
 
-    state.app.storage.save_saved_sql_file(&file).await.map_err(AppError::from)?;
+    if options.restore {
+        state.app.storage.restore_saved_sql_file(&file).await.map_err(AppError::from)?;
+    } else {
+        state.app.storage.save_saved_sql_file(&file).await.map_err(AppError::from)?;
+    }
     Ok(Json(file))
 }
 
@@ -363,10 +386,18 @@ pub async fn update_saved_sql_targets(
     Ok(Json(errors))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteFileOptions {
+    #[serde(default)]
+    undo_snapshot: bool,
+}
+
 pub async fn delete_saved_sql_file(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,
-) -> Result<Json<()>, AppError> {
+    Query(options): Query<DeleteFileOptions>,
+) -> Result<Json<Option<SavedSqlFile>>, AppError> {
     if let Some(team) = state.app.team_runtime() {
         let principal = team.require_principal().map_err(AppError::unauthorized)?;
         if principal.role == TeamRole::Auditor {
@@ -375,37 +406,97 @@ pub async fn delete_saved_sql_file(
         let Some((owner, file)) =
             state.app.storage.load_team_saved_sql_file_with_owner(&id).await.map_err(AppError::from)?
         else {
-            return Ok(Json(()));
+            return Ok(Json(None));
         };
         if owner.is_empty() {
             if !principal.role.is_admin() {
                 return Err(AppError::forbidden("Only administrators can delete team-shared SQL scripts"));
             }
-            state.app.storage.delete_team_saved_sql_file("", &id).await.map_err(map_team_saved_sql_error)?;
-            let _ = team.audit.record_management_event(
-                &principal,
-                AuditCategory::Management,
-                "IAM:DELETE_TEAM_SQL",
-                &format!("Deleted team SQL script '{}' (id={id})", file.name),
-                AuditDecision::Allowed,
-                AuditStatus::Ok,
-                None,
-            );
-            return Ok(Json(()));
+            let deleted =
+                state.app.storage.delete_team_saved_sql_file("", &id).await.map_err(map_team_saved_sql_error)?;
+            if deleted {
+                let _ = team.audit.record_management_event(
+                    &principal,
+                    AuditCategory::Management,
+                    "IAM:DELETE_TEAM_SQL",
+                    &format!("Deleted team SQL script '{}' (id={id})", file.name),
+                    AuditDecision::Allowed,
+                    AuditStatus::Ok,
+                    None,
+                );
+            }
+            return Ok(Json((deleted && options.undo_snapshot).then_some(file)));
         }
         if owner != principal.user_id {
             return Err(AppError::forbidden("Cannot delete another user's SQL script"));
         }
-        state
+        let deleted = state
             .app
             .storage
             .delete_team_saved_sql_file(&principal.user_id, &id)
             .await
             .map_err(map_team_saved_sql_error)?;
+        return Ok(Json((deleted && options.undo_snapshot).then_some(file)));
+    }
+
+    if options.undo_snapshot {
+        return state.app.storage.take_saved_sql_file(&id).await.map(Json).map_err(AppError::from);
+    }
+    state.app.storage.delete_saved_sql_file(&id).await.map_err(AppError::from)?;
+    Ok(Json(None))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreFileLocation {
+    from_folder_id: Option<String>,
+    to_folder_id: Option<String>,
+    order_index: i64,
+}
+
+pub async fn restore_saved_sql_file_location(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    Json(location): Json<RestoreFileLocation>,
+) -> Result<Json<()>, AppError> {
+    if let Some(team) = state.app.team_runtime() {
+        let principal = team.require_principal().map_err(AppError::unauthorized)?;
+        if principal.role == TeamRole::Auditor {
+            return Err(AppError::forbidden("Auditor role cannot modify saved SQL scripts"));
+        }
+        let (is_team_scope, file_name) = state
+            .app
+            .storage
+            .restore_team_saved_sql_file_location(
+                &principal.user_id,
+                principal.role.is_admin(),
+                id.clone(),
+                location.from_folder_id,
+                location.to_folder_id,
+                location.order_index,
+            )
+            .await
+            .map_err(map_team_saved_sql_error)?;
+        if is_team_scope {
+            let _ = team.audit.record_management_event(
+                &principal,
+                AuditCategory::Management,
+                "IAM:SAVE_TEAM_SQL",
+                &format!("Restored team SQL script location '{}' (id={id})", file_name),
+                AuditDecision::Allowed,
+                AuditStatus::Ok,
+                None,
+            );
+        }
         return Ok(Json(()));
     }
 
-    state.app.storage.delete_saved_sql_file(&id).await.map_err(AppError::from)?;
+    state
+        .app
+        .storage
+        .restore_saved_sql_file_location(id, location.from_folder_id, location.to_folder_id, location.order_index)
+        .await
+        .map_err(AppError::from)?;
     Ok(Json(()))
 }
 

@@ -902,14 +902,16 @@ jobs:
           echo "$alice_q" | grep -q 'dbx_team'
 
           # 4. Start table CSV export on Pod-1 (:4225) and download it from Pod-2 (:4226) via MinIO S3!
-          curl -fsS -b "$alice_jar" -H 'Content-Type: application/json' \
+          exp_resp="$(curl -fsS -b "$alice_jar" -H 'Content-Type: application/json' \
             -d '{"request":{"exportId":"ha-s3-exp-1","connectionId":"pg-cluster-target","database":"dbx_team","schema":"public","tableName":"team_users","filePath":"team_users.csv","format":"csv"}}' \
-            http://127.0.0.1:4225/api/export/table >/dev/null
+            http://127.0.0.1:4225/api/export/table)"
+          exp_gen="$(echo "$exp_resp" | sed -n 's/.*"generation":"\([^"]*\)".*/\1/p')"
+          [[ -n "$exp_gen" ]]
 
           # Remove local export file inside Pod-1 isn't even needed because we download from Pod-2 (:4226), which has its own isolated container filesystem!
           csv_out=""
           for i in $(seq 1 30); do
-            if csv_out="$(curl -fsS -b "$alice_jar" http://127.0.0.1:4226/api/export/table/download/ha-s3-exp-1 2>/dev/null)"; then
+            if csv_out="$(curl -fsS -b "$alice_jar" "http://127.0.0.1:4226/api/export/table/download/ha-s3-exp-1?generation=${exp_gen}" 2>/dev/null)"; then
               break
             fi
             sleep 0.3

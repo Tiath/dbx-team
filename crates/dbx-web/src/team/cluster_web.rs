@@ -250,6 +250,11 @@ pub fn start_cluster_subscriber(state: Arc<WebState>, stop: CancellationToken) {
                             "cancel_export" => {
                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.payload_json) {
                                     if let Some(export_id) = v.get("export_id").and_then(|s| s.as_str()) {
+                                        if let Some(gen_str) = v.get("generation").and_then(|s| s.as_str()) {
+                                            if let Ok(gen_uuid) = uuid::Uuid::parse_str(gen_str) {
+                                                state.download_jobs.cancel_by_generation(export_id, gen_uuid);
+                                            }
+                                        }
                                         dbx_core::database_export::set_export_cancelled(export_id).await;
                                         dbx_core::transfer::set_cancelled(export_id).await;
                                     }
@@ -352,6 +357,20 @@ pub async fn broadcast_export_cancel(state: &WebState, export_id: &str, executio
                 &serde_json::json!({
                     "export_id": export_id,
                     "execution_id": execution_id,
+                }),
+            )
+            .await;
+    }
+}
+
+pub async fn broadcast_download_job_cancel(state: &WebState, export_id: &str, generation: uuid::Uuid) {
+    if let Some(cluster) = state.team_cluster() {
+        let _ = cluster
+            .publish_event(
+                "cancel_export",
+                &serde_json::json!({
+                    "export_id": export_id,
+                    "generation": generation.to_string(),
                 }),
             )
             .await;
