@@ -163,6 +163,8 @@ mod tests {
                 .route("/auth/setup", post(crate::auth::setup))
                 .route("/auth/login", post(crate::auth::login))
                 .route("/auth/logout", post(crate::auth::logout))
+                .route("/connection/list", get(|| async { "connections" }))
+                .route("/app-settings/mcp-policy", get(|| async { "policy" }).put(|| async { "updated" }))
                 .route("/connection/save", post(|| async { "saved" }))
                 .route("/query/execute", post(|| async { "executed" }))
                 .route("/document-store/list-collections", post(|| async { "collections" })),
@@ -680,6 +682,8 @@ mod tests {
                 .route("/auth/check", get(crate::auth::check))
                 .route("/auth/setup", post(crate::auth::setup))
                 .route("/auth/login", post(crate::auth::login))
+                .route("/connection/list", get(|| async { "connections" }))
+                .route("/app-settings/mcp-policy", put(|| async { "updated" }))
                 .route("/app-settings/mcp-http-status", get(crate::routes::app_settings::load_web_mcp_http_status))
                 .route("/app-settings/mcp-http", put(crate::routes::app_settings::save_web_mcp_http_settings)),
         )
@@ -811,6 +815,82 @@ mod tests {
         let issued_json: serde_json::Value = issue_resp.json().await.unwrap();
         let alice_mcp_token = issued_json["rawToken"].as_str().unwrap().to_string();
         assert!(alice_mcp_token.starts_with("dbx_mcp_"));
+        assert!(team_runtime.iam.resolve_mcp_token(&alice_mcp_token).unwrap().is_some());
+
+        // Legacy stdio clients send only DBX_WEB_PASSWORD to /auth/login.
+        let stdio_login = client
+            .post(format!("http://{addr}/api/auth/login"))
+            .json(&serde_json::json!({
+                "password": format!("dbx-mcp-token:alice:{alice_mcp_token}")
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stdio_login.status(), StatusCode::OK);
+        let stdio_cookie = extract_cookie(&stdio_login);
+        assert_eq!(stdio_cookie.strip_prefix("dbx_session="), Some(alice_mcp_token.as_str()));
+        let stdio_connection_list = client
+            .get(format!("http://{addr}/api/connection/list"))
+            .header(header::COOKIE, &stdio_cookie)
+            .header("x-dbx-mcp-request", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stdio_connection_list.status(), StatusCode::OK);
+
+        let token_cookie_without_mcp_marker = client
+            .get(format!("http://{addr}/api/connection/list"))
+            .header(header::COOKIE, &stdio_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(token_cookie_without_mcp_marker.status(), StatusCode::UNAUTHORIZED);
+
+        let mismatched_username_login = client
+            .post(format!("http://{addr}/api/auth/login"))
+            .json(&serde_json::json!({
+                "password": format!("dbx-mcp-token:bob:{alice_mcp_token}")
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mismatched_username_login.status(), StatusCode::UNAUTHORIZED);
+
+        let token_connection_list = client
+            .get(format!("http://{addr}/api/connection/list"))
+            .header("x-dbx-mcp-request", "1")
+            .header(header::AUTHORIZATION, format!("Bearer {alice_mcp_token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(token_connection_list.status(), StatusCode::OK);
+
+        let stdio_team_route = client
+            .get(format!("http://{addr}/api/team/me"))
+            .header(header::COOKIE, &stdio_cookie)
+            .header("x-dbx-mcp-request", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stdio_team_route.status(), StatusCode::FORBIDDEN);
+
+        let token_team_route = client
+            .get(format!("http://{addr}/api/team/me"))
+            .header("x-dbx-mcp-request", "1")
+            .header(header::AUTHORIZATION, format!("Bearer {alice_mcp_token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(token_team_route.status(), StatusCode::FORBIDDEN);
+
+        let token_policy_write = client
+            .put(format!("http://{addr}/api/app-settings/mcp-policy"))
+            .header("x-dbx-mcp-request", "1")
+            .header(header::AUTHORIZATION, format!("Bearer {alice_mcp_token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(token_policy_write.status(), StatusCode::FORBIDDEN);
 
         // 4. Verify `/mcp` under Alice's read_only MCP mode:
         //    - connection management tools hidden

@@ -167,6 +167,15 @@ pub async fn captcha(State(state): State<Arc<WebState>>) -> Response {
         .into_response()
 }
 
+fn parse_team_mcp_password(value: &str) -> Option<(&str, &str)> {
+    let credential = value.strip_prefix("dbx-mcp-token:")?;
+    let (username, token) = credential.split_once(':')?;
+    if username.is_empty() || !token.starts_with("dbx_mcp_") {
+        return None;
+    }
+    Some((username, token))
+}
+
 pub async fn login(
     State(state): State<Arc<WebState>>,
     headers: HeaderMap,
@@ -203,6 +212,60 @@ pub async fn login(
         let username = body.username.as_deref().unwrap_or("").trim();
         let client_ip = extract_client_ip(&headers);
         let user_agent = extract_user_agent(&headers);
+
+        if let Some((token_username, raw_token)) = parse_team_mcp_password(&body.password) {
+            return match team.iam.resolve_mcp_token(raw_token) {
+                Ok(Some((user, token_info))) if user.username.eq_ignore_ascii_case(token_username) => {
+                    let principal = Principal {
+                        user_id: user.id.clone(),
+                        username: user.username.clone(),
+                        display_name: user.display_name.clone(),
+                        role: user.role,
+                        session_id: format!("mcp:{}", token_info.id),
+                        client_ip,
+                        user_agent,
+                        is_system: false,
+                        mcp_mode: Some(user.effective_mcp_mode),
+                    };
+                    if let Err(err) = team.audit.record_management_event(
+                        &principal,
+                        AuditCategory::Auth,
+                        "AUTH:MCP_TOKEN_LOGIN",
+                        &format!("User '{}' authenticated an MCP stdio client", user.username),
+                        AuditDecision::Allowed,
+                        AuditStatus::Ok,
+                        None,
+                    ) {
+                        return Ok((
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({"error": format!("Audit gateway unavailable: {err}")})),
+                        )
+                            .into_response());
+                    }
+                    if let Some(ref cluster) = team.cluster {
+                        cluster.reset_login_failures("global_login").await;
+                    } else {
+                        state.login_rate_limit.lock().await.fail_count = 0;
+                    }
+                    let cookie = session_cookie(&state, raw_token);
+                    let summary = AuthUserSummary {
+                        id: user.id,
+                        username: user.username,
+                        display_name: user.display_name,
+                        role: user.role,
+                        must_change_password: user.must_change_password,
+                    };
+                    Ok((
+                        StatusCode::OK,
+                        [("set-cookie", cookie.as_str())],
+                        Json(serde_json::json!({"ok": true, "user": summary})),
+                    )
+                        .into_response())
+                }
+                Ok(_) => Err(StatusCode::UNAUTHORIZED),
+                Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+            };
+        }
 
         match team.iam.authenticate(
             username,
@@ -746,29 +809,77 @@ pub async fn auth_middleware(
     };
 
     if let Some(team) = state.app.team_runtime().cloned() {
-        let Some(token) = extract_session_token(&req) else {
-            return StatusCode::UNAUTHORIZED.into_response();
-        };
-        let Some((user, session)) = team.iam.resolve_session(&token, team.session_idle_secs).ok().flatten() else {
-            return StatusCode::UNAUTHORIZED.into_response();
+        let mcp_token = if crate::routes::mcp_policy::is_mcp_request(req.headers()) {
+            let presented_token = req
+                .headers()
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .or_else(|| session_token_from_headers(req.headers()));
+            presented_token.and_then(|value| team.iam.resolve_mcp_token(&value).ok().flatten())
+        } else {
+            None
         };
 
-        let client_ip = extract_client_ip_from_request(&req).or_else(|| session.client_ip.clone());
-        let user_agent = extract_user_agent(req.headers());
-        let principal = Arc::new(Principal {
-            user_id: user.id,
-            username: user.username,
-            display_name: user.display_name,
-            role: user.role,
-            session_id: session.session_id.clone(),
-            client_ip,
-            user_agent,
-            is_system: false,
-            mcp_mode: None,
-        });
+        let (principal, owner_scope, is_mcp_token) = if let Some((user, token)) = mcp_token {
+            let client_ip = extract_client_ip_from_request(&req);
+            let principal = Arc::new(Principal {
+                user_id: user.id,
+                username: user.username,
+                display_name: user.display_name,
+                role: user.role,
+                session_id: format!("mcp:{}", token.id),
+                client_ip,
+                user_agent: extract_user_agent(req.headers()),
+                is_system: false,
+                mcp_mode: Some(user.effective_mcp_mode),
+            });
+            let owner_scope = principal.session_id.clone();
+            (principal, owner_scope, true)
+        } else {
+            let Some(token) = extract_session_token(&req) else {
+                return StatusCode::UNAUTHORIZED.into_response();
+            };
+            let Some((user, session)) = team.iam.resolve_session(&token, team.session_idle_secs).ok().flatten() else {
+                return StatusCode::UNAUTHORIZED.into_response();
+            };
 
-        let allowed_route = classify_api_route(req.method(), &suffix)
-            .is_some_and(|cap| cap.allows_role(principal.role))
+            let client_ip = extract_client_ip_from_request(&req).or_else(|| session.client_ip.clone());
+            let user_agent = extract_user_agent(req.headers());
+            let principal = Arc::new(Principal {
+                user_id: user.id,
+                username: user.username,
+                display_name: user.display_name,
+                role: user.role,
+                session_id: session.session_id.clone(),
+                client_ip,
+                user_agent,
+                is_system: false,
+                mcp_mode: None,
+            });
+            (principal, session.session_id, false)
+        };
+
+        let capability = classify_api_route(req.method(), &suffix);
+        let mcp_token_route_allowed = !is_mcp_token
+            || (crate::routes::mcp_policy::is_mcp_request(req.headers())
+                && !suffix.starts_with("team/")
+                && match capability {
+                    Some(crate::team::route_gate::RouteCapability::DatabaseMember)
+                    | Some(crate::team::route_gate::RouteCapability::ExportMember) => true,
+                    Some(crate::team::route_gate::RouteCapability::AuthenticatedAny) => {
+                        matches!(suffix.as_str(), "connection/list" | "layout/sidebar")
+                    }
+                    Some(crate::team::route_gate::RouteCapability::AdminOnly) => {
+                        *req.method() == axum::http::Method::GET
+                            && matches!(suffix.as_str(), "app-settings/mcp-policy" | "app-settings/mcp-access-policy")
+                    }
+                    _ => false,
+                });
+        let allowed_route = mcp_token_route_allowed
+            && capability.is_some_and(|cap| cap.allows_role(principal.role))
             && classify_route_data_policy(req.method(), &suffix).is_some();
         if !allowed_route {
             let reason =
@@ -784,7 +895,6 @@ pub async fn auth_middleware(
                 .into_response();
         }
 
-        let owner_scope = session.session_id;
         return dbx_core::session_credentials::with_credential_owner(
             Some(owner_scope),
             with_principal(principal, async move { next.run(req).await }),
