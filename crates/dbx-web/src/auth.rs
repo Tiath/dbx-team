@@ -168,12 +168,68 @@ pub async fn captcha(State(state): State<Arc<WebState>>) -> Response {
 }
 
 fn parse_team_mcp_password(value: &str) -> Option<(&str, &str)> {
-    let credential = value.strip_prefix("dbx-mcp-token:")?;
+    let credential = value.trim().strip_prefix("dbx-mcp-token:")?;
     let (username, token) = credential.split_once(':')?;
-    if username.is_empty() || !token.starts_with("dbx_mcp_") {
+    let username = username.trim();
+    let token = token.trim();
+    if username.is_empty()
+        || !token.starts_with("dbx_mcp_")
+        || token.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b';')
+    {
         return None;
     }
     Some((username, token))
+}
+
+fn is_allowed_mcp_token_route(method: &axum::http::Method, suffix: &str, is_read_only: bool) -> bool {
+    let path = suffix.trim_matches('/');
+    match *method {
+        axum::http::Method::GET => {
+            matches!(
+                path,
+                "app-settings/mcp-policy"
+                    | "app-settings/mcp-access-policy"
+                    | "connection/list"
+                    | "layout/sidebar"
+                    | "salesforce/current-user"
+            ) || path.starts_with("schema/")
+                || path.starts_with("transfer/progress/")
+        }
+        axum::http::Method::POST => {
+            matches!(
+                path,
+                "connection/connect"
+                    | "connection/connect-info"
+                    | "history/save"
+                    | "query/execute"
+                    | "query/execute-multi"
+                    | "query/plugin-estimated-plan"
+                    | "query/close-client-session"
+                    | "docs/annotations/load"
+                    | "docs/snapshot"
+                    | "redis/list-databases"
+                    | "redis/execute-command"
+                    | "mq/send-message"
+                    | "mq/subscriptions/peek-messages"
+                    | "transfer/start"
+                    | "transfer/ownership-preview"
+                    | "transfer/cancel"
+                    | "transfer/sort-tables-by-fk"
+            ) || (path.starts_with("mongo/")
+                && !path.starts_with("mongo/dump")
+                && !path.starts_with("mongo/import")
+                && !path.starts_with("mongo/export"))
+                || (!is_read_only
+                    && matches!(
+                        path,
+                        "connection/mcp/add"
+                            | "connection/mcp/update"
+                            | "connection/mcp/duplicate"
+                            | "connection/mcp/remove"
+                    ))
+        }
+        _ => false,
+    }
 }
 
 pub async fn login(
@@ -187,33 +243,34 @@ pub async fn login(
             return Ok((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "setup_required"}))).into_response());
         }
 
-        let failed_attempts = if let Some(ref cluster) = team.cluster {
-            cluster.get_login_fail_count("global_login").await
-        } else {
-            state.login_rate_limit.lock().await.fail_count
-        };
-        if state.captcha_mode.read().await.requires_challenge(failed_attempts) {
-            let cid = body.captcha_id.as_deref().unwrap_or_default();
-            let ccode = body.captcha_code.as_deref().unwrap_or_default();
-            let captcha_ok = if let Some(ref cluster) = team.cluster {
-                // Consume local entry too if this Pod happened to issue it, while PG is authoritative.
-                let _ = state.captchas.verify(cid, ccode);
-                cluster.verify_and_consume_captcha(cid, ccode).await.unwrap_or(false)
-            } else {
-                state.captchas.verify(cid, ccode)
-            };
-            if !captcha_ok {
-                return Ok(
-                    (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "captcha_invalid"}))).into_response()
-                );
-            }
-        }
-
         let username = body.username.as_deref().unwrap_or("").trim();
         let client_ip = extract_client_ip(&headers);
         let user_agent = extract_user_agent(&headers);
 
+        // Authenticate high-entropy personal MCP tokens before the human Web UI
+        // image challenge so a single mistyped Web password (CaptchaMode::Auto) or
+        // DBX_WEB_CAPTCHA=always cannot lock out headless stdio MCP clients, and
+        // never reset the Web `global_login` brute-force counter on token auth.
         if let Some((token_username, raw_token)) = parse_team_mcp_password(&body.password) {
+            let record_failed_mcp_login = |reason: &str| {
+                let anon = anonymous_principal(token_username, client_ip.clone(), user_agent.clone());
+                let _ = team.audit.record_management_event(
+                    &anon,
+                    AuditCategory::Auth,
+                    "AUTH:MCP_TOKEN_LOGIN_FAILED",
+                    &format!("Invalid MCP token credentials for '{token_username}'"),
+                    AuditDecision::Denied,
+                    AuditStatus::Denied,
+                    Some(reason),
+                );
+                Ok((StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid username or MCP token"})))
+                    .into_response())
+            };
+
+            if !username.is_empty() && !username.eq_ignore_ascii_case(token_username) {
+                return record_failed_mcp_login("Login username does not match MCP token username");
+            }
+
             return match team.iam.resolve_mcp_token(raw_token) {
                 Ok(Some((user, token_info))) if user.username.eq_ignore_ascii_case(token_username) => {
                     let principal = Principal {
@@ -242,11 +299,6 @@ pub async fn login(
                         )
                             .into_response());
                     }
-                    if let Some(ref cluster) = team.cluster {
-                        cluster.reset_login_failures("global_login").await;
-                    } else {
-                        state.login_rate_limit.lock().await.fail_count = 0;
-                    }
                     let cookie = session_cookie(&state, raw_token);
                     let summary = AuthUserSummary {
                         id: user.id,
@@ -262,9 +314,34 @@ pub async fn login(
                     )
                         .into_response())
                 }
-                Ok(_) => Err(StatusCode::UNAUTHORIZED),
-                Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+                Ok(_) => record_failed_mcp_login("Invalid username or MCP token"),
+                Err(err) => {
+                    log::error!("[team][mcp] failed to resolve MCP token during stdio login: {err}");
+                    Err(StatusCode::INTERNAL_SERVER_ERROR)
+                }
             };
+        }
+
+        let failed_attempts = if let Some(ref cluster) = team.cluster {
+            cluster.get_login_fail_count("global_login").await
+        } else {
+            state.login_rate_limit.lock().await.fail_count
+        };
+        if state.captcha_mode.read().await.requires_challenge(failed_attempts) {
+            let cid = body.captcha_id.as_deref().unwrap_or_default();
+            let ccode = body.captcha_code.as_deref().unwrap_or_default();
+            let captcha_ok = if let Some(ref cluster) = team.cluster {
+                // Consume local entry too if this Pod happened to issue it, while PG is authoritative.
+                let _ = state.captchas.verify(cid, ccode);
+                cluster.verify_and_consume_captcha(cid, ccode).await.unwrap_or(false)
+            } else {
+                state.captchas.verify(cid, ccode)
+            };
+            if !captcha_ok {
+                return Ok(
+                    (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "captcha_invalid"}))).into_response()
+                );
+            }
         }
 
         match team.iam.authenticate(
@@ -809,21 +886,58 @@ pub async fn auth_middleware(
     };
 
     if let Some(team) = state.app.team_runtime().cloned() {
-        let mcp_token = if crate::routes::mcp_policy::is_mcp_request(req.headers()) {
-            let presented_token = req
-                .headers()
+        let is_mcp_req = crate::routes::mcp_policy::is_mcp_request(req.headers());
+        let bearer_token = if is_mcp_req {
+            req.headers()
                 .get(axum::http::header::AUTHORIZATION)
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.strip_prefix("Bearer "))
+                .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_string)
-                .or_else(|| session_token_from_headers(req.headers()));
-            presented_token.and_then(|value| team.iam.resolve_mcp_token(&value).ok().flatten())
         } else {
             None
         };
+        let cookie_token = extract_session_token(&req);
 
-        let (principal, owner_scope, is_mcp_token) = if let Some((user, token)) = mcp_token {
+        let (principal, owner_scope, is_mcp_token) = if let Some(raw_token) = bearer_token {
+            if !raw_token.starts_with("dbx_mcp_") {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            let (user, token) = match team.iam.resolve_mcp_token(&raw_token) {
+                Ok(Some(resolved)) => resolved,
+                Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
+                Err(err) => {
+                    log::error!("[team][mcp] failed to resolve MCP bearer token: {err}");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            };
+            let client_ip = extract_client_ip_from_request(&req);
+            let principal = Arc::new(Principal {
+                user_id: user.id,
+                username: user.username,
+                display_name: user.display_name,
+                role: user.role,
+                session_id: format!("mcp:{}", token.id),
+                client_ip,
+                user_agent: extract_user_agent(req.headers()),
+                is_system: false,
+                mcp_mode: Some(user.effective_mcp_mode),
+            });
+            let owner_scope = principal.session_id.clone();
+            (principal, owner_scope, true)
+        } else if let Some(raw_token) = cookie_token.as_deref().map(str::trim).filter(|t| t.starts_with("dbx_mcp_")) {
+            if !is_mcp_req {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            let (user, token) = match team.iam.resolve_mcp_token(raw_token) {
+                Ok(Some(resolved)) => resolved,
+                Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
+                Err(err) => {
+                    log::error!("[team][mcp] failed to resolve MCP session cookie: {err}");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            };
             let client_ip = extract_client_ip_from_request(&req);
             let principal = Arc::new(Principal {
                 user_id: user.id,
@@ -839,7 +953,7 @@ pub async fn auth_middleware(
             let owner_scope = principal.session_id.clone();
             (principal, owner_scope, true)
         } else {
-            let Some(token) = extract_session_token(&req) else {
+            let Some(token) = cookie_token else {
                 return StatusCode::UNAUTHORIZED.into_response();
             };
             let Some((user, session)) = team.iam.resolve_session(&token, team.session_idle_secs).ok().flatten() else {
@@ -863,23 +977,20 @@ pub async fn auth_middleware(
         };
 
         let capability = classify_api_route(req.method(), &suffix);
+        let effective_capability = if is_mcp_token
+            && *req.method() == axum::http::Method::GET
+            && matches!(
+                suffix.trim_matches('/'),
+                "app-settings/mcp-policy" | "app-settings/mcp-access-policy" | "salesforce/current-user"
+            ) {
+            Some(crate::team::route_gate::RouteCapability::DatabaseMember)
+        } else {
+            capability
+        };
         let mcp_token_route_allowed = !is_mcp_token
-            || (crate::routes::mcp_policy::is_mcp_request(req.headers())
-                && !suffix.starts_with("team/")
-                && match capability {
-                    Some(crate::team::route_gate::RouteCapability::DatabaseMember)
-                    | Some(crate::team::route_gate::RouteCapability::ExportMember) => true,
-                    Some(crate::team::route_gate::RouteCapability::AuthenticatedAny) => {
-                        matches!(suffix.as_str(), "connection/list" | "layout/sidebar")
-                    }
-                    Some(crate::team::route_gate::RouteCapability::AdminOnly) => {
-                        *req.method() == axum::http::Method::GET
-                            && matches!(suffix.as_str(), "app-settings/mcp-policy" | "app-settings/mcp-access-policy")
-                    }
-                    _ => false,
-                });
+            || (is_mcp_req && is_allowed_mcp_token_route(req.method(), &suffix, principal.is_mcp_read_only()));
         let allowed_route = mcp_token_route_allowed
-            && capability.is_some_and(|cap| cap.allows_role(principal.role))
+            && effective_capability.is_some_and(|cap| cap.allows_role(principal.role))
             && classify_route_data_policy(req.method(), &suffix).is_some();
         if !allowed_route {
             let reason =

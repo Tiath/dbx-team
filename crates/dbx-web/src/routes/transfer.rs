@@ -93,16 +93,30 @@ async fn enforce_team_transfer_policy(state: &WebState, req: &TransferRequest) -
     if actor.is_system {
         return Ok(());
     }
-    team.check_mcp_principal_operation(&actor, dbx_core::team::OperationPerm::Query).map_err(AppError::forbidden)?;
     let transfers_data = !matches!(req.content, transfer::TransferContent::StructureOnly);
-    if transfers_data {
-        team.check_mcp_principal_operation(&actor, dbx_core::team::OperationPerm::Export)
-            .map_err(AppError::forbidden)?;
-        team.check_mcp_principal_operation(&actor, dbx_core::team::OperationPerm::Dml).map_err(AppError::forbidden)?;
-    }
-    if req.create_table || req.drop_target_before_create {
-        team.check_mcp_principal_operation(&actor, dbx_core::team::OperationPerm::Ddl).map_err(AppError::forbidden)?;
-    }
+    let has_non_table_objects = match req.objects.as_deref() {
+        Some(selections) => {
+            selections.iter().any(|sel| sel.object_type != transfer::TransferObjectKind::Table && !sel.names.is_empty())
+        }
+        None => !matches!(req.content, transfer::TransferContent::DataOnly),
+    };
+    let transfers_ddl = req.create_table
+        || req.drop_target_before_create
+        || matches!(req.content, transfer::TransferContent::StructureOnly)
+        || req.oracle_packages.is_some()
+        || has_non_table_objects;
+
+    // Perform a single IAM MCP mode lookup per request: `TeamMcpMode::ReadOnly`
+    // rejects any non-Query operation, while `TeamMcpMode::Disabled` rejects all.
+    let required_mcp_perm = if transfers_ddl {
+        dbx_core::team::OperationPerm::Ddl
+    } else if transfers_data {
+        dbx_core::team::OperationPerm::Export
+    } else {
+        dbx_core::team::OperationPerm::Query
+    };
+    team.check_mcp_principal_operation(&actor, required_mcp_perm).map_err(AppError::forbidden)?;
+
     let src_db_opt = (!req.source_database.trim().is_empty()).then_some(req.source_database.trim());
     let dst_db_opt = (!req.target_database.trim().is_empty()).then_some(req.target_database.trim());
 
@@ -124,7 +138,7 @@ async fn enforce_team_transfer_policy(state: &WebState, req: &TransferRequest) -
 
         let dst_base = dbx_core::team::base_connection_id(&req.target_connection_id);
         let dst_access = team.iam.effective_access(&actor.user_id, actor.role, dst_base).map_err(AppError::internal)?;
-        if req.create_table && !dst_access.allows_operation(dst_db_opt, dbx_core::team::OperationPerm::Ddl) {
+        if transfers_ddl && !dst_access.allows_operation(dst_db_opt, dbx_core::team::OperationPerm::Ddl) {
             return Err(AppError::forbidden(format!(
                 "Permission denied: ddl permission is required on target database '{}'",
                 req.target_database

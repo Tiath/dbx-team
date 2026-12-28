@@ -682,9 +682,16 @@ mod tests {
                 .route("/auth/check", get(crate::auth::check))
                 .route("/auth/setup", post(crate::auth::setup))
                 .route("/auth/login", post(crate::auth::login))
-                .route("/connection/list", get(|| async { "connections" }))
+                .route("/connection/list", get(crate::routes::connection::load_connections))
+                .route("/connection/connect", post(crate::routes::connection::connect_db))
                 .route("/transfer/start", post(crate::routes::transfer::start_transfer))
-                .route("/app-settings/mcp-policy", put(|| async { "updated" }))
+                .route(
+                    "/app-settings/mcp-policy",
+                    get(crate::routes::app_settings::load_mcp_global_policy).put(|| async { "updated" }),
+                )
+                .route("/app-settings/mcp-access-policy", get(crate::routes::app_settings::load_mcp_access_policy))
+                .route("/import/execute", post(|| async { "imported" }))
+                .route("/saved-sql/folders", post(|| async { "saved-folder" }))
                 .route("/app-settings/mcp-http-status", get(crate::routes::app_settings::load_web_mcp_http_status))
                 .route("/app-settings/mcp-http", put(crate::routes::app_settings::save_web_mcp_http_settings)),
         )
@@ -818,11 +825,30 @@ mod tests {
         assert!(alice_mcp_token.starts_with("dbx_mcp_"));
         assert!(team_runtime.iam.resolve_mcp_token(&alice_mcp_token).unwrap().is_some());
 
+        // Trip Web `global_login` failure count so `CaptchaMode::Auto` requires an image challenge
+        // for human password logins. Verify stdio MCP token login still succeeds (even with trailing
+        // CRLF whitespace) AND does not reset `global_login` for subsequent password brute-force attempts.
+        let bad_web_login = client
+            .post(format!("http://{addr}/api/auth/login"))
+            .json(&serde_json::json!({ "username": "alice", "password": "WrongPassword!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_web_login.status(), StatusCode::UNAUTHORIZED);
+
+        let web_login_missing_captcha = client
+            .post(format!("http://{addr}/api/auth/login"))
+            .json(&serde_json::json!({ "username": "alice", "password": "AlicePassword123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(web_login_missing_captcha.status(), StatusCode::BAD_REQUEST);
+
         // Legacy stdio clients send only DBX_WEB_PASSWORD to /auth/login.
         let stdio_login = client
             .post(format!("http://{addr}/api/auth/login"))
             .json(&serde_json::json!({
-                "password": format!("dbx-mcp-token:alice:{alice_mcp_token}")
+                "password": format!("dbx-mcp-token:alice:{alice_mcp_token}\r\n")
             }))
             .send()
             .await
@@ -830,6 +856,17 @@ mod tests {
         assert_eq!(stdio_login.status(), StatusCode::OK);
         let stdio_cookie = extract_cookie(&stdio_login);
         assert_eq!(stdio_cookie.strip_prefix("dbx_session="), Some(alice_mcp_token.as_str()));
+
+        // MCP token login must not clear the Web `global_login` captcha gate.
+        let web_login_still_requires_captcha = client
+            .post(format!("http://{addr}/api/auth/login"))
+            .json(&serde_json::json!({ "username": "alice", "password": "AlicePassword123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(web_login_still_requires_captcha.status(), StatusCode::BAD_REQUEST);
+        web_state.login_rate_limit.lock().await.fail_count = 0;
+
         let stdio_connection_list = client
             .get(format!("http://{addr}/api/connection/list"))
             .header(header::COOKIE, &stdio_cookie)
@@ -838,6 +875,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stdio_connection_list.status(), StatusCode::OK);
+        let stdio_conns: Vec<serde_json::Value> = stdio_connection_list.json().await.unwrap();
+        assert_eq!(stdio_conns.len(), 1);
+        assert_eq!(stdio_conns[0]["id"], "sqlite-orders");
+        assert_eq!(stdio_conns[0]["read_only"], true);
+
+        // Non-admin member stdio clients must be able to fetch synthesized Team MCP policies (GET),
+        // while writes (PUT) remain forbidden.
+        let stdio_global_policy = client
+            .get(format!("http://{addr}/api/app-settings/mcp-policy"))
+            .header(header::COOKIE, &stdio_cookie)
+            .header("x-dbx-mcp-request", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stdio_global_policy.status(), StatusCode::OK);
+        let global_policy_json: serde_json::Value = stdio_global_policy.json().await.unwrap();
+        assert_eq!(global_policy_json["configured"], true);
+        assert_eq!(global_policy_json["allowedConnectionIds"], serde_json::json!(["sqlite-orders"]));
+        assert_eq!(global_policy_json["connectionPolicies"][0]["readOnly"], true);
+
+        let stdio_access_policy = client
+            .get(format!("http://{addr}/api/app-settings/mcp-access-policy"))
+            .header(header::COOKIE, &stdio_cookie)
+            .header("x-dbx-mcp-request", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stdio_access_policy.status(), StatusCode::OK);
 
         let token_cookie_without_mcp_marker = client
             .get(format!("http://{addr}/api/connection/list"))
@@ -856,6 +921,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mismatched_username_login.status(), StatusCode::UNAUTHORIZED);
+
+        let mismatched_header_body_username = client
+            .post(format!("http://{addr}/api/auth/login"))
+            .json(&serde_json::json!({
+                "username": "bob",
+                "password": format!("dbx-mcp-token:alice:{alice_mcp_token}")
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mismatched_header_body_username.status(), StatusCode::UNAUTHORIZED);
 
         let token_connection_list = client
             .get(format!("http://{addr}/api/connection/list"))
@@ -893,6 +969,58 @@ mod tests {
             .unwrap();
         assert_eq!(token_policy_write.status(), StatusCode::FORBIDDEN);
 
+        // Non-MCP mutation endpoints (`import/*`, `saved-sql/*`) must be blocked at middleware for MCP tokens.
+        let token_import_route = client
+            .post(format!("http://{addr}/api/import/execute"))
+            .header(header::COOKIE, &stdio_cookie)
+            .header("x-dbx-mcp-request", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(token_import_route.status(), StatusCode::FORBIDDEN);
+
+        let token_saved_sql_route = client
+            .post(format!("http://{addr}/api/saved-sql/folders"))
+            .header(header::COOKIE, &stdio_cookie)
+            .header("x-dbx-mcp-request", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(token_saved_sql_route.status(), StatusCode::FORBIDDEN);
+
+        // Even an Admin's MCP token cannot inject unconfigured connections via `/api/connection/connect`.
+        let admin_token_resp = client
+            .post(format!("http://{addr}/api/team/mcp/my-tokens"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({ "name": "Admin Stdio" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(admin_token_resp.status(), StatusCode::OK);
+        let admin_mcp_token =
+            admin_token_resp.json::<serde_json::Value>().await.unwrap()["rawToken"].as_str().unwrap().to_string();
+        let forged_cfg: dbx_core::models::connection::ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "forged-ssrf-conn",
+            "name": "Forged",
+            "db_type": "sqlite",
+            "host": dir.path().join("forged.sqlite").to_string_lossy(),
+            "port": 0,
+            "username": "",
+            "password": "",
+            "database": "main"
+        }))
+        .unwrap();
+        let forged_connect = client
+            .post(format!("http://{addr}/api/connection/connect"))
+            .header("x-dbx-mcp-request", "1")
+            .header(header::AUTHORIZATION, format!("Bearer {admin_mcp_token}"))
+            .json(&serde_json::json!({ "config": forged_cfg }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forged_connect.status(), StatusCode::FORBIDDEN);
+        assert!(!app_state.configs.read().await.contains_key("forged-ssrf-conn"));
+
         let token_transfer = client
             .post(format!("http://{addr}/api/transfer/start"))
             .header(header::COOKIE, &stdio_cookie)
@@ -918,6 +1046,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(token_transfer.status(), StatusCode::FORBIDDEN);
+
+        // `structureOnly` with `createTable: false` and non-table schema objects still performs DDL
+        // and must also be blocked for read-only MCP tokens.
+        let token_structure_transfer = client
+            .post(format!("http://{addr}/api/transfer/start"))
+            .header(header::COOKIE, &stdio_cookie)
+            .header("x-dbx-mcp-request", "1")
+            .json(&serde_json::json!({
+                "request": {
+                    "transferId": "read-only-mcp-structure-transfer",
+                    "sourceConnectionId": "sqlite-orders",
+                    "sourceDatabase": "main",
+                    "sourceSchema": "main",
+                    "sourceCatalog": null,
+                    "targetConnectionId": "sqlite-orders",
+                    "targetDatabase": "main",
+                    "targetSchema": "main",
+                    "targetCatalog": null,
+                    "tables": [],
+                    "createTable": false,
+                    "dropTargetBeforeCreate": false,
+                    "content": "structureOnly",
+                    "objects": [{ "objectType": "VIEW", "names": ["v_items"] }],
+                    "batchSize": 100
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(token_structure_transfer.status(), StatusCode::FORBIDDEN);
 
         // 4. Verify `/mcp` under Alice's read_only MCP mode:
         //    - connection management tools hidden
@@ -1091,6 +1249,23 @@ mod tests {
                 && ev.statement_text.contains("DROP TABLE items")),
             "expected audited denied MCP DDL in {:?}",
             alice_audit.items
+        );
+
+        let auth_audit = team_runtime
+            .audit
+            .query_events(&dbx_core::team::AuditQueryFilter {
+                category: Some("auth".to_string()),
+                limit: Some(50),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            auth_audit
+                .items
+                .iter()
+                .any(|ev| ev.statement_type == "AUTH:MCP_TOKEN_LOGIN_FAILED" && ev.decision == "denied"),
+            "expected audited failed MCP token login in {:?}",
+            auth_audit.items
         );
 
         server.abort();

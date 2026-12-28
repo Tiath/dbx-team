@@ -554,7 +554,7 @@ pub async fn connect_db_with_info(
 ) -> Result<Json<ConnectionConnectResult>, AppError> {
     let config = if let Some(team) = state.app.team_runtime() {
         let principal = team.require_principal().map_err(AppError::unauthorized)?;
-        if principal.role.is_admin() {
+        if principal.role.is_admin() && !principal.is_mcp() {
             state.resolve_connection_credentials(body.config).await?
         } else {
             let requested_db = body.config.database.clone().filter(|s| !s.trim().is_empty());
@@ -571,7 +571,7 @@ pub async fn connect_db_with_info(
                 .map_err(AppError::forbidden)?;
             if let Some(db) = requested_db {
                 stored.database = Some(db);
-            } else {
+            } else if !principal.role.is_admin() {
                 let access = team
                     .iam
                     .effective_access(&principal.user_id, principal.role, &stored.id)
@@ -1383,6 +1383,17 @@ pub async fn load_connections(
                 if principal.role == dbx_core::team::TeamRole::Auditor {
                     return Ok(Json(Vec::new()));
                 }
+                let force_read_only = if let Some(mode) = principal.mcp_mode {
+                    if !mode.is_enabled() {
+                        return Err(AppError::forbidden(format!(
+                            "Permission denied: MCP access has been revoked for user '{}'",
+                            principal.username
+                        )));
+                    }
+                    mode.is_read_only()
+                } else {
+                    false
+                };
                 if !principal.role.is_admin() {
                     let access_map = team
                         .iam
@@ -1391,8 +1402,10 @@ pub async fn load_connections(
                     let filtered = configs
                         .into_iter()
                         .filter_map(|mut config| {
-                            let access = access_map.get(&config.id)?;
-                            if !access.perms.can_dml && !access.perms.can_ddl && !access.perms.can_admin {
+                            let access = access_map.get(&config.id).filter(|a| a.allowed)?;
+                            if force_read_only
+                                || (!access.perms.can_dml && !access.perms.can_ddl && !access.perms.can_admin)
+                            {
                                 config.read_only = true;
                             }
                             if !access.all_databases
@@ -1404,6 +1417,17 @@ pub async fn load_connections(
                         })
                         .collect();
                     return Ok(Json(filtered));
+                }
+                if force_read_only {
+                    return Ok(Json(
+                        configs
+                            .into_iter()
+                            .map(|mut config| {
+                                config.read_only = true;
+                                state.connection_response(config)
+                            })
+                            .collect(),
+                    ));
                 }
             }
             return Ok(Json(configs.into_iter().map(|config| state.connection_response(config)).collect()));

@@ -116,7 +116,14 @@ pub async fn save_pinned_tree_node_ids(
 
 pub async fn load_mcp_global_policy(
     State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
 ) -> Result<Json<McpGlobalPolicyState>, AppError> {
+    if state.app.team_runtime().is_some()
+        && (crate::routes::mcp_policy::is_mcp_request(&headers)
+            || dbx_core::team::current_principal().is_some_and(|p| p.is_mcp()))
+    {
+        return crate::routes::mcp_policy::load_team_mcp_policy_state(&state).await.map(Json);
+    }
     state.app.storage.load_mcp_global_policy().await.map(Json).map_err(AppError::from)
 }
 
@@ -225,7 +232,14 @@ pub async fn save_plugin_mcp_grant(
 
 pub async fn load_mcp_access_policy(
     State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
 ) -> Result<Json<dbx_core::mcp_access::McpAccessPolicy>, AppError> {
+    if state.app.team_runtime().is_some()
+        && (crate::routes::mcp_policy::is_mcp_request(&headers)
+            || dbx_core::team::current_principal().is_some_and(|p| p.is_mcp()))
+    {
+        return crate::routes::mcp_policy::load_team_mcp_access_policy(&state).await.map(Json);
+    }
     state.app.storage.load_mcp_access_policy().await.map(Json).map_err(AppError::from)
 }
 
