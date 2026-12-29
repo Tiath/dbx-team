@@ -228,7 +228,48 @@ fn mongo_field_predicate_is_exists_true(value: &serde_json::Value) -> bool {
     })
 }
 
+fn map_team_mcp_policy_error(error: String) -> AppError {
+    if error.starts_with("Authentication required") {
+        AppError::unauthorized(error)
+    } else if error.starts_with("Permission denied") {
+        AppError::forbidden(error)
+    } else {
+        AppError::from(error)
+    }
+}
+
+pub(crate) async fn load_team_mcp_policy_state(
+    state: &Arc<WebState>,
+) -> Result<dbx_core::storage::McpGlobalPolicyState, AppError> {
+    let backend = dbx_mcp::LocalBackend::from_app_state(state.app.clone(), state.data_dir.clone());
+    let policy = dbx_mcp::DbxBackend::load_mcp_global_policy(&backend).await.map_err(map_team_mcp_policy_error)?;
+    Ok(dbx_core::storage::McpGlobalPolicyState {
+        configured: true,
+        read_only: policy.read_only,
+        allow_dangerous_sql: policy.allow_dangerous_sql,
+        prompt_high_risk_sql: policy.prompt_high_risk_sql,
+        call_confirmation: policy.call_confirmation,
+        allowed_connection_ids: policy.allowed_connection_ids,
+        allowed_group_ids: policy.allowed_group_ids,
+        allowed_tool_names: policy.allowed_tool_names,
+        connection_policies: policy.connection_policies,
+        group_policies: policy.group_policies,
+        query_timeout_secs: policy.query_timeout_secs,
+        plugin_tools_mode: policy.plugin_tools_mode,
+    })
+}
+
+pub(crate) async fn load_team_mcp_access_policy(
+    state: &Arc<WebState>,
+) -> Result<dbx_core::mcp_access::McpAccessPolicy, AppError> {
+    let backend = dbx_mcp::LocalBackend::from_app_state(state.app.clone(), state.data_dir.clone());
+    dbx_mcp::DbxBackend::load_mcp_access_policy(&backend).await.map_err(map_team_mcp_policy_error)
+}
+
 pub(crate) async fn load_policy(state: &Arc<WebState>) -> Result<McpGlobalPolicy, AppError> {
+    if state.app.team_runtime().is_some() {
+        return load_team_mcp_policy_state(state).await.map(|state| state.policy());
+    }
     state.app.storage.load_enforced_mcp_policy().await.map(|state| state.policy()).map_err(AppError::from)
 }
 
