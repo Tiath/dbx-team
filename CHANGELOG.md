@@ -3,6 +3,12 @@
 All notable changes to **DBX Team Edition** (`Tiath/dbx-team`) are documented in this file.
 Versioning follows `v<upstream-baseline>-team.<revision>`, tracking the upstream [t8y2/dbx](https://github.com/t8y2/dbx) driver baseline alongside Team Edition multi-tenant releases.
 
+## [v0.6.85-team.2] - 2026-12-29
+
+- **库级查询授权（#15）** 修复 JDBC 和 MySQL 会话将 `session` 误当作数据库名的问题。查询按所选库校验，手动事务按绑定库校验。仅获指定库权限的成员无需扩大授权范围。
+- **临时解锁写入（#16）** Team 普通成员的解锁按钮现已禁用，写入时会提示仅管理员可解锁。管理员解锁失败时可看到错误信息并重试。
+- **MCP 只读权限（#14）** 旧版 stdio 客户端可使用个人 MCP 令牌访问 Team 服务，数据传输也会遵守成员的 MCP 只读限制。
+
 ## [v0.6.85-team.1] - 2026-12-26
 
 - **SQL 脚本库撤销删除/移动与双空间隔离融合（SQL Library Undo & Dual-Space Scope Guard）**：同步支持 SQL 脚本文件删除与跨目录移动的一键撤销恢复，并在服务端全链路绑定「我的 SQL（个人私有）」与「团队共享（仅管理员可写且自动写入 `IAM:SAVE_TEAM_SQL` / `IAM:DELETE_TEAM_SQL` 管理审计）」双空间所有权校验，防止越权恢复或跨空间序号串扰。
