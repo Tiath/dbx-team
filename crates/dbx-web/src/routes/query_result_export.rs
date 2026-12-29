@@ -2,7 +2,8 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::response::{Response, Sse};
+use axum::http::header;
+use axum::response::{IntoResponse, Response, Sse};
 use axum::Json;
 use dbx_core::query_cancel::RunningTaskMetadata;
 use dbx_core::query_result_export::{self, QueryResultExportInvocation};
@@ -11,8 +12,8 @@ use serde::Deserialize;
 
 use crate::error::AppError;
 use crate::routes::export_download::{
-    cancel_export_with_state, export_download_filename, serve_download_with_state, CancelExportRequest, DownloadFile,
-    DownloadGeneration, ExportKind, ProgressGeneration,
+    cancel_export_with_state, cluster_artifact_key, export_download_filename, serve_download_with_state,
+    CancelExportRequest, DownloadFile, DownloadGeneration, ExportKind, ProgressGeneration,
 };
 use crate::state::WebState;
 
@@ -139,6 +140,50 @@ pub async fn query_result_export_progress(
     Ok(crate::sse::sse_from_watch(rx))
 }
 
+pub async fn query_result_export_status(
+    State(state): State<Arc<WebState>>,
+    Path(export_id): Path<String>,
+    Query(status): Query<DownloadGeneration>,
+) -> Result<Response, AppError> {
+    if let Some(team) = state.app.team_runtime() {
+        team.verify_handle_owner("export", &export_id).map_err(AppError::forbidden)?;
+    }
+    let body = match state.download_jobs.subscribe(ExportKind::QueryResult, &export_id, Some(status.generation)) {
+        Ok(progress) => {
+            let snapshot = progress.borrow();
+            if snapshot.is_empty() {
+                "null".to_owned()
+            } else {
+                snapshot.clone()
+            }
+        }
+        Err(local_err) => {
+            if let Some(cluster) = state.team_cluster() {
+                let key = cluster_artifact_key(ExportKind::QueryResult, &export_id, status.generation);
+                if cluster.has_export_artifact(&key).await.map_err(AppError::internal)? {
+                    serde_json::json!({
+                        "exportId": export_id,
+                        "tableName": "Query Result",
+                        "rowsExported": 0,
+                        "totalRows": serde_json::Value::Null,
+                        "status": "Done",
+                        "errorMessage": serde_json::Value::Null,
+                        "generation": status.generation,
+                    })
+                    .to_string()
+                } else if cluster.has_active_handle(&format!("export:{export_id}")).await.unwrap_or(false) {
+                    "null".to_owned()
+                } else {
+                    return Err(local_err);
+                }
+            } else {
+                return Err(local_err);
+            }
+        }
+    };
+    Ok(([(header::CACHE_CONTROL, "no-store"), (header::CONTENT_TYPE, "application/json")], body).into_response())
+}
+
 pub async fn cancel_query_result_export(
     State(state): State<Arc<WebState>>,
     Json(req): Json<CancelExportRequest>,
@@ -158,7 +203,6 @@ pub async fn query_result_export_download(
 mod tests {
     use super::*;
     use axum::body::to_bytes;
-    use axum::http::header;
     use dbx_core::connection::AppState;
     use dbx_core::table_export::{ExportCompletion, ExportStatus, TableExportProgress};
 

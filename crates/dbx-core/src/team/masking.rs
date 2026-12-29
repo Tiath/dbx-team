@@ -2267,8 +2267,9 @@ impl ResolvedRowMasker {
             self.mask_row_in_place(row);
         }
 
-        // Prevent inline editing / primary-key locator leakage
+        // Prevent inline editing / primary-key locator / raw BLOB hex leakage
         result.raw_key_cells.clear();
+        result.raw_blob_cells = None;
 
         // Strip deferred LOB cells for masked columns and collect their value_refs
         let mut stripped_refs = Vec::new();
@@ -3043,6 +3044,7 @@ mod tests {
                 column_index: 0,
                 value: serde_json::json!(1),
             }],
+            raw_blob_cells: None,
             affected_rows: 0,
             execution_time_ms: 1,
             server_execute_time_us: None,

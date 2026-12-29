@@ -39,7 +39,7 @@ impl ExportKind {
     }
 }
 
-fn cluster_artifact_key(kind: ExportKind, id: &str, generation: Uuid) -> String {
+pub(crate) fn cluster_artifact_key(kind: ExportKind, id: &str, generation: Uuid) -> String {
     format!("{}:{id}:{generation}", kind.as_str())
 }
 

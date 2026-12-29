@@ -116,6 +116,8 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
                 | "ai/config"
                 | "ai/configs"
                 | "ai/provider-configs"
+                | "ai/web-search-config"
+                | "ai/web-search-status"
                 | "ai/chat-selection"
                 | "prompt-templates"
                 | "prompt-templates/global-instructions"
@@ -272,6 +274,7 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
         || path.starts_with("mq/")
         || path.starts_with("vector/")
         || path.starts_with("pl-debug/")
+        || path.starts_with("pl-routine/")
         || path.starts_with("docs/")
     {
         return Some(RouteCapability::DatabaseMember);
@@ -308,6 +311,7 @@ pub fn classify_route_data_policy(method: &Method, suffix: &str) -> Option<Route
         || path.starts_with("data-compare/")
         || path.starts_with("transfer/")
         || path.starts_with("pl-debug/")
+        || path.starts_with("pl-routine/")
     {
         return Some(RouteDataPolicy::RequiresFullClearanceWhenSensitive);
     }

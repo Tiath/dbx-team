@@ -615,6 +615,24 @@ impl TeamClusterCoordinator {
         });
     }
 
+    pub async fn has_active_handle(&self, handle_key: &str) -> Result<bool, String> {
+        let key = handle_key.to_string();
+        let now = now_unix_secs();
+        self.pg
+            .run_async(move |pool| async move {
+                let client = pool.get().await.map_err(|e| e.to_string())?;
+                let row = client
+                    .query_opt(
+                        "SELECT 1 FROM team_cluster_handles WHERE handle_key = $1 AND expires_at_secs > $2",
+                        &[&key, &now],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(row.is_some())
+            })
+            .await
+    }
+
     // --- Distributed Pre-Login Captcha & Rate Limit ---
 
     pub async fn store_captcha(&self, captcha_id: &str, code: &str, ttl: Duration) -> Result<(), String> {
@@ -782,6 +800,28 @@ impl TeamClusterCoordinator {
             })
             .await?;
         Ok(true)
+    }
+
+    /// Check whether an export artifact is already published and ready in PG + S3/MinIO across Pods.
+    pub async fn has_export_artifact(&self, export_id: &str) -> Result<bool, String> {
+        if self.object_store.is_none() {
+            return Ok(false);
+        }
+        let eid = export_id.to_string();
+        let now = now_unix_ms();
+        self.pg
+            .run_async(move |pool| async move {
+                let client = pool.get().await.map_err(|e| e.to_string())?;
+                let row = client
+                    .query_opt(
+                        "SELECT 1 FROM team_cluster_export_artifacts WHERE export_id = $1 AND expires_at_ms > $2",
+                        &[&eid, &now],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(row.is_some())
+            })
+            .await
     }
 
     /// Consume an export artifact from PG + S3/MinIO across Pods, returning `(download_filename, format, bytes)`.

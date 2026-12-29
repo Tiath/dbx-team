@@ -233,7 +233,7 @@ jobs:
           set -euo pipefail
           # vue-tsc/oxlint/oxfmt/vite build are already enforced by team-build.yml. Skip the release typecheck
           # gate when the frontend inputs are byte-identical to an ancestor commit that passed team-build.yml.
-          frontend_paths=(apps packages patches plugins scripts package.json pnpm-lock.yaml pnpm-workspace.yaml crates/dbx-core/assets/database-drivers.manifest.json)
+          frontend_paths=(apps packages patches plugins scripts package.json pnpm-lock.yaml pnpm-workspace.yaml crates/dbx-core/assets/database-drivers.manifest.json crates/dbx-sql-core/assets/jdbc-dialect-rules.json crates/dbx-ai-provider/assets/ai-api-key-policy.json)
           verified="false"
           shas="$(gh api "repos/${{ github.repository }}/actions/workflows/team-build.yml/runs?status=success&per_page=30" --jq '.workflow_runs[].head_sha' 2>/dev/null || true)"
           for sha in $shas; do

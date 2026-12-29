@@ -1916,6 +1916,7 @@ async fn dynamic_masking_jit_clearance_ai_mcp_ceiling_laundering_export_and_audi
             .expect("plan sql");
         let mut qr = dbx_types::types::QueryResult {
             raw_key_cells: Vec::new(),
+            raw_blob_cells: None,
             columns: vec!["user_code".into(), "phone".into(), "id_card".into()],
             column_types: Vec::new(),
             deferred_large_value_cells: Vec::new(),

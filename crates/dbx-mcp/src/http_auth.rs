@@ -26,9 +26,13 @@ pub struct HttpAuth {
     config: Arc<RwLock<HttpAuthConfig>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AuthenticatedGeneration(pub u64);
+
 #[derive(Clone)]
 struct HttpAuthConfig {
     token: Option<Arc<[u8]>>,
+    token_generation: u64,
     team_enabled: bool,
     token_resolver: Option<HttpTokenResolver>,
     allowed_hosts: Vec<HostRule>,
@@ -59,6 +63,7 @@ impl HttpAuth {
     ) -> Result<Self, String> {
         let config = HttpAuthConfig {
             token: validate_token(token)?.map(|token| Arc::from(token.into_bytes())),
+            token_generation: 0,
             team_enabled: false,
             token_resolver: None,
             allowed_hosts: normalize_hosts(allowed_hosts)?,
@@ -77,6 +82,7 @@ impl HttpAuth {
     ) -> Result<Self, String> {
         let config = HttpAuthConfig {
             token: None,
+            token_generation: 0,
             team_enabled: enabled,
             token_resolver: Some(token_resolver),
             allowed_hosts: normalize_hosts(allowed_hosts)?,
@@ -95,19 +101,24 @@ impl HttpAuth {
         allowed_hosts: impl IntoIterator<Item = String>,
         allowed_origins: impl IntoIterator<Item = String>,
     ) -> Result<(), String> {
-        let next = HttpAuthConfig {
-            token: validate_token(token)?.map(|token| Arc::from(token.into_bytes())),
+        let next_token = validate_token(token)?.map(|token| Arc::from(token.into_bytes()));
+        let allowed_hosts = normalize_hosts(allowed_hosts)?;
+        let allowed_origins = normalize_origins(allowed_origins)?;
+        let mut guard = self.config.write().unwrap_or_else(|error| error.into_inner());
+        let token_generation = if guard.token != next_token || guard.token_resolver.is_some() {
+            guard.token_generation.wrapping_add(1)
+        } else {
+            guard.token_generation
+        };
+        *guard = HttpAuthConfig {
+            token: next_token,
+            token_generation,
             team_enabled: false,
             token_resolver: None,
-            allowed_hosts: normalize_hosts(allowed_hosts)?,
-            allowed_origins: normalize_origins(allowed_origins)?,
-            allow_loopback_origins: self
-                .config
-                .read()
-                .unwrap_or_else(|error| error.into_inner())
-                .allow_loopback_origins,
+            allowed_hosts,
+            allowed_origins,
+            allow_loopback_origins: guard.allow_loopback_origins,
         };
-        *self.config.write().unwrap_or_else(|error| error.into_inner()) = next;
         Ok(())
     }
 
@@ -118,20 +129,40 @@ impl HttpAuth {
         allowed_origins: impl IntoIterator<Item = String>,
         token_resolver: Option<HttpTokenResolver>,
     ) -> Result<(), String> {
-        let (allow_loopback_origins, existing_resolver) = {
-            let current = self.config.read().unwrap_or_else(|error| error.into_inner());
-            (current.allow_loopback_origins, current.token_resolver.clone())
+        let allowed_hosts = normalize_hosts(allowed_hosts)?;
+        let allowed_origins = normalize_origins(allowed_origins)?;
+        let mut guard = self.config.write().unwrap_or_else(|error| error.into_inner());
+        let token_generation = if !enabled || guard.team_enabled != enabled || token_resolver.is_some() {
+            guard.token_generation.wrapping_add(1)
+        } else {
+            guard.token_generation
         };
-        let next = HttpAuthConfig {
+        let allow_loopback_origins = guard.allow_loopback_origins;
+        let next_resolver = token_resolver.or_else(|| guard.token_resolver.clone());
+        *guard = HttpAuthConfig {
             token: None,
+            token_generation,
             team_enabled: enabled,
-            token_resolver: token_resolver.or(existing_resolver),
-            allowed_hosts: normalize_hosts(allowed_hosts)?,
-            allowed_origins: normalize_origins(allowed_origins)?,
+            token_resolver: next_resolver,
+            allowed_hosts,
+            allowed_origins,
             allow_loopback_origins,
         };
-        *self.config.write().unwrap_or_else(|error| error.into_inner()) = next;
         Ok(())
+    }
+
+    /// Monotonic counter incremented whenever the HTTP bearer token changes.
+    /// Stateful MCP query cursors record this generation so rotating or
+    /// revoking the token invalidates previously issued cursors immediately.
+    pub fn token_generation(&self) -> u64 {
+        self.config.read().unwrap_or_else(|error| error.into_inner()).token_generation
+    }
+
+    // 持有读锁直到游标写入或轮换完成，避免校验代次后令牌再次变化。
+    pub(crate) fn guard_generation(&self, generation: Option<u64>) -> Option<impl Drop + '_> {
+        let config = self.config.read().unwrap_or_else(|error| error.into_inner());
+        let active = if config.token_resolver.is_some() { config.team_enabled } else { config.token.is_some() };
+        (active && generation == Some(config.token_generation)).then_some(config)
     }
 
     pub fn set_allowed_hosts(&self, allowed_hosts: impl IntoIterator<Item = String>) -> Result<(), String> {
@@ -206,8 +237,8 @@ fn host_is_allowed(config: &HttpAuthConfig, uri: &Uri, headers: &axum::http::Hea
 pub async fn authorize_request(State(auth): State<HttpAuth>, mut request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    let resolved_principal = {
-        let (resolver_call, static_matched) = {
+    let (resolved_principal, token_generation) = {
+        let (resolver_call, static_matched, token_generation) = {
             let config = auth.config.read().unwrap_or_else(|error| error.into_inner());
             let is_enabled = if config.token_resolver.is_some() { config.team_enabled } else { config.token.is_some() };
             if !is_enabled {
@@ -239,13 +270,13 @@ pub async fn authorize_request(State(auth): State<HttpAuth>, mut request: Reques
                 return unauthorized();
             };
             if let Some(resolver) = config.token_resolver.clone() {
-                (Some((resolver, token.to_string())), false)
+                (Some((resolver, token.to_string())), false, config.token_generation)
             } else {
-                (None, token_matches(&config, token))
+                (None, token_matches(&config, token), config.token_generation)
             }
         };
 
-        if let Some((resolver, token)) = resolver_call {
+        let principal = if let Some((resolver, token)) = resolver_call {
             match resolver(&token, request.headers()) {
                 Ok(Some(principal)) => Some(principal),
                 Ok(None) => {
@@ -267,8 +298,10 @@ pub async fn authorize_request(State(auth): State<HttpAuth>, mut request: Reques
                 return unauthorized();
             }
             None
-        }
+        };
+        (principal, token_generation)
     };
+    request.extensions_mut().insert(AuthenticatedGeneration(token_generation));
 
     let response = if let Some(principal) = resolved_principal {
         let username = principal.username.clone();

@@ -212,7 +212,7 @@ jobs:
                       ;;
                   esac
                   case "$f" in
-                    apps/desktop/*|packages/*|patches/*|plugins/*|scripts/*|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|.oxfmtrc.json)
+                    apps/desktop/*|packages/*|patches/*|plugins/*|scripts/*|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|.oxfmtrc.json|crates/dbx-core/assets/database-drivers.manifest.json|crates/dbx-sql-core/assets/jdbc-dialect-rules.json|crates/dbx-ai-provider/assets/ai-api-key-policy.json)
                       build_frontend="true"
                       ;;
                   esac
