@@ -1112,6 +1112,15 @@ pub async fn team_begin_sql_batch(
 }
 
 pub async fn team_check_sql_permission_only(state: &AppState, pool_or_conn_id: &str, sql: &str) -> Result<(), String> {
+    check_sql_permission_for_database(state, pool_or_conn_id, None, sql).await
+}
+
+pub(crate) async fn check_sql_permission_for_database(
+    state: &AppState,
+    pool_or_conn_id: &str,
+    database: Option<&str>,
+    sql: &str,
+) -> Result<(), String> {
     let Some(team) = state.team_runtime() else {
         return Ok(());
     };
@@ -1124,15 +1133,31 @@ pub async fn team_check_sql_permission_only(state: &AppState, pool_or_conn_id: &
     let db_type = cfg.as_ref().map(|c| c.db_type).unwrap_or(DatabaseType::Mysql);
     let classified = classify_sql(sql, db_type);
     team.check_mcp_principal_operation(&principal, classified.perm)?;
-    let db_from_pool =
-        pool_or_conn_id.split_once(':').map(|(_, rest)| rest.split(':').next().unwrap_or("")).unwrap_or("");
+    // JDBC and MySQL can share a tab pool across databases. Its second segment
+    // is then "session". Prefer the statement context for both IAM and masking.
+    let suffix = pool_or_conn_id.split_once(':').map_or("", |(_, suffix)| suffix);
+    let session_only = suffix.starts_with("session:") && !suffix.starts_with("session:session:");
+    let database = database.filter(|db| !db.trim().is_empty()).unwrap_or_else(|| {
+        if session_only {
+            ""
+        } else {
+            suffix.split(':').next().unwrap_or("")
+        }
+    });
     if principal.role != TeamRole::Admin {
         let access = team.iam.effective_access(&principal.user_id, principal.role, base_id)?;
-        validate_sql_access(&principal, &access, cfg.as_ref(), db_from_pool, sql, classified)?;
+        // An unknown session database must not inherit the union of per-database grants.
+        if session_only
+            && database.is_empty()
+            && (!access.all_databases || !access.all_databases_perms.allows(classified.perm))
+        {
+            return Err("Permission denied: select an authorized database before executing SQL".to_string());
+        }
+        validate_sql_access(&principal, &access, cfg.as_ref(), database, sql, classified)?;
     }
     let engine = team.masking_engine_for(&principal);
     if engine.is_active_for_connection(base_id) {
-        engine.analyze_and_plan_sql(base_id, db_from_pool, None, db_type, sql, classified, "user", |db| {
+        engine.analyze_and_plan_sql(base_id, database, None, db_type, sql, classified, "user", |db| {
             let db_opt = if db.trim().is_empty() { None } else { Some(db.trim()) };
             team.effective_clearance_for(&principal, base_id, db_opt).unwrap_or(SensitivityLevel::L1)
         })?;

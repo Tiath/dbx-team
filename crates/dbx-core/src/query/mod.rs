@@ -1034,22 +1034,7 @@ fn error_from_query_result(result: &db::QueryResult) -> Option<crate::backend_er
 /// Uses config_for_pool_key to correctly resolve configs when pool_key includes
 /// a database suffix (e.g., "prod:app" → config stored under "prod").
 pub async fn check_read_only_for_connection(state: &AppState, pool_key: &str, sql: &str) -> Result<(), String> {
-    crate::team::team_check_sql_permission_only(state, pool_key, sql).await?;
-    if mysql_data_charset_policy::enabled_for_connection(state, pool_key).await? {
-        return mysql_data_charset_policy::check_sql(sql, pool_key);
-    }
-    let connection = {
-        let configs = state.configs.read().await;
-        crate::connection::config_for_pool_key(pool_key, &configs)
-            .filter(|config| config.read_only)
-            .map(|config| (config.id.clone(), config.name.clone(), config.db_type))
-    };
-    if let Some((connection_id, name, database_type)) = connection {
-        if !state.write_unlock_windows.is_active(&connection_id).await {
-            crate::query_execution_sql::check_read_only(sql, &name, database_type)?;
-        }
-    }
-    Ok(())
+    check_read_only_for_database(state, pool_key, None, &[sql]).await
 }
 
 /// Check read-only protection for a connection across multiple SQL statements.
@@ -1058,8 +1043,17 @@ pub async fn check_read_only_for_connection_multi(
     pool_key: &str,
     statements: &[impl AsRef<str>],
 ) -> Result<(), String> {
+    check_read_only_for_database(state, pool_key, None, statements).await
+}
+
+pub(crate) async fn check_read_only_for_database(
+    state: &AppState,
+    pool_key: &str,
+    database: Option<&str>,
+    statements: &[impl AsRef<str>],
+) -> Result<(), String> {
     for sql in statements {
-        crate::team::team_check_sql_permission_only(state, pool_key, sql.as_ref()).await?;
+        crate::team::runtime::check_sql_permission_for_database(state, pool_key, database, sql.as_ref()).await?;
     }
     if mysql_data_charset_policy::enabled_for_connection(state, pool_key).await? {
         for sql in statements {
@@ -2371,7 +2365,7 @@ async fn do_execute_typed(
     // Re-check at statement start so a write that becomes ready after the
     // temporary unlock window expires is still blocked, even if an earlier
     // statement in the same batch is still running.
-    check_read_only_for_connection(state, pool_key, sql).await?;
+    check_read_only_for_database(state, pool_key, database, &[sql]).await?;
     let operation_budget = operation_budget_for_pool_key(state, pool_key, query_timeout).await;
     let mysql_catalog_dialect = connection_mysql_catalog_dialect_for_pool_key(state, pool_key).await;
     let pool = state.pool_handle(pool_key).await.ok_or("Connection not found")?;
@@ -5041,7 +5035,7 @@ async fn execute_multi_core_with_options_for_client_and_progress_typed_inner(
             Ok(team_tickets) => {
                 // Read-only check for MySQL batch path
                 let mut batch_outcome: Result<Vec<ExecuteMultiResult>, QueryExecutionError> =
-                    match check_read_only_for_connection_multi(state, &pool_key, &statements).await {
+                    match check_read_only_for_database(state, &pool_key, Some(database), &statements).await {
                         Err(error) => Err(error.into()),
                         Ok(()) => {
                             let mysql_dialect = connection_mysql_query_dialect(state, connection_id).await;
@@ -6667,7 +6661,7 @@ pub async fn execute_blob_bound_statements(
         state.get_or_create_pool(connection_id, Some(database)).await?
     };
     let sql = bound.iter().map(|statement| statement.sql.clone()).collect::<Vec<_>>();
-    check_read_only_for_connection_multi(state, &pool_key, &sql).await?;
+    check_read_only_for_database(state, &pool_key, Some(database), &sql).await?;
     let pool = state.pool_handle(&pool_key).await;
     let Some(PoolKind::Agent(source_client)) = pool.as_ref() else {
         return Err("Bound BLOB saves require an updated JDBC Agent.".into());
@@ -6725,7 +6719,7 @@ async fn execute_statements_inner(
     };
     if let Some(client) = agent_client {
         let source_client = client.clone();
-        check_read_only_for_connection_multi(state, &pool_key, statements).await?;
+        check_read_only_for_database(state, &pool_key, Some(database), statements).await?;
         let db_type = connection_database_type_for_pool_key(state, &pool_key).await;
         let execution_schema = schema_for_execution_context(db_type, schema);
         let rewritten_statements;
@@ -7246,7 +7240,7 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
         let db_type = connection_database_type(state, connection_id).await;
 
         // Read-only check: intercept all transaction paths before dispatching
-        check_read_only_for_connection_multi(state, pool_key, statements).await?;
+        check_read_only_for_database(state, pool_key, Some(database), statements).await?;
 
         let start = std::time::Instant::now();
         let mysql_catalog_dialect = connection_mysql_catalog_dialect(state, connection_id).await;
@@ -8661,10 +8655,10 @@ async fn execute_in_manual_transaction_with_options_inner(
     // Resolve statements and validate before taking the per-session connection
     // lock. The session stays visible in the map so close/disconnect cleanup can
     // remove it and roll back once the current DB operation releases the lock.
-    let (pool_key, connection_id, mysql_data_charset) = {
+    let (pool_key, connection_id, mysql_data_charset, pinned_database) = {
         let sessions = state.transaction_sessions.read().await;
         let session = sessions.get(txn_session_id).ok_or(MANUAL_TRANSACTION_SESSION_NOT_FOUND_ERROR)?;
-        (session.pool_key.clone(), session.connection_id.clone(), session.mysql_data_charset)
+        (session.pool_key.clone(), session.connection_id.clone(), session.mysql_data_charset, session.database.clone())
     };
 
     let db_type = connection_database_type(state, &connection_id).await;
@@ -8736,11 +8730,12 @@ async fn execute_in_manual_transaction_with_options_inner(
 
     // Read-only check while the session is still in the map. If this fails the
     // session remains intact.
-    check_read_only_for_connection_multi(state, &pool_key, &statements).await?;
+    check_read_only_for_database(state, &pool_key, Some(&pinned_database), &statements).await?;
     if let Some(bound) = options.bound_statements.as_ref() {
-        check_read_only_for_connection_multi(
+        check_read_only_for_database(
             state,
             &pool_key,
+            Some(&pinned_database),
             &bound.iter().map(|statement| statement.sql.clone()).collect::<Vec<_>>(),
         )
         .await?;
@@ -9019,11 +9014,12 @@ pub(crate) async fn stream_rows_in_manual_transaction_with_cancel<F>(
 where
     F: FnMut(Vec<Vec<serde_json::Value>>) -> Result<(), String> + Send,
 {
-    let pool_key = {
+    let (pool_key, database) = {
         let sessions = state.transaction_sessions.read().await;
-        sessions.get(txn_session_id).ok_or(MANUAL_TRANSACTION_SESSION_NOT_FOUND_ERROR)?.pool_key.clone()
+        let session = sessions.get(txn_session_id).ok_or(MANUAL_TRANSACTION_SESSION_NOT_FOUND_ERROR)?;
+        (session.pool_key.clone(), session.database.clone())
     };
-    check_read_only_for_connection(state, &pool_key, sql).await?;
+    check_read_only_for_database(state, &pool_key, Some(&database), &[sql]).await?;
     let expired_connection = {
         let mut sessions = state.transaction_sessions.write().await;
         let Some(session) = sessions.get_mut(txn_session_id) else {

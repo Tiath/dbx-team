@@ -180,6 +180,21 @@ async fn iam_group_grants_db_scope_and_fail_closed_audit_gateway_work_end_to_end
     let sr_cfg = sample_starrocks_config();
 
     with_principal(alice_principal.clone(), async {
+        // The same tab pool can be used for different databases (#15).
+        let storage = crate::persistence::test_storage::open(&dir.path().join("dbx.db")).await.unwrap();
+        let state = crate::connection::AppState::new(storage);
+        state.set_team_runtime(runtime.clone());
+        let key = "sr-prod:session:tab1";
+        use crate::query::check_read_only_for_database;
+        check_read_only_for_database(&state, key, Some("analytics"), &["SELECT 1", "SELECT 2"]).await.unwrap();
+        assert!(check_read_only_for_database(&state, key, None, &["SELECT 1"]).await.is_err());
+        let denied = check_read_only_for_database(&state, key, Some("private"), &["SELECT 1"]).await.unwrap_err();
+        assert!(denied.contains("database 'private'"), "{denied}");
+        let denied = check_read_only_for_database(&state, key, Some("analytics"), &["SELECT 1", "DELETE FROM events"])
+            .await
+            .unwrap_err();
+        assert!(denied.contains("permission is required"), "{denied}");
+
         // 1. Authorized SELECT on `analytics` succeeds and writes to audit.db
         let ticket = runtime
             .authorize_and_begin_sql(
