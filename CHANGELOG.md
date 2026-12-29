@@ -3,6 +3,13 @@
 All notable changes to **DBX Team Edition** (`Tiath/dbx-team`) are documented in this file.
 Versioning follows `v<upstream-baseline>-team.<revision>`, tracking the upstream [t8y2/dbx](https://github.com/t8y2/dbx) driver baseline alongside Team Edition multi-tenant releases.
 
+## [v0.6.86-team.1] - 2026-12-30
+
+- **MCP 有界查询游标租户级隔离与 SQL Server 绑定事务脱敏审计（MCP Cursor Tenant Isolation & SQL Server Transaction Audit/Masking）**：将上游新增的 MCP 查询快照有界游标分页及令牌代次失效机制与 Team 每用户 `dbx_mcp_*` 令牌深度整合，按 `user_id + token_session` 严格隔离内存查询游标（防止跨用户消费或枚举，并在个人令牌轮换/吊销后立即失效）；为新增的 MCP SQL Server 绑定事务会话接入统一执行审计网关、动态数据脱敏（强制遵循 AI/MCP L1 脱敏策略）与数据库报错信息脱敏。
+- **PL/SQL 例程执行统一审计、敏感库明文分级门控与新增路由管控（PL/SQL Routine Audit, Clearance Gate & Route Security）**：为新增的 `/api/pl-routine/*` 存储过程/函数例程调用链路接入 Team 会话身份继承、库级权限校验、Fail-Closed 统一执行审计以及敏感库明文许可分级门控（`RequiresFullClearanceWhenSensitive`）；为 AI 联网搜索配置接口实施管理员写锁定与非管理员 API Key 自动脱敏回显。
+- **L2 多副本集群异步查询结果导出状态轮询与原生只读门控整合（Cross-Pod Query Export Status & Native Read-Only Unlock Guard）**：打通解耦后的 `/api/export/query-result/status/{exportId}` 在 L2 Kubernetes 多副本集群（PostgreSQL + S3/MinIO）下的跨 Pod 归属校验与完成态发现；将 DuckDB 原生只读连接禁用保护与 Team 管理员专属临时写解锁门控合并，并在动态数据脱敏生效时同步清理新增的 `raw_blob_cells` 原始二进制元数据以防侧信道泄露。
+- **上游驱动与工作台基线升级至 `v0.6.86`（Upstream `v0.6.86` Baseline Sync, 243 Commits）**：通过无历史三方合并平滑同步上游 `t8y2/dbx` 243 项改进，涵盖 AI 联网搜索工具、MySQL 开表与元数据连接复用及手动事务取消对账、Oracle/达梦表分区展示与统计信息兜底、SQLite BLOB 行标识保留、PostgreSQL 标识符引号偏好与生成列导出修复、IoTDB 按库与设备导出、Kyuubi/Trino catalog 与 schema 分离、StarRocks 外部目录补全、Redis 只读表格键值预览、SQL 命名区域执行及数据导入写入 SQL 预览等。
+
 ## [v0.6.85-team.2] - 2026-12-29
 
 - **库级查询授权（#15）** 修复 JDBC 和 MySQL 会话将 `session` 误当作数据库名的问题。查询按所选库校验，手动事务按绑定库校验。仅获指定库权限的成员无需扩大授权范围。
