@@ -8320,6 +8320,7 @@ export default withEnglishFallback({
     aiReviewRequired: "프로덕션 SQL이 편집기에 추가되었습니다. 확인하려면 검토 후 수동으로 실행하세요.",
   },
   readOnlyUnlock: {
+    adminOnly: "관리자만 일시적으로 쓰기 잠금을 해제할 수 있습니다.",
     confirmTitle: "쓰기 잠금 해제",
     confirmMessage: "이 연결은 읽기 전용입니다. 짧은 시간 동안 잠금을 해제하지 않으면 쓰기가 계속 차단됩니다. 저장된 읽기 전용 설정은 꺼지지 않습니다.",
     confirmDetails: "연결: {connection}\n출처: {source}\n선택한 시간 동안 쓰기가 허용된 뒤 자동으로 읽기 전용으로 돌아갑니다.",

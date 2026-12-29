@@ -13471,6 +13471,7 @@ export default withEnglishFallback({
     sourceMultiDbSql: "Esecuzione SQL multi-DB",
   },
   readOnlyUnlock: {
+    adminOnly: "Solo gli amministratori possono abilitare temporaneamente la scrittura.",
     confirmTitle: "Sblocca scritture",
     confirmMessage: "Questa connessione è in sola lettura. Le scritture restano bloccate a meno che non le sblocchi per un breve intervallo. L'impostazione di sola lettura salvata non verrà disattivata.",
     confirmDetails: "Connessione: {connection}\nOrigine: {source}\nLe scritture saranno consentite per la durata selezionata, poi la sola lettura riprenderà automaticamente.",

@@ -9589,6 +9589,7 @@ export default {
     aiReviewRequired: "Production SQL was added to the editor. Review it and run it manually to confirm.",
   },
   readOnlyUnlock: {
+    adminOnly: "Only administrators can temporarily unlock writes.",
     confirmTitle: "Unlock writes",
     confirmMessage: "This connection is read-only. Writes stay blocked unless you unlock them for a short window. The saved read-only setting will not be turned off.",
     confirmDetails: "Connection: {connection}\nSource: {source}\nWrites will be allowed for the selected duration, then read-only resumes automatically.",

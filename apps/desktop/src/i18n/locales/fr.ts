@@ -8775,6 +8775,7 @@ export default withEnglishFallback({
     aiReviewRequired: "Du SQL de production a été ajouté à l'éditeur. Relisez-le et exécutez-le manuellement pour confirmer.",
   },
   readOnlyUnlock: {
+    adminOnly: "Seuls les administrateurs peuvent autoriser temporairement les écritures.",
     confirmTitle: "Déverrouiller l'écriture",
     confirmMessage: "Cette connexion est en lecture seule. Les écritures restent bloquées sauf si vous les déverrouillez pour une courte durée. Le paramètre de lecture seule enregistré ne sera pas désactivé.",
     confirmDetails: "Connexion : {connection}\nSource : {source}\nLes écritures seront autorisées pendant la durée sélectionnée, puis la lecture seule reprendra automatiquement.",

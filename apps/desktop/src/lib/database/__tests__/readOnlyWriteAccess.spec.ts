@@ -4,7 +4,8 @@ import { useReadOnlyUnlockStore } from "@/stores/readOnlyUnlockStore";
 import { connectionIsEffectivelyReadOnly, ensureReadOnlyWriteAccess, formatWriteUnlockRemaining, sqlLooksLikeMutation } from "../readOnlyWriteAccess";
 import zhCN from "@/i18n/locales/zh-CN";
 
-const { toast } = vi.hoisted(() => ({ toast: vi.fn() }));
+const { toast, settings } = vi.hoisted(() => ({ toast: vi.fn(), settings: { isTeamMode: false, canManageServerAdmin: true } }));
+vi.mock("@/stores/settingsStore", () => ({ useSettingsStore: () => settings }));
 vi.mock("@/composables/useToast", () => ({ useToast: () => ({ toast }) }));
 vi.mock("@/i18n", () => ({ default: { global: { t: (key: string) => (key === "connection.mysqlDataCharsetWriteBlocked" ? zhCN.connection.mysqlDataCharsetWriteBlocked : key) } } }));
 
@@ -28,12 +29,39 @@ async function waitForPending(connectionId: string) {
 
 describe("read-only write unlock", () => {
   beforeEach(() => {
+    settings.isTeamMode = false;
+    settings.canManageServerAdmin = true;
     setActivePinia(createPinia());
     unlockConnectionWrites.mockReset().mockResolvedValue(60_000);
     lockConnectionWrites.mockReset().mockResolvedValue(undefined);
     connectionWriteUnlockState.mockReset().mockResolvedValue(0);
     vi.useRealTimers();
     toast.mockClear();
+  });
+
+  it("blocks Team members before requesting an unlock or displaying a dialog", async () => {
+    settings.isTeamMode = true;
+    settings.canManageServerAdmin = false;
+    const connection = { id: "prod", read_only: true };
+    expect(await ensureReadOnlyWriteAccess({ connection, sql: "SELECT 1" })).toBe(true);
+    expect(await ensureReadOnlyWriteAccess({ connection, treatAsMutation: true })).toBe(false);
+    expect(useReadOnlyUnlockStore().pending).toBeUndefined();
+    expect(connectionWriteUnlockState).not.toHaveBeenCalled();
+    expect(unlockConnectionWrites).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith("readOnlyUnlock.adminOnly", 5000);
+  });
+
+  it("shows errors to Team administrators and keeps the dialog open for retry", async () => {
+    settings.isTeamMode = true;
+    unlockConnectionWrites.mockRejectedValueOnce(new Error("Permission denied"));
+    const store = useReadOnlyUnlockStore();
+    const result = store.requestUnlock({ connectionId: "prod" });
+    await waitForPending("prod");
+    await store.confirm(60);
+    expect(toast).toHaveBeenCalledWith("Permission denied", 5000);
+    expect(store.pending?.connectionId).toBe("prod");
+    await store.confirm(60);
+    expect(await result).toBe(true);
   });
 
   it("formats remaining time as m:ss", () => {

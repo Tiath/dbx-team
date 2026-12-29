@@ -7576,6 +7576,7 @@ export default withEnglishFallback({
     aiReviewRequired: "SQL produksi telah ditambahkan ke editor. Tinjau dan jalankan secara manual untuk mengonfirmasi.",
   },
   readOnlyUnlock: {
+    adminOnly: "Hanya administrator yang dapat membuka kunci penulisan sementara.",
     confirmTitle: "Buka kunci penulisan",
     confirmMessage: "Koneksi ini hanya baca. Penulisan tetap diblokir kecuali Anda membuka kuncinya untuk jangka waktu singkat. Pengaturan hanya-baca yang tersimpan tidak akan dinonaktifkan.",
     confirmDetails: "Koneksi: {connection}\nSumber: {source}\nPenulisan akan diizinkan selama durasi yang dipilih, lalu mode hanya-baca akan dilanjutkan secara otomatis.",

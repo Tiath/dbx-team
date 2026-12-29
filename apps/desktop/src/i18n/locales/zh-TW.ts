@@ -13455,6 +13455,7 @@ export default withEnglishFallback({
     explanation: "生產保護：對生產資料庫的寫入、DDL、匯入匯出等變更操作，執行前要求再次確認；一般查詢不受影響。它不會把連線設為唯讀。",
   },
   readOnlyUnlock: {
+    adminOnly: "僅管理員可以暫時解除寫入鎖定。",
     confirmTitle: "暫時解鎖寫入",
     confirmMessage: "目前連線處於唯讀模式。寫入會被阻擋，除非你確認解鎖一小段時間。已儲存的唯讀設定不會被關閉。",
     confirmDetails: "連線：{connection}\n入口：{source}\n寫入僅在所選時長內允許，到期後自動恢復唯讀。",

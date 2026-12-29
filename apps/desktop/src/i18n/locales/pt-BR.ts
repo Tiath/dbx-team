@@ -13874,6 +13874,7 @@ export default withEnglishFallback({
     sourceMultiDbSql: "Execução de SQL em múltiplos bancos de dados",
   },
   readOnlyUnlock: {
+    adminOnly: "Somente administradores podem liberar a escrita temporariamente.",
     confirmTitle: "Desbloquear gravações",
     confirmMessage: "Esta conexão é somente leitura. As gravações continuam bloqueadas a menos que você as desbloqueie por um curto intervalo. A configuração de somente leitura salva não será desativada.",
     confirmDetails: "Conexão: {connection}\nOrigem: {source}\nAs gravações serão permitidas pela duração selecionada e, em seguida, o modo somente leitura será retomado automaticamente.",

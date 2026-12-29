@@ -7597,6 +7597,7 @@ export default withEnglishFallback({
     aiReviewRequired: "Kod SQL dla bazy produkcyjnej został dodany do edytora. Przejrzyj go i uruchom ręcznie, aby potwierdzić.",
   },
   readOnlyUnlock: {
+    adminOnly: "Tylko administratorzy mogą tymczasowo odblokować zapis.",
     confirmTitle: "Odblokuj zapis",
     confirmMessage: "To połączenie jest w trybie tylko do odczytu. Operacje zapisu pozostają zablokowane, chyba że odblokujesz je na krótki czas. Zapisane ustawienie trybu tylko do odczytu nie zostanie wyłączone.",
     confirmDetails: "Połączenie: {connection}\nŹródło: {source}\nZapisy będą dozwolone przez wybrany czas, po czym tryb tylko do odczytu zostanie wznowiony automatycznie.",

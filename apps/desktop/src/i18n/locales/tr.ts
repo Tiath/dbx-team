@@ -6802,6 +6802,7 @@ export default withEnglishFallback({
     aiReviewRequired: "Üretim SQL'i düzenleyiciye eklendi. İnceleyip onaylamak için elle çalıştırın.",
   },
   readOnlyUnlock: {
+    adminOnly: "Yalnızca yöneticiler yazma kilidini geçici olarak açabilir.",
     confirmTitle: "Yazmaların kilidini aç",
     confirmMessage: "Bu bağlantı salt okunurdur. Kısa bir süreliğine kilidini açmadıkça yazmalar engelli kalır. Kaydedilmiş salt okunur ayarı kapatılmaz.",
     confirmDetails: "Bağlantı: {connection}\nKaynak: {source}\nYazmalara seçilen süre boyunca izin verilecek, ardından salt okunur mod otomatik olarak geri gelecek.",

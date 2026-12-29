@@ -13901,6 +13901,7 @@ export default withEnglishFallback({
     sourceMultiDbSql: "複数DB SQL実行",
   },
   readOnlyUnlock: {
+    adminOnly: "書き込みの一時的なロック解除は管理者のみ可能です。",
     confirmTitle: "書き込みのロックを解除",
     confirmMessage: "この接続は読み取り専用です。短い時間だけロックを解除しない限り、書き込みはブロックされたままです。保存済みの読み取り専用設定はオフになりません。",
     confirmDetails: "接続: {connection}\nソース: {source}\n選択した時間だけ書き込みが許可され、その後自動的に読み取り専用に戻ります。",

@@ -13958,6 +13958,7 @@ export default withEnglishFallback({
     sourceMultiDbSql: "Ejecución SQL multi-base de datos",
   },
   readOnlyUnlock: {
+    adminOnly: "Solo los administradores pueden habilitar temporalmente la escritura.",
     confirmTitle: "Desbloquear escrituras",
     confirmMessage: "Esta conexión es de solo lectura. Las escrituras siguen bloqueadas a menos que las desbloquee durante un breve intervalo. El ajuste de solo lectura guardado no se desactivará.",
     confirmDetails: "Conexión: {connection}\nOrigen: {source}\nLas escrituras se permitirán durante el tiempo seleccionado y luego se reanudará automáticamente el modo de solo lectura.",

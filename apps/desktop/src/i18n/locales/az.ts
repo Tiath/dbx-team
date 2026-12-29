@@ -6906,6 +6906,7 @@ export default withEnglishFallback({
     aiReviewRequired: "İstismar mühiti üçün SQL redaktora əlavə edildi. Onu nəzərdən keçirin və təsdiqləmək üçün əl ilə işlədin.",
   },
   readOnlyUnlock: {
+    adminOnly: "Yalnız administratorlar yazma kilidini müvəqqəti aça bilər.",
     confirmTitle: "Yazma kilidini aç",
     confirmMessage: "Bu əlaqə yalnız oxuma üçündür. Qısa müddətə kilidini açmadığınız halda yazma bloklanmış qalır. Yadda saxlanmış yalnız oxuma parametri söndürülməyəcək.",
     confirmDetails: "Əlaqə: {connection}\nMənbə: {source}\nSeçilmiş müddət ərzində yazmağa icazə veriləcək, sonra yalnız oxuma rejimi avtomatik bərpa olunacaq.",

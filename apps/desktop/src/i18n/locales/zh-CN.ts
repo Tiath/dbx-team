@@ -9548,6 +9548,7 @@ export default withEnglishFallback({
     aiReviewRequired: "生产 SQL 已放入编辑器。请先检查，再手动执行以确认。",
   },
   readOnlyUnlock: {
+    adminOnly: "仅管理员可以临时解锁写入。",
     confirmTitle: "临时解锁写入",
     confirmMessage: "当前连接处于只读模式。写入会被阻止，除非你确认解锁一小段时间。已保存的只读设置不会被关闭。",
     confirmDetails: "连接：{connection}\n入口：{source}\n写入仅在所选时长内允许，到期后自动恢复只读。",
