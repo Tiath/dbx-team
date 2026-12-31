@@ -2765,18 +2765,18 @@ async fn postgres_three_tier_schema_and_table_whitelist_rbac_enforces_search_pat
         "whole-DB query must NOT be implicitly granted"
     );
     assert!(access.allows_any_object_operation(Some("app"), OperationPerm::Query));
-    assert!(access.has_object_restrictions_for_perm("app", OperationPerm::Query));
+    assert!(access.has_object_restrictions_for_perm(Some("app"), OperationPerm::Query));
     assert!(access.allows_listed_schema("app", "bi"));
     assert!(access.allows_listed_schema("app", "sandbox"));
     assert!(access.allows_listed_schema("app", "public"));
     assert!(!access.allows_listed_schema("app", "pay"), "ungranted schema `pay` must be hidden from sidebar");
-    assert!(access.allows_listed_object("app", Some("bi"), "any_fact_table"));
-    assert!(access.allows_listed_object("app", Some("public"), "users"));
-    assert!(!access.allows_listed_object("app", Some("public"), "payroll"));
-    assert!(access.allows_listed_object("app", Some("sandbox"), "tmp_2026_12"));
-    assert!(!access.allows_listed_object("app", Some("sandbox"), "core_ledger"));
-    assert_eq!(access.clearance_for_object(Some("app"), Some("sandbox"), "tmp_2026_12"), SensitivityLevel::L2);
-    assert_eq!(access.clearance_for_object(Some("app"), Some("public"), "users"), SensitivityLevel::L1);
+    assert!(access.allows_listed_object("app", Some("bi"), "any_fact_table", true));
+    assert!(access.allows_listed_object("app", Some("public"), "users", true));
+    assert!(!access.allows_listed_object("app", Some("public"), "payroll", true));
+    assert!(access.allows_listed_object("app", Some("sandbox"), "tmp_2026_12", true));
+    assert!(!access.allows_listed_object("app", Some("sandbox"), "core_ledger", true));
+    assert_eq!(access.clearance_for_object(Some("app"), Some("sandbox"), "tmp_2026_12", true), SensitivityLevel::L2);
+    assert_eq!(access.clearance_for_object(Some("app"), Some("public"), "users", true), SensitivityLevel::L1);
 
     let alice_p = Arc::new(Principal {
         user_id: alice.id.clone(),
@@ -2803,12 +2803,19 @@ async fn postgres_three_tier_schema_and_table_whitelist_rbac_enforces_search_pat
 
     // Admin does not use strict single-schema search_path; restricted Alice DOES!
     with_principal(admin_p, async {
-        assert!(!super::runtime::team_postgres_strict_schema_context(&state, "pg-main", "app"));
+        assert_eq!(super::runtime::team_postgres_strict_schema_context(&state, "pg-main", "app", None), (None, false));
     })
     .await;
 
     with_principal(alice_p, async {
-        assert!(super::runtime::team_postgres_strict_schema_context(&state, "pg-main", "app"));
+        assert_eq!(
+            super::runtime::team_postgres_strict_schema_context(&state, "pg-main", "app", None),
+            (Some("public".to_string()), true)
+        );
+        assert_eq!(
+            super::runtime::team_postgres_strict_schema_context(&state, "pg-main", "app", Some("bi")),
+            (Some("bi".to_string()), true)
+        );
 
         let allow_sql = |active_schema: Option<&str>, sql: &str, origin: &str| {
             let ticket = runtime
@@ -2919,7 +2926,7 @@ async fn postgres_three_tier_schema_and_table_whitelist_rbac_enforces_search_pat
             .authorize_and_record_query_export(
                 "pg-main",
                 Some(&pg_cfg),
-                Some("app"),
+                "app",
                 Some("bi"),
                 "SELECT * FROM daily_revenue",
                 "CSV",
@@ -2930,7 +2937,7 @@ async fn postgres_three_tier_schema_and_table_whitelist_rbac_enforces_search_pat
             .authorize_and_record_query_export(
                 "pg-main",
                 Some(&pg_cfg),
-                Some("app"),
+                "app",
                 Some("bi"),
                 "SELECT * FROM daily_revenue JOIN public.users ON true",
                 "CSV",
