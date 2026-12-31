@@ -85,8 +85,8 @@ impl PgTeamIamStore {
                          subject_type TEXT NOT NULL,
                          subject_id TEXT NOT NULL,
                          db_scope_json TEXT NOT NULL,
-                         schema_scope_json TEXT NOT NULL DEFAULT '"*"',
-                         table_scope_json TEXT NOT NULL DEFAULT '"*"',
+                         schema_scope_json TEXT NOT NULL DEFAULT '\"*\"',
+                         table_scope_json TEXT NOT NULL DEFAULT '\"*\"',
                          can_query BIGINT NOT NULL DEFAULT 1,
                          can_dml BIGINT NOT NULL DEFAULT 0,
                          can_ddl BIGINT NOT NULL DEFAULT 0,
@@ -100,8 +100,8 @@ impl PgTeamIamStore {
                      );
                      ALTER TABLE team_connection_grants ADD COLUMN IF NOT EXISTS expires_at BIGINT;
                      ALTER TABLE team_connection_grants ADD COLUMN IF NOT EXISTS clearance_level BIGINT NOT NULL DEFAULT 1;
-                     ALTER TABLE team_connection_grants ADD COLUMN IF NOT EXISTS schema_scope_json TEXT NOT NULL DEFAULT '"*"';
-                     ALTER TABLE team_connection_grants ADD COLUMN IF NOT EXISTS table_scope_json TEXT NOT NULL DEFAULT '"*"';
+                     ALTER TABLE team_connection_grants ADD COLUMN IF NOT EXISTS schema_scope_json TEXT NOT NULL DEFAULT '\"*\"';
+                     ALTER TABLE team_connection_grants ADD COLUMN IF NOT EXISTS table_scope_json TEXT NOT NULL DEFAULT '\"*\"';
                      CREATE INDEX IF NOT EXISTS idx_team_grants_subject
                          ON team_connection_grants(subject_type, subject_id);
                      CREATE INDEX IF NOT EXISTS idx_team_grants_conn

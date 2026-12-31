@@ -1192,10 +1192,8 @@ impl TeamIamStore {
                      subject_type TEXT NOT NULL,
                      subject_id TEXT NOT NULL,
                      db_scope_json TEXT NOT NULL,
-                     schema_scope_json TEXT NOT NULL DEFAULT '"
-                    * "',
-                     table_scope_json TEXT NOT NULL DEFAULT '"
-                    * "',
+                     schema_scope_json TEXT NOT NULL DEFAULT '\"*\"',
+                     table_scope_json TEXT NOT NULL DEFAULT '\"*\"',
                      can_query INTEGER NOT NULL DEFAULT 1,
                      can_dml INTEGER NOT NULL DEFAULT 0,
                      can_ddl INTEGER NOT NULL DEFAULT 0,

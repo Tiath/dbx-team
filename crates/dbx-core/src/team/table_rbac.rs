@@ -749,10 +749,9 @@ fn extract_statement_requirements(
                     let parts = object_name_parts(name);
                     push_requirement(out, &parts, default_database, active_schema, model, OperationPerm::Dml);
                 }
-                TableObject::TableFunction(_) => {
-                    return Err(
-                        "Table-function INSERT target requires unrestricted database DML permission".to_string()
-                    );
+                TableObject::TableFunction(_) | TableObject::TableQuery(_) => {
+                    return Err("Dynamic or inline-query INSERT target requires unrestricted database DML permission"
+                        .to_string());
                 }
             }
             if let Some(src_query) = source.as_deref() {
