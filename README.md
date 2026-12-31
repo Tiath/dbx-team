@@ -155,7 +155,7 @@ When signed in as a `member`, host-level administration entry points (New Connec
 | **Primary Use Case** | Individual desktop client / single-user Web container | Shared team database gateway / enterprise multi-user access control |
 | **Identity Model** | Single shared Web password | Built-in Users & Team Groups (`admin` / `auditor` / `member`) |
 | **Connection Secrets** | Editable by any logged-in session | Admin-configured only; secrets & AI keys redacted for members |
-| **Authorization** | Full access once authenticated | Connection + Database scope + 5 action permissions (`query`/`dml`/`ddl`/`export`/`admin`) |
+| **Authorization** | Full access once authenticated | Connection + Database / Schema / Table whitelist + 5 action permissions (`query`/`dml`/`ddl`/`export`/`admin`) |
 | **Temporary Access (JIT)** | Not supported | Per-grant / per-DB expiring deadlines (`1h`/`4h`/`24h`/`7d`/custom), instant cutoff & one-click renewal |
 | **Screen Watermark** | Not supported | Tamper-resistant brick-wall Canvas watermark (`User` + `Client IP` + `Time` + custom text) |
 | **Saved SQL & Workspace** | Single global workspace | Dual-space SQL Library (`My SQL` + DB-filtered `Team Shared`) & per-user chat/debug/layout isolation |
@@ -164,7 +164,7 @@ When signed in as a `member`, host-level administration entry points (New Connec
 | **MCP AI Gateway** | Single shared global token with full connection access | User/Group MCP modes (`disabled`/`read_only`/`inherit`), personal `dbx_mcp_*` tokens, DB-scoped RBAC & SQL audit |
 | **High Availability** | Single local SQLite process | Dual-mode: zero-dependency L1 SQLite or L2 K8s Active-Active HA (`PostgreSQL` + `S3/MinIO` + Helm) |
 | **Host Admin Boundary** | All settings tabs open | Non-admin users locked out of Drivers, Plugins, Backups, Tunnels & global MCP settings |
-| **Versioning** | `v0.6.86` | `v0.6.86-team.1` (tracks upstream driver baseline explicitly) |
+| **Versioning** | `v0.6.86` | `v0.6.86-team.2` (tracks upstream driver baseline explicitly) |
 
 ---
 
@@ -216,8 +216,8 @@ Open `http://<server-ip>:4224`, sign in as `admin`, and open **Team & Audit** fr
 Download the prebuilt archive (with embedded frontend assets) for `x86_64` or `aarch64` from [GitHub Releases](https://github.com/Tiath/dbx-team/releases):
 
 ```bash
-tar -xzf dbx-team-v0.6.86-team.1-linux-x86_64.tar.gz
-cd dbx-team-v0.6.86-team.1-linux-x86_64
+tar -xzf dbx-team-v0.6.86-team.2-linux-x86_64.tar.gz
+cd dbx-team-v0.6.86-team.2-linux-x86_64
 DBX_ADMIN_PASSWORD='ChangeMe-StrongPassword!' ./dbx-team
 ```
 
@@ -310,7 +310,7 @@ DBX Team Edition exposes a built-in Streamable HTTP MCP endpoint (`/mcp`) govern
 
 ## Versioning & Upstream Synchronization
 
-- **Version Scheme**: `v<upstream-baseline>-team.<revision>` (e.g., `v0.6.86-team.1`), making both the upstream database driver baseline and the Team Edition iteration immediately clear.
+- **Version Scheme**: `v<upstream-baseline>-team.<revision>` (e.g., `v0.6.86-team.2`), making both the upstream database driver baseline and the Team Edition iteration immediately clear.
 - **Release History**: See [`CHANGELOG.md`](CHANGELOG.md) and [GitHub Releases](https://github.com/Tiath/dbx-team/releases) for per-version feature highlights and upgrade notes.
 - **Branch Strategy**:
   - `main`: Default primary branch for DBX Team Edition releases and continuous development.

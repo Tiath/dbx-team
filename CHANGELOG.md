@@ -3,6 +3,12 @@
 All notable changes to **DBX Team Edition** (`Tiath/dbx-team`) are documented in this file.
 Versioning follows `v<upstream-baseline>-team.<revision>`, tracking the upstream [t8y2/dbx](https://github.com/t8y2/dbx) driver baseline alongside Team Edition multi-tenant releases.
 
+## [v0.6.86-team.2] - 2026-12-31
+
+- **Schema 级与表级纯白名单 RBAC 授权（Schema & Table-Level Whitelist RBAC, #18）**：在原有连接级与数据库级 RBAC 基础上扩展三层 `Database → Schema → Table` 纯白名单并集权限模型（双模兼容 SQLite 单机与 L2 PostgreSQL HA 集群，存量整库授权无缝升级），支持精确匹配与 `*` / `?` 通配符（如 `tmp_*`）、按表/Schema 独立配置 5 类操作许可（`query` / `dml` / `ddl` / `export` / `admin`）、`L1–L4` 敏感字段明文许可与限时到期时间（JIT TTL）。
+- **方言感知 SQL AST 读写目标拆分与 PostgreSQL `search_path` 隔离（Dialect-Aware SQL AST Guard & PostgreSQL `search_path` Pinning, #18）**：基于 SQL AST 精细拆分混合语句中的读源表（`query`）与写目标表（`dml` / `ddl` / `export`），覆盖 `INSERT ... SELECT`、`UPDATE ... FROM / JOIN`、`DELETE ... USING`、`MERGE`、`CREATE TABLE AS SELECT / LIKE / PARTITION OF / INHERITS`、`CREATE [MATERIALIZED] VIEW`、`COPY`、数据修改 CTE 与 `COMMENT ON COLUMN`；针对 PostgreSQL 多 Schema 架构在受限成员会话中强制锁定单一目标 Schema 的 `search_path`，并阻断 `SET / RESET search_path`、`set_config('search_path', ...)`、动态/过程块（`DO` / `CALL` / `PREPARE` / `EXECUTE`）及系统目录（`pg_catalog` / `pg_*` / `information_schema`）枚举绕过。
+- **元数据树、数据导入导出/迁移比对、MCP 与权限矩阵工作台联动（Metadata, Export/Import/Transfer, MCP & Matrix UI, #18）**：侧边栏 Schema/表/视图/集合枚举、Web Schema 缓存与 SQL 自动补全按有效白名单自动过滤；单表导出、查询结果流式导出、集合导入导出、单表导入、跨库数据传输、数据比对与 `/mcp` 工具网关统一接入表级权限校验；团队管理工作台新增目标库 Schema/表在线枚举接口与可展开的矩阵子规则配置面板。
+
 ## [v0.6.86-team.1] - 2026-12-30
 
 - **MCP 有界查询游标租户级隔离与 SQL Server 绑定事务脱敏审计（MCP Cursor Tenant Isolation & SQL Server Transaction Audit/Masking）**：将上游新增的 MCP 查询快照有界游标分页及令牌代次失效机制与 Team 每用户 `dbx_mcp_*` 令牌深度整合，按 `user_id + token_session` 严格隔离内存查询游标（防止跨用户消费或枚举，并在个人令牌轮换/吊销后立即失效）；为新增的 MCP SQL Server 绑定事务会话接入统一执行审计网关、动态数据脱敏（强制遵循 AI/MCP L1 脱敏策略）与数据库报错信息脱敏。
