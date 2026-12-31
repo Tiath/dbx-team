@@ -2884,8 +2884,8 @@ async fn postgres_three_tier_schema_and_table_whitelist_rbac_enforces_search_pat
         assert!(deny_sql(None, "SET search_path TO pay, public").contains("search_path"));
         assert!(deny_sql(None, "RESET search_path").contains("search_path"));
         assert!(deny_sql(None, "SELECT set_config('search_path', 'pay', true)").contains("search_path"));
-        assert!(deny_sql(None, "DO $$ BEGIN DELETE FROM public.users; END $$").contains("whole-database"));
-        assert!(deny_sql(None, "PREPARE p1 AS SELECT * FROM public.users").contains("whole-database"));
+        assert!(deny_sql(None, "DO $$ BEGIN DELETE FROM public.users; END $$").contains("database-level"));
+        assert!(deny_sql(None, "PREPARE p1 AS SELECT * FROM public.users").contains("database-level"));
         assert!(deny_sql(None, "SELECT * FROM pg_catalog.pg_tables").contains("system catalog"));
         assert!(deny_sql(None, "SELECT * FROM pg_stats").contains("system catalog"));
         assert!(deny_sql(None, "SELECT * FROM information_schema.columns").contains("system catalog"));

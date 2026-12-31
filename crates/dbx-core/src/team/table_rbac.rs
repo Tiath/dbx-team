@@ -1084,6 +1084,7 @@ fn extract_statement_requirements(
         | Statement::Savepoint { .. }
         | Statement::ReleaseSavepoint { .. }
         | Statement::Set(_)
+        | Statement::Reset(_)
         | Statement::Use(_) => {}
 
         other => {
@@ -1149,6 +1150,19 @@ pub fn validate_sql_table_rbac(
     let model = resolve_namespace_model(db_type, config);
     let is_three_tier = model.is_three_tier();
 
+    // Guard session schema / `search_path` tampering (`SET search_path`, `RESET search_path`, `RESET ALL`,
+    // `set_config('search_path', ...)`) whenever the user does not hold unrestricted `*.*` permissions on `default_database`.
+    let has_whole_db_query = access.allows_operation(db_opt, OperationPerm::Query);
+    let has_whole_db_classified = access.allows_operation(db_opt, classified.perm);
+    let has_whole_db_export = !require_export_on_reads || access.allows_operation(db_opt, OperationPerm::Export);
+
+    if (!has_whole_db_query || !has_whole_db_classified) && modifies_session_schema_or_search_path(sql) {
+        return Err(
+            "Permission denied: modifying search_path or session schema is blocked under schema/table-scoped permissions"
+                .to_string(),
+        );
+    }
+
     // Instance / administrative SQL (`GRANT`, `KILL`, `SHUTDOWN`, `COPY PROGRAM`, `PG_READ_FILE`, etc.)
     // always requires unrestricted whole-database `admin` permission.
     if classified.perm == OperationPerm::Admin {
@@ -1181,19 +1195,6 @@ pub fn validate_sql_table_rbac(
             return Ok(());
         }
         return Err(format!("Permission denied: 'query' permission is required on database '{}'", default_database));
-    }
-
-    // Guard session schema / `search_path` tampering whenever the user does not hold unrestricted `*.*`
-    // permissions on `default_database`.
-    let has_whole_db_query = access.allows_operation(db_opt, OperationPerm::Query);
-    let has_whole_db_classified = access.allows_operation(db_opt, classified.perm);
-    let has_whole_db_export = !require_export_on_reads || access.allows_operation(db_opt, OperationPerm::Export);
-
-    if (!has_whole_db_query || !has_whole_db_classified) && modifies_session_schema_or_search_path(sql) {
-        return Err(
-            "Permission denied: modifying search_path or session schema is blocked under schema/table-scoped permissions"
-                .to_string(),
-        );
     }
 
     // Validate `USE <db>` on two-tier engines (allowed as long as `<db>` has at least one active grant).
@@ -1388,7 +1389,7 @@ fn verify_single_requirement(
         req.perm,
     ) {
         return Err(format!(
-            "Permission denied: '{}' permission is not granted on table '{}' in database '{}' for user '{}'",
+            "Permission denied: '{}' permission is required on table '{}' in database '{}' for user '{}'",
             req.perm.as_str(),
             req.target.display_label(is_three_tier),
             req.target.database,
