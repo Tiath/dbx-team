@@ -386,6 +386,7 @@ mod tests {
             (Method::GET, "team/mcp/tokens"),
             (Method::DELETE, "team/mcp/tokens/tok-1"),
             (Method::GET, "team/connections/conn-1/databases"),
+            (Method::GET, "team/connections/conn-1/objects"),
             (Method::PUT, "prompt-templates/global-instructions"),
             (Method::POST, "prompt-templates"),
             (Method::DELETE, "prompt-templates/tpl-1"),

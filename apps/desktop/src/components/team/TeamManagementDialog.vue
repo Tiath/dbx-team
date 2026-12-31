@@ -58,6 +58,7 @@ import {
   fetchAuditFacets,
   fetchConnectionDatabases,
   fetchConnectionGrants,
+  fetchConnectionObjects,
   fetchConnectionsSummary,
   fetchMyGrants,
   fetchMyMcpTokens,
@@ -106,6 +107,16 @@ type TeamTabId = "audit" | "users" | "groups" | "grants" | "sessions" | "securit
 type PermFieldKey = keyof PermSet;
 type MatrixValidityPreset = "permanent" | "1h" | "4h" | "24h" | "7d" | "custom";
 type MatrixRowValidity = { kind: "preset"; preset: MatrixValidityPreset } | { kind: "timestamp"; expiresAt: number };
+interface MatrixObjectRuleDraft {
+  uid: string;
+  database: string;
+  schemaInput: string;
+  tablesInput: string;
+  perms: PermSet;
+  clearanceLevel: SensitivityLevel;
+  validity: MatrixRowValidity;
+  touched: boolean;
+}
 type PendingDangerAction =
   | { kind: "delete-user"; user: TeamUser }
   | { kind: "delete-group"; group: TeamGroup }
@@ -225,8 +236,48 @@ const matrixCustomExpiresSec = ref<number>(defaultCustomGrantExpirySec(Math.floo
 const matrixCustomPickerOpen = ref(false);
 const matrixWildcardValidity = ref<MatrixRowValidity>({ kind: "preset", preset: "permanent" });
 const matrixDbValidity = ref<Record<string, MatrixRowValidity>>({});
+const matrixObjectRules = ref<MatrixObjectRuleDraft[]>([]);
+const matrixExpandedObjectDbs = ref<Record<string, boolean>>({});
+const discoveredDbSchemasMap = ref<Record<string, string[]>>({});
+const discoveredDbTablesMap = ref<Record<string, string[]>>({});
+const loadingDbObjectsMap = ref<Record<string, boolean>>({});
+const objectTablePickerSearch = ref("");
+let matrixObjectRuleUidSeq = 0;
 const matrixTouchedRowKeys = ref<string[]>([]);
 const matrixDirty = ref(false);
+
+const THREE_TIER_SCHEMA_ENGINES = new Set([
+  "postgres",
+  "opengauss",
+  "kingbase",
+  "highgo",
+  "uxdb",
+  "vastbase",
+  "gaussdb",
+  "gbase8c",
+  "redshift",
+  "kwdb",
+  "duckdb",
+  "sqlserver",
+  "oracle",
+  "oceanbase-oracle",
+  "dameng",
+  "yashandb",
+  "db2",
+  "saphana",
+  "vertica",
+  "exasol",
+  "h2",
+  "snowflake",
+  "trino",
+  "prestosql",
+  "kyuubi",
+  "databricks",
+  "xugu",
+  "oscar",
+  "iris",
+]);
+const NON_TABLE_ENGINES = new Set(["redis", "etcd", "zookeeper", "nacos", "consul", "mq", "mqtt"]);
 
 // Live clock for countdown badges & real-time grant expiry filtering
 const nowUnixSec = ref(Math.floor(Date.now() / 1000));
@@ -1179,8 +1230,8 @@ const matrixExpiredHistoryOnConnCount = computed<number>(() => {
 // Group-inherited lookup on current matrix connection (when viewing a User)
 const userInheritedOnMatrixConn = computed(() => {
   const out = {
-    wildcardGroups: [] as Array<{ groupName: string; perms: PermSet; expiresAt?: number | null }>,
-    byDbLower: new Map<string, Array<{ groupName: string; perms: PermSet; rawName: string; expiresAt?: number | null }>>(),
+    wildcardGroups: [] as Array<{ groupName: string; perms: PermSet; scopeSuffix: string; expiresAt?: number | null }>,
+    byDbLower: new Map<string, Array<{ groupName: string; perms: PermSet; rawName: string; scopeSuffix: string; expiresAt?: number | null }>>(),
   };
   const subj = activeMatrixSubject.value;
   if (!subj || subj.subjectType !== "user" || !matrixConnectionId.value) return out;
@@ -1190,13 +1241,16 @@ const userInheritedOnMatrixConn = computed(() => {
     const groupName = groups.value.find((g) => g.id === gid)?.name ?? gid;
     for (const g of grants.value) {
       if (g.subjectType === "group" && g.subjectId === gid && g.connectionId === matrixConnectionId.value && !isGrantExpired(g)) {
+        const hasSchemas = !(g.allSchemas ?? true) && (g.schemas?.length ?? 0) > 0;
+        const hasTables = !(g.allTables ?? true) && (g.tables?.length ?? 0) > 0;
+        const scopeSuffix = hasSchemas && hasTables ? `(${g.schemas!.join(",")}.${g.tables!.join(",")})` : hasSchemas ? `(${g.schemas!.join(",")}.*)` : hasTables ? `(${g.tables!.join(",")})` : "";
         if (g.allDatabases) {
-          out.wildcardGroups.push({ groupName, perms: g.perms, expiresAt: g.expiresAt });
+          out.wildcardGroups.push({ groupName, perms: g.perms, scopeSuffix, expiresAt: g.expiresAt });
         } else {
           for (const db of g.databases) {
             const key = db.toLowerCase();
             const list = out.byDbLower.get(key) ?? [];
-            list.push({ groupName, perms: g.perms, rawName: db, expiresAt: g.expiresAt });
+            list.push({ groupName, perms: g.perms, rawName: db, scopeSuffix, expiresAt: g.expiresAt });
             out.byDbLower.set(key, list);
           }
         }
@@ -1209,19 +1263,243 @@ const userInheritedOnMatrixConn = computed(() => {
 function inheritedTooltipForWildcard(): string {
   const items = userInheritedOnMatrixConn.value.wildcardGroups;
   if (items.length === 0) return "";
-  return items.map((item) => `${item.groupName}: [${shortPermCodes(item.perms)}]`).join(" | ");
+  return items.map((item) => `${item.groupName}${item.scopeSuffix}: [${shortPermCodes(item.perms)}]`).join(" | ");
 }
 
 function inheritedTooltipForDb(dbName: string): string {
   const parts: string[] = [];
   for (const wg of userInheritedOnMatrixConn.value.wildcardGroups) {
-    parts.push(`${wg.groupName}(*): [${shortPermCodes(wg.perms)}]`);
+    parts.push(`${wg.groupName}(*${wg.scopeSuffix}): [${shortPermCodes(wg.perms)}]`);
   }
   const dbItems = userInheritedOnMatrixConn.value.byDbLower.get(dbName.toLowerCase()) ?? [];
   for (const item of dbItems) {
-    parts.push(`${item.groupName}: [${shortPermCodes(item.perms)}]`);
+    parts.push(`${item.groupName}${item.scopeSuffix}: [${shortPermCodes(item.perms)}]`);
   }
   return parts.join(" | ");
+}
+
+const matrixConnectionDbType = computed<string>(() => normalizeAuditDbType(activeConnectionMap.value.get(matrixConnectionId.value)?.dbType ?? ""));
+const matrixSupportsTableRules = computed<boolean>(() => Boolean(matrixConnectionId.value) && !NON_TABLE_ENGINES.has(matrixConnectionDbType.value));
+const matrixSupportsSchemas = computed<boolean>(() => THREE_TIER_SCHEMA_ENGINES.has(matrixConnectionDbType.value));
+
+function defaultSchemaForMatrixEngine(): string {
+  const dt = matrixConnectionDbType.value;
+  if (!matrixSupportsSchemas.value) return "*";
+  if (dt === "sqlserver") return "dbo";
+  if (dt === "duckdb") return "main";
+  if (["postgres", "opengauss", "kingbase", "highgo", "uxdb", "vastbase", "gaussdb", "gbase8c", "redshift", "kwdb"].includes(dt)) {
+    return "public";
+  }
+  return "*";
+}
+
+function parseScopeTokens(raw: string): { all: boolean; items: string[] } {
+  const pieces = raw
+    .split(/[,;\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (pieces.some((p) => p === "*")) {
+    return { all: true, items: [] };
+  }
+  const unique: string[] = [];
+  for (const tok of pieces) {
+    if (!unique.some((e) => e.toLowerCase() === tok.toLowerCase())) {
+      unique.push(tok);
+    }
+  }
+  return { all: false, items: unique };
+}
+
+function formatGrantObjectScopeLabel(g: Pick<ConnectionGrant, "allSchemas" | "schemas" | "allTables" | "tables">): string {
+  const hasSchemas = !(g.allSchemas ?? true) && Boolean(g.schemas && g.schemas.length > 0);
+  const hasTables = !(g.allTables ?? true) && Boolean(g.tables && g.tables.length > 0);
+  if (!hasSchemas && !hasTables) return "";
+  if (hasSchemas && !hasTables) return `Schema: ${g.schemas!.join(", ")} · *`;
+  if (!hasSchemas && hasTables) return `${isZh.value ? "表" : "Tables"}: ${g.tables!.join(", ")}`;
+  return `${g.schemas!.join(", ")} · ${g.tables!.join(", ")}`;
+}
+
+function dbObjectsSchemaCacheKey(connId: string, dbName: string): string {
+  return `${connId}::${dbName.toLowerCase()}`;
+}
+
+function dbObjectsTableCacheKey(connId: string, dbName: string, schemaName?: string): string {
+  const sch = (schemaName?.trim() || "*").toLowerCase();
+  return `${connId}::${dbName.toLowerCase()}::${sch}`;
+}
+
+async function ensureDbObjectsLoaded(connId: string, dbName: string, schemaName?: string, force = false) {
+  if (!connId || !dbName || dbName === "*" || !matrixSupportsTableRules.value) return;
+  const primarySchema = schemaName ? parseScopeTokens(schemaName).items[0] : undefined;
+  const tblKey = dbObjectsTableCacheKey(connId, dbName, primarySchema);
+  if (!force && discoveredDbTablesMap.value[tblKey]) return;
+  if (loadingDbObjectsMap.value[tblKey]) return;
+  loadingDbObjectsMap.value = { ...loadingDbObjectsMap.value, [tblKey]: true };
+  try {
+    const resp = await fetchConnectionObjects(connId, dbName, primarySchema);
+    const schKey = dbObjectsSchemaCacheKey(connId, dbName);
+    if (resp.supportsSchemas && resp.schemas.length > 0) {
+      discoveredDbSchemasMap.value = { ...discoveredDbSchemasMap.value, [schKey]: resp.schemas };
+    }
+    const resolvedKey = dbObjectsTableCacheKey(connId, dbName, resp.activeSchema ?? primarySchema);
+    discoveredDbTablesMap.value = {
+      ...discoveredDbTablesMap.value,
+      [tblKey]: resp.tables,
+      [resolvedKey]: resp.tables,
+    };
+  } catch {
+    // Silent fallback: admin can still enter schema / table names or wildcards manually
+  } finally {
+    loadingDbObjectsMap.value = { ...loadingDbObjectsMap.value, [tblKey]: false };
+  }
+}
+
+function discoveredSchemasForDb(dbName: string): string[] {
+  return discoveredDbSchemasMap.value[dbObjectsSchemaCacheKey(matrixConnectionId.value, dbName)] ?? [];
+}
+
+function discoveredTablesForRule(rule: MatrixObjectRuleDraft): string[] {
+  const primarySchema = matrixSupportsSchemas.value ? parseScopeTokens(rule.schemaInput).items[0] : undefined;
+  const raw = discoveredDbTablesMap.value[dbObjectsTableCacheKey(matrixConnectionId.value, rule.database, primarySchema)] ?? [];
+  const q = objectTablePickerSearch.value.trim().toLowerCase();
+  if (!q) return raw;
+  return raw.filter((t) => t.toLowerCase().includes(q));
+}
+
+function isLoadingTablesForRule(rule: MatrixObjectRuleDraft): boolean {
+  const primarySchema = matrixSupportsSchemas.value ? parseScopeTokens(rule.schemaInput).items[0] : undefined;
+  return Boolean(loadingDbObjectsMap.value[dbObjectsTableCacheKey(matrixConnectionId.value, rule.database, primarySchema)]);
+}
+
+function objectRulesForDb(dbName: string): MatrixObjectRuleDraft[] {
+  const lower = dbName.toLowerCase();
+  return matrixObjectRules.value.filter((r) => r.database.toLowerCase() === lower);
+}
+
+function isDbObjectRulesExpanded(dbName: string): boolean {
+  return Boolean(matrixExpandedObjectDbs.value[dbName.toLowerCase()]);
+}
+
+function toggleDbObjectRulesExpanded(dbName: string) {
+  const key = dbName.toLowerCase();
+  const next = !matrixExpandedObjectDbs.value[key];
+  matrixExpandedObjectDbs.value = { ...matrixExpandedObjectDbs.value, [key]: next };
+  if (next) {
+    const existing = objectRulesForDb(dbName);
+    if (existing.length === 0) {
+      addMatrixObjectRule(dbName);
+    } else {
+      void ensureDbObjectsLoaded(matrixConnectionId.value, dbName, existing[0]?.schemaInput);
+    }
+  }
+}
+
+function addMatrixObjectRule(dbName: string) {
+  const key = dbName.toLowerCase();
+  const defaultSchema = defaultSchemaForMatrixEngine();
+  matrixObjectRuleUidSeq += 1;
+  const draft: MatrixObjectRuleDraft = {
+    uid: `obj-rule-${matrixObjectRuleUidSeq}`,
+    database: dbName,
+    schemaInput: defaultSchema,
+    tablesInput: "",
+    perms: { canQuery: true, canDml: false, canDdl: false, canExport: false, canAdmin: false },
+    clearanceLevel: "L1",
+    validity: defaultValidityForNewRow(),
+    touched: true,
+  };
+  matrixObjectRules.value = [...matrixObjectRules.value, draft];
+  matrixExpandedObjectDbs.value = { ...matrixExpandedObjectDbs.value, [key]: true };
+  matrixDirty.value = true;
+  void ensureDbObjectsLoaded(matrixConnectionId.value, dbName, defaultSchema === "*" ? undefined : defaultSchema);
+}
+
+function removeMatrixObjectRule(uid: string) {
+  matrixObjectRules.value = matrixObjectRules.value.filter((r) => r.uid !== uid);
+  matrixDirty.value = true;
+}
+
+function updateMatrixObjectRuleSchema(uid: string, nextSchema: string) {
+  matrixObjectRules.value = matrixObjectRules.value.map((r) => (r.uid === uid ? { ...r, schemaInput: nextSchema, touched: true } : r));
+  matrixDirty.value = true;
+  const found = matrixObjectRules.value.find((r) => r.uid === uid);
+  if (found) {
+    void ensureDbObjectsLoaded(matrixConnectionId.value, found.database, nextSchema);
+  }
+}
+
+function updateMatrixObjectRuleTables(uid: string, nextTables: string) {
+  matrixObjectRules.value = matrixObjectRules.value.map((r) => (r.uid === uid ? { ...r, tablesInput: nextTables, touched: true } : r));
+  matrixDirty.value = true;
+}
+
+function isRuleTableSelected(rule: MatrixObjectRuleDraft, tableName: string): boolean {
+  const parsed = parseScopeTokens(rule.tablesInput);
+  if (parsed.all) return tableName === "*";
+  return parsed.items.some((t) => t.toLowerCase() === tableName.toLowerCase());
+}
+
+function toggleMatrixObjectRuleTableChoice(rule: MatrixObjectRuleDraft, tableName: string) {
+  if (tableName === "*") {
+    updateMatrixObjectRuleTables(rule.uid, "*");
+    return;
+  }
+  const parsed = parseScopeTokens(rule.tablesInput);
+  const current = parsed.all ? [] : [...parsed.items];
+  const idx = current.findIndex((t) => t.toLowerCase() === tableName.toLowerCase());
+  if (idx >= 0) {
+    current.splice(idx, 1);
+  } else {
+    current.push(tableName);
+  }
+  updateMatrixObjectRuleTables(rule.uid, current.join(", "));
+}
+
+function setMatrixObjectRuleCell(uid: string, permKey: PermFieldKey, checked: boolean) {
+  matrixObjectRules.value = matrixObjectRules.value.map((r) => {
+    if (r.uid !== uid) return r;
+    const wasActive = hasAnyPerm(r.perms);
+    const nextPerms = { ...r.perms, [permKey]: checked };
+    return {
+      ...r,
+      perms: nextPerms,
+      validity: !wasActive && hasAnyPerm(nextPerms) ? defaultValidityForNewRow() : r.validity,
+      touched: true,
+    };
+  });
+  matrixDirty.value = true;
+}
+
+function setMatrixObjectRuleClearance(uid: string, val: unknown) {
+  const next = normalizeSensitivityLevel(String(val || "L1"));
+  matrixObjectRules.value = matrixObjectRules.value.map((r) => (r.uid === uid ? { ...r, clearanceLevel: next, touched: true } : r));
+  matrixDirty.value = true;
+}
+
+function setMatrixObjectRulePreset(uid: string, preset: "permanent" | "1h" | "4h" | "24h" | "7d") {
+  matrixObjectRules.value = matrixObjectRules.value.map((r) => (r.uid === uid ? { ...r, validity: { kind: "preset", preset }, touched: true } : r));
+  matrixDirty.value = true;
+}
+
+function extendMatrixObjectRuleValidity(uid: string, addSecs: number) {
+  matrixObjectRules.value = matrixObjectRules.value.map((r) => {
+    if (r.uid !== uid) return r;
+    const currentTs = rowValidityCurrentExpiresAt(r.validity);
+    const base = currentTs && currentTs > nowUnixSec.value ? currentTs : nowUnixSec.value;
+    return { ...r, validity: { kind: "timestamp", expiresAt: base + addSecs }, touched: true };
+  });
+  matrixDirty.value = true;
+}
+
+function setMatrixObjectRuleCustomTimestamp(uid: string, expiresAt: number) {
+  matrixObjectRules.value = matrixObjectRules.value.map((r) => (r.uid === uid ? { ...r, validity: { kind: "timestamp", expiresAt }, touched: true } : r));
+  matrixDirty.value = true;
+}
+
+function applyObjectRuleActionPreset(uid: string, preset: "readonly" | "readwrite") {
+  const next: PermSet = preset === "readonly" ? { canQuery: true, canDml: false, canDdl: false, canExport: false, canAdmin: false } : { canQuery: true, canDml: true, canDdl: false, canExport: true, canAdmin: false };
+  matrixObjectRules.value = matrixObjectRules.value.map((r) => (r.uid === uid ? { ...r, perms: next, touched: true } : r));
+  matrixDirty.value = true;
 }
 
 const allMatrixDatabases = computed<string[]>(() => {
@@ -1229,10 +1507,11 @@ const allMatrixDatabases = computed<string[]>(() => {
   if (!connId) return [];
   const discovered = connectionDatabasesMap.value[connId] ?? [];
   const directKeys = Object.keys(matrixDbPerms.value);
+  const objectRuleDbs = matrixObjectRules.value.map((r) => r.database);
   const inheritedNames = Array.from(userInheritedOnMatrixConn.value.byDbLower.values()).flatMap((items) => items.map((i) => i.rawName));
   const seen = new Set<string>();
   const merged: string[] = [];
-  for (const raw of [...discovered, ...directKeys, ...inheritedNames, ...matrixExtraDbs.value]) {
+  for (const raw of [...discovered, ...directKeys, ...objectRuleDbs, ...inheritedNames, ...matrixExtraDbs.value]) {
     const trimmed = raw.trim();
     if (!trimmed || trimmed === "*") continue;
     const key = trimmed.toLowerCase();
@@ -1349,6 +1628,9 @@ const activeMatrixRowCount = computed<number>(() => {
   for (const perms of Object.values(matrixDbPerms.value)) {
     if (hasAnyPerm(perms)) count += 1;
   }
+  for (const rule of matrixObjectRules.value) {
+    if (hasAnyPerm(rule.perms)) count += 1;
+  }
   return count;
 });
 
@@ -1369,6 +1651,11 @@ const activeRowsDifferFromDefaultPreset = computed<boolean>(() => {
     if (!hasAnyPerm(perms)) continue;
     const v = matrixDbValidity.value[dbName] ?? { kind: "preset", preset: "permanent" };
     if (!rowMatchesDefaultPreset(v)) return true;
+  }
+  for (const rule of matrixObjectRules.value) {
+    if (hasAnyPerm(rule.perms) && !rowMatchesDefaultPreset(rule.validity)) {
+      return true;
+    }
   }
   return false;
 });
@@ -1397,8 +1684,16 @@ function selectMatrixDefaultPreset(preset: MatrixValidityPreset) {
       updatedAny = true;
     }
   }
+  const nextObjRules = matrixObjectRules.value.map((r) => {
+    if (r.touched && hasAnyPerm(r.perms)) {
+      updatedAny = true;
+      return { ...r, validity: { kind: "preset" as const, preset } };
+    }
+    return r;
+  });
   if (updatedAny) {
     matrixDbValidity.value = nextDbVal;
+    matrixObjectRules.value = nextObjRules;
     matrixDirty.value = true;
   }
 }
@@ -1419,6 +1714,7 @@ function applyDefaultPresetToAllActiveMatrixRows() {
     markMatrixRowTouched(dbName);
   }
   matrixDbValidity.value = nextDbVal;
+  matrixObjectRules.value = matrixObjectRules.value.map((r) => (hasAnyPerm(r.perms) ? { ...r, validity: { kind: "preset", preset }, touched: true } : r));
   matrixDirty.value = true;
 }
 
@@ -1430,6 +1726,11 @@ function onMatrixCustomExpiresApply(nextUnixSec: number) {
   for (const [dbName, perms] of Object.entries(matrixDbPerms.value)) {
     const v = matrixDbValidity.value[dbName];
     if (hasAnyPerm(perms) && v?.kind === "preset" && v.preset === "custom") {
+      matrixDirty.value = true;
+    }
+  }
+  for (const rule of matrixObjectRules.value) {
+    if (hasAnyPerm(rule.perms) && rule.validity.kind === "preset" && rule.validity.preset === "custom") {
       matrixDirty.value = true;
     }
   }
@@ -1555,6 +1856,8 @@ function hydrateMatrixDraft() {
     matrixDbClearance.value = {};
     matrixWildcardValidity.value = { kind: "preset", preset: "permanent" };
     matrixDbValidity.value = {};
+    matrixObjectRules.value = [];
+    matrixExpandedObjectDbs.value = {};
     return;
   }
   const matchingActive = grants.value.filter((g) => g.subjectType === subj.subjectType && g.subjectId === subj.subjectId && g.connectionId === connId && !isGrantExpired(g));
@@ -1564,18 +1867,46 @@ function hydrateMatrixDraft() {
   const perDb: Record<string, PermSet> = {};
   const perDbClearance: Record<string, SensitivityLevel> = {};
   const perDbVal: Record<string, MatrixRowValidity> = {};
+  const hydratedObjRules: MatrixObjectRuleDraft[] = [];
+  const hydratedExpanded: Record<string, boolean> = {};
   const discovered = connectionDatabasesMap.value[connId] ?? [];
   for (const g of matchingActive) {
-    if (g.allDatabases) {
-      wildcard = mergePermSets(wildcard, g.perms);
-      wildcardClearance = mergeSensitivityLevels(wildcardClearance, g.clearanceLevel);
-      wildcardVal = mergeHydratedRowValidity(wildcardVal, g.expiresAt);
+    const isWholeDb = (g.allSchemas ?? true) && (g.allTables ?? true);
+    if (isWholeDb) {
+      if (g.allDatabases) {
+        wildcard = mergePermSets(wildcard, g.perms);
+        wildcardClearance = mergeSensitivityLevels(wildcardClearance, g.clearanceLevel);
+        wildcardVal = mergeHydratedRowValidity(wildcardVal, g.expiresAt);
+      } else {
+        for (const rawDb of g.databases) {
+          const canonical = discovered.find((d) => d.toLowerCase() === rawDb.toLowerCase()) ?? Object.keys(perDb).find((k) => k.toLowerCase() === rawDb.toLowerCase()) ?? rawDb;
+          perDb[canonical] = mergePermSets(perDb[canonical] ?? emptyPermSet(), g.perms);
+          perDbClearance[canonical] = mergeSensitivityLevels(perDbClearance[canonical], g.clearanceLevel);
+          perDbVal[canonical] = mergeHydratedRowValidity(perDbVal[canonical], g.expiresAt);
+        }
+      }
     } else {
-      for (const rawDb of g.databases) {
-        const canonical = discovered.find((d) => d.toLowerCase() === rawDb.toLowerCase()) ?? Object.keys(perDb).find((k) => k.toLowerCase() === rawDb.toLowerCase()) ?? rawDb;
-        perDb[canonical] = mergePermSets(perDb[canonical] ?? emptyPermSet(), g.perms);
-        perDbClearance[canonical] = mergeSensitivityLevels(perDbClearance[canonical], g.clearanceLevel);
-        perDbVal[canonical] = mergeHydratedRowValidity(perDbVal[canonical], g.expiresAt);
+      const schemaInput = (g.allSchemas ?? true) ? "*" : (g.schemas ?? []).join(", ") || "*";
+      const tablesInput = (g.allTables ?? true) ? "*" : (g.tables ?? []).join(", ") || "*";
+      const targetDbs = g.allDatabases ? ["*"] : g.databases;
+      for (const rawDb of targetDbs) {
+        const canonical = rawDb === "*" ? "*" : (discovered.find((d) => d.toLowerCase() === rawDb.toLowerCase()) ?? Object.keys(perDb).find((k) => k.toLowerCase() === rawDb.toLowerCase()) ?? rawDb);
+        matrixObjectRuleUidSeq += 1;
+        hydratedObjRules.push({
+          uid: `obj-rule-${matrixObjectRuleUidSeq}`,
+          database: canonical,
+          schemaInput,
+          tablesInput,
+          perms: { ...g.perms },
+          clearanceLevel: normalizeSensitivityLevel(g.clearanceLevel),
+          validity: mergeHydratedRowValidity(undefined, g.expiresAt),
+          touched: false,
+        });
+        if (canonical !== "*") {
+          hydratedExpanded[canonical.toLowerCase()] = true;
+        } else {
+          hydratedExpanded["*"] = true;
+        }
       }
     }
   }
@@ -1585,6 +1916,8 @@ function hydrateMatrixDraft() {
   matrixDbPerms.value = perDb;
   matrixDbClearance.value = perDbClearance;
   matrixDbValidity.value = perDbVal;
+  matrixObjectRules.value = hydratedObjRules;
+  matrixExpandedObjectDbs.value = hydratedExpanded;
   void loadConnectionDatabases(connId, false);
 }
 
@@ -1658,7 +1991,17 @@ async function handleSaveMatrixGrants() {
   if (!subj || !connId) return;
 
   const saveNowSec = Math.floor(Date.now() / 1000);
-  const desiredRules: Array<{ allDatabases: boolean; databases: string[]; perms: PermSet; clearanceLevel: SensitivityLevel; expiresAt: number | null }> = [];
+  const desiredRules: Array<{
+    allDatabases: boolean;
+    databases: string[];
+    allSchemas: boolean;
+    schemas: string[];
+    allTables: boolean;
+    tables: string[];
+    perms: PermSet;
+    clearanceLevel: SensitivityLevel;
+    expiresAt: number | null;
+  }> = [];
   if (hasAnyPerm(matrixWildcardPerms.value)) {
     const resolved = resolveRowValidityToUnixSec(matrixWildcardValidity.value, saveNowSec);
     if (!resolved.ok) {
@@ -1668,6 +2011,10 @@ async function handleSaveMatrixGrants() {
     desiredRules.push({
       allDatabases: true,
       databases: [],
+      allSchemas: true,
+      schemas: [],
+      allTables: true,
+      tables: [],
       perms: { ...matrixWildcardPerms.value },
       clearanceLevel: normalizeSensitivityLevel(matrixWildcardClearance.value),
       expiresAt: resolved.expiresAt,
@@ -1706,9 +2053,44 @@ async function handleSaveMatrixGrants() {
     desiredRules.push({
       allDatabases: false,
       databases: bucket.databases,
+      allSchemas: true,
+      schemas: [],
+      allTables: true,
+      tables: [],
       perms: bucket.perms,
       clearanceLevel: bucket.clearanceLevel,
       expiresAt: bucket.expiresAt,
+    });
+  }
+
+  for (const objRule of matrixObjectRules.value) {
+    if (!hasAnyPerm(objRule.perms)) continue;
+    const parsedSchemas = matrixSupportsSchemas.value ? parseScopeTokens(objRule.schemaInput || "*") : { all: true, items: [] };
+    if (!parsedSchemas.all && parsedSchemas.items.length === 0) {
+      errorMsg.value = isZh.value ? `请为库 "${objRule.database}" 的表级规则填写 Schema 名称（或填 * 代表全部 Schema）` : `Specify at least one schema name or '*' for table rule on '${objRule.database}'`;
+      return;
+    }
+    const parsedTables = parseScopeTokens(objRule.tablesInput);
+    if (!parsedTables.all && parsedTables.items.length === 0) {
+      errorMsg.value = isZh.value ? `请为库 "${objRule.database}" 的细分规则选择表名、输入通配符（如 tmp_*），或填 * 授权整个 Schema` : `Specify at least one table name, wildcard (e.g. tmp_*), or '*' for table rule on '${objRule.database}'`;
+      return;
+    }
+    const resolved = resolveRowValidityToUnixSec(objRule.validity, saveNowSec);
+    if (!resolved.ok) {
+      errorMsg.value = resolved.error;
+      return;
+    }
+    const isWildcardDb = objRule.database.trim() === "*";
+    desiredRules.push({
+      allDatabases: isWildcardDb,
+      databases: isWildcardDb ? [] : [objRule.database.trim()],
+      allSchemas: parsedSchemas.all,
+      schemas: parsedSchemas.items,
+      allTables: parsedTables.all,
+      tables: parsedTables.items,
+      perms: { ...objRule.perms },
+      clearanceLevel: normalizeSensitivityLevel(objRule.clearanceLevel),
+      expiresAt: resolved.expiresAt,
     });
   }
 
@@ -1727,6 +2109,10 @@ async function handleSaveMatrixGrants() {
         subjectId: subj.subjectId,
         allDatabases: rule.allDatabases,
         databases: rule.databases,
+        allSchemas: rule.allSchemas,
+        schemas: rule.schemas,
+        allTables: rule.allTables,
+        tables: rule.tables,
         perms: rule.perms,
         clearanceLevel: rule.clearanceLevel,
         expiresAt: rule.expiresAt,
@@ -1762,6 +2148,10 @@ async function handleQuickExtendGrant(grant: ConnectionGrant, addSeconds: number
       subjectId: grant.subjectId,
       allDatabases: grant.allDatabases,
       databases: grant.databases,
+      allSchemas: grant.allSchemas ?? true,
+      schemas: grant.schemas ?? [],
+      allTables: grant.allTables ?? true,
+      tables: grant.tables ?? [],
       perms: grant.perms,
       clearanceLevel: grant.clearanceLevel ?? "L1",
       expiresAt: nextExpiresAt,
@@ -1789,6 +2179,10 @@ async function handleSetGrantCustomExpiry(grant: ConnectionGrant, nextExpiresAt:
       subjectId: grant.subjectId,
       allDatabases: grant.allDatabases,
       databases: grant.databases,
+      allSchemas: grant.allSchemas ?? true,
+      schemas: grant.schemas ?? [],
+      allTables: grant.allTables ?? true,
+      tables: grant.tables ?? [],
       perms: grant.perms,
       clearanceLevel: grant.clearanceLevel ?? "L1",
       expiresAt: nextExpiresAt,
@@ -1816,6 +2210,10 @@ async function handleConvertGrantPermanent(grant: ConnectionGrant) {
       subjectId: grant.subjectId,
       allDatabases: grant.allDatabases,
       databases: grant.databases,
+      allSchemas: grant.allSchemas ?? true,
+      schemas: grant.schemas ?? [],
+      allTables: grant.allTables ?? true,
+      tables: grant.tables ?? [],
       perms: grant.perms,
       clearanceLevel: grant.clearanceLevel ?? "L1",
       expiresAt: null,
@@ -3840,6 +4238,29 @@ async function handleChangeOwnPassword() {
                                   <LightTooltip v-if="inheritedTooltipForWildcard()" :text="isZh ? `用户组已继承: ${inheritedTooltipForWildcard()}` : `Inherited from group: ${inheritedTooltipForWildcard()}`">
                                     <Badge variant="outline" class="shrink-0 rounded px-1.5 py-0 text-[10px] text-muted-foreground">{{ isZh ? "含组继承" : "Group" }}</Badge>
                                   </LightTooltip>
+                                  <button
+                                    v-if="matrixSupportsTableRules"
+                                    type="button"
+                                    class="ml-auto inline-flex h-5 shrink-0 items-center gap-0.5 rounded border px-1.5 text-[10px] font-medium transition-colors cursor-pointer"
+                                    :class="objectRulesForDb('*').length > 0 ? 'border-primary/40 bg-primary/10 text-primary hover:bg-primary/15' : 'border-border/70 bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground'"
+                                    :title="isZh ? '跨全部库按 Schema / 表名细化白名单授权' : 'Configure wildcard-DB Schema / Table whitelist rules'"
+                                    @click="toggleDbObjectRulesExpanded('*')"
+                                  >
+                                    <ChevronDown v-if="isDbObjectRulesExpanded('*')" class="h-2.5 w-2.5 shrink-0" />
+                                    <ChevronRight v-else class="h-2.5 w-2.5 shrink-0" />
+                                    <span>{{
+                                      objectRulesForDb("*").length > 0 ? (isZh ? `${matrixSupportsSchemas ? "Schema/表" : "表规则"} (${objectRulesForDb("*").length})` : `Tables (${objectRulesForDb("*").length})`) : isZh ? (matrixSupportsSchemas ? "+ Schema/表" : "+ 按表") : "+ Tables"
+                                    }}</span>
+                                  </button>
+                                  <button
+                                    v-if="matrixSupportsTableRules && isDbObjectRulesExpanded('*')"
+                                    type="button"
+                                    class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded border bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground cursor-pointer"
+                                    :title="isZh ? '新增跨库表级白名单规则' : 'Add wildcard-DB table rule'"
+                                    @click="addMatrixObjectRule('*')"
+                                  >
+                                    <Plus class="h-2.5 w-2.5" />
+                                  </button>
                                 </div>
                               </td>
                               <td v-for="col in matrixPermColumns" :key="`wc-${col.key}`" class="px-1.5 py-2 text-center align-middle">
@@ -3902,6 +4323,89 @@ async function handleChangeOwnPassword() {
                                 </div>
                               </td>
                             </tr>
+                            <tr v-for="objRule in matrixSupportsTableRules && isDbObjectRulesExpanded('*') ? objectRulesForDb('*') : []" :key="objRule.uid" class="border-b bg-primary/[0.03] hover:bg-primary/[0.06]">
+                              <td class="px-3 py-1 align-middle">
+                                <div class="flex h-6 min-w-0 items-center gap-1 pl-1">
+                                  <span class="text-muted-foreground/60 select-none text-[11px] shrink-0">↳</span>
+                                  <template v-if="matrixSupportsSchemas">
+                                    <Input
+                                      :model-value="objRule.schemaInput"
+                                      class="h-6 w-[66px] shrink-0 px-1.5 font-mono text-[11px] bg-background"
+                                      :placeholder="isZh ? 'Schema/*' : 'Schema/*'"
+                                      :title="isZh ? 'Schema 白名单（逗号分隔多个，或填 * 代表全部 Schema）' : 'Schema whitelist (comma-separated or * for all)'"
+                                      @update:model-value="(val) => updateMatrixObjectRuleSchema(objRule.uid, String(val))"
+                                    />
+                                    <span class="text-muted-foreground/60 font-mono text-[11px] shrink-0">.</span>
+                                  </template>
+                                  <Input
+                                    :model-value="objRule.tablesInput"
+                                    class="h-6 min-w-[64px] flex-1 px-1.5 font-mono text-[11px] bg-background"
+                                    :placeholder="isZh ? '表名, tmp_* 或 *' : 'tables, tmp_* or *'"
+                                    :title="isZh ? '表 / 视图白名单（逗号分隔，支持 * 与 ? 通配符，如 orders, tmp_*）' : 'Table/view whitelist (comma-separated, supports * and ? wildcards)'"
+                                    @update:model-value="(val) => updateMatrixObjectRuleTables(objRule.uid, String(val))"
+                                  />
+                                </div>
+                              </td>
+                              <td v-for="col in matrixPermColumns" :key="`${objRule.uid}-${col.key}`" class="px-1.5 py-1 text-center align-middle">
+                                <div class="flex h-6 items-center justify-center">
+                                  <Switch :model-value="objRule.perms[col.key]" size="sm" @update:model-value="(val) => setMatrixObjectRuleCell(objRule.uid, col.key, Boolean(val))" />
+                                </div>
+                              </td>
+                              <td class="px-2 py-1 text-center align-middle whitespace-nowrap">
+                                <div class="flex h-6 items-center justify-center">
+                                  <Select v-if="hasAnyPerm(objRule.perms)" :model-value="objRule.clearanceLevel" @update:model-value="(val) => setMatrixObjectRuleClearance(objRule.uid, val)">
+                                    <SelectTrigger size="sm" :class="`h-6 data-[size=sm]:h-6 w-[106px] py-0 px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                                    <SelectContent>
+                                      <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
+                                      <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
+                                      <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
+                                      <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
+                                    </SelectContent>
+                                  </Select>
+                                  <span v-else class="inline-flex h-6 w-[106px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                                </div>
+                              </td>
+                              <td class="px-2 py-1 text-center align-middle whitespace-nowrap">
+                                <div class="flex h-6 items-center justify-center">
+                                  <TeamGrantDeadlinePicker
+                                    v-if="hasAnyPerm(objRule.perms)"
+                                    :now-unix-sec="nowUnixSec"
+                                    :is-zh="isZh"
+                                    :locale="String(locale)"
+                                    align="center"
+                                    show-preset-bar
+                                    :active-preset="rowValidityActivePreset(objRule.validity)"
+                                    :current-expires-at="rowValidityCurrentExpiresAt(objRule.validity)"
+                                    :model-value="rowValidityCurrentExpiresAt(objRule.validity)"
+                                    @select-preset="(preset) => setMatrixObjectRulePreset(objRule.uid, preset)"
+                                    @extend="(secs) => extendMatrixObjectRuleValidity(objRule.uid, secs)"
+                                    @apply="(ts) => setMatrixObjectRuleCustomTimestamp(objRule.uid, ts)"
+                                  >
+                                    <template #trigger="{ open }">
+                                      <button
+                                        type="button"
+                                        :title="rowValidityDisplayText(objRule.validity)"
+                                        class="inline-flex h-6 w-[164px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] tabular-nums transition-colors cursor-pointer"
+                                        :class="isRowValidityTemporary(objRule.validity) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
+                                      >
+                                        <span class="truncate">{{ rowValidityDisplayText(objRule.validity) }}</span>
+                                        <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
+                                      </button>
+                                    </template>
+                                  </TeamGrantDeadlinePicker>
+                                  <span v-else class="inline-flex h-6 w-[164px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                                </div>
+                              </td>
+                              <td class="px-3 py-1 text-right align-middle whitespace-nowrap">
+                                <div class="flex h-6 items-center justify-end gap-1">
+                                  <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyObjectRuleActionPreset(objRule.uid, 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
+                                  <span class="text-muted-foreground/40">·</span>
+                                  <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyObjectRuleActionPreset(objRule.uid, 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
+                                  <span class="text-muted-foreground/40">·</span>
+                                  <button type="button" class="text-[11px] text-destructive/85 hover:text-destructive hover:underline cursor-pointer" @click="removeMatrixObjectRule(objRule.uid)">{{ isZh ? "移除" : "Del" }}</button>
+                                </div>
+                              </td>
+                            </tr>
 
                             <tr v-if="isMatrixDiscoveryLoading && visibleMatrixDatabases.length === 0">
                               <td colspan="9" class="px-4 py-8 text-center text-muted-foreground">
@@ -3915,75 +4419,270 @@ async function handleChangeOwnPassword() {
                               </td>
                             </tr>
 
-                            <tr v-for="dbName in visibleMatrixDatabases" :key="dbName" class="border-b last:border-b-0 hover:bg-muted/30">
-                              <td class="px-3 py-1.5 align-middle">
-                                <div class="flex h-6 min-w-0 items-center gap-1.5">
-                                  <span class="truncate font-mono font-medium" :title="dbName">{{ dbName }}</span>
-                                  <LightTooltip v-if="inheritedTooltipForDb(dbName)" :text="isZh ? `用户组继承权限: ${inheritedTooltipForDb(dbName)}` : `Group inherited: ${inheritedTooltipForDb(dbName)}`">
-                                    <Badge variant="outline" class="shrink-0 rounded px-1.5 py-0 text-[10px] text-muted-foreground">{{ isZh ? "组继承" : "Group" }}</Badge>
-                                  </LightTooltip>
-                                </div>
-                              </td>
-                              <td v-for="col in matrixPermColumns" :key="`${dbName}-${col.key}`" class="px-1.5 py-1.5 text-center align-middle">
-                                <div class="flex h-6 items-center justify-center">
-                                  <Switch :model-value="getMatrixDbCell(dbName, col.key)" size="sm" @update:model-value="(val) => setMatrixDbCell(dbName, col.key, Boolean(val))" />
-                                </div>
-                              </td>
-                              <td class="px-2 py-1.5 text-center align-middle whitespace-nowrap">
-                                <div class="flex h-6 items-center justify-center">
-                                  <Select v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])" :model-value="getMatrixDbClearance(dbName)" @update:model-value="(val) => setMatrixRowClearance(dbName, val)">
-                                    <SelectTrigger size="sm" :class="`h-6 data-[size=sm]:h-6 w-[106px] py-0 px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
-                                    <SelectContent>
-                                      <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
-                                      <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
-                                      <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
-                                      <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
-                                    </SelectContent>
-                                  </Select>
-                                  <span v-else class="inline-flex h-6 w-[106px] items-center justify-center text-muted-foreground/50 select-none">-</span>
-                                </div>
-                              </td>
-                              <td class="px-2 py-1.5 text-center align-middle whitespace-nowrap">
-                                <div class="flex h-6 items-center justify-center">
-                                  <TeamGrantDeadlinePicker
-                                    v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])"
-                                    :now-unix-sec="nowUnixSec"
-                                    :is-zh="isZh"
-                                    :locale="String(locale)"
-                                    align="center"
-                                    show-preset-bar
-                                    :active-preset="rowValidityActivePreset(getMatrixDbValidity(dbName))"
-                                    :current-expires-at="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
-                                    :model-value="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
-                                    @select-preset="(preset) => setMatrixRowPreset(dbName, preset)"
-                                    @extend="(secs) => extendMatrixRowValidity(dbName, secs)"
-                                    @apply="(ts) => setMatrixRowCustomTimestamp(dbName, ts)"
-                                  >
-                                    <template #trigger="{ open }">
-                                      <button
-                                        type="button"
-                                        :title="rowValidityDisplayText(getMatrixDbValidity(dbName))"
-                                        class="inline-flex h-6 w-[164px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] tabular-nums transition-colors cursor-pointer"
-                                        :class="isRowValidityTemporary(getMatrixDbValidity(dbName)) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
-                                      >
-                                        <span class="truncate">{{ rowValidityDisplayText(getMatrixDbValidity(dbName)) }}</span>
-                                        <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
-                                      </button>
+                            <template v-for="dbName in visibleMatrixDatabases" :key="dbName">
+                              <tr class="border-b last:border-b-0 hover:bg-muted/30">
+                                <td class="px-3 py-1.5 align-middle">
+                                  <div class="flex h-6 min-w-0 items-center gap-1.5">
+                                    <span class="truncate font-mono font-medium" :title="dbName">{{ dbName }}</span>
+                                    <LightTooltip v-if="inheritedTooltipForDb(dbName)" :text="isZh ? `用户组继承权限: ${inheritedTooltipForDb(dbName)}` : `Group inherited: ${inheritedTooltipForDb(dbName)}`">
+                                      <Badge variant="outline" class="shrink-0 rounded px-1.5 py-0 text-[10px] text-muted-foreground">{{ isZh ? "组继承" : "Group" }}</Badge>
+                                    </LightTooltip>
+                                    <button
+                                      v-if="matrixSupportsTableRules"
+                                      type="button"
+                                      class="ml-auto inline-flex h-5 shrink-0 items-center gap-0.5 rounded border px-1.5 text-[10px] font-medium transition-colors cursor-pointer"
+                                      :class="objectRulesForDb(dbName).length > 0 ? 'border-primary/40 bg-primary/10 text-primary hover:bg-primary/15' : 'border-border/70 bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground'"
+                                      :title="isZh ? '按 Schema / 表细化白名单授权（多规则并集叠加）' : 'Configure fine-grained Schema / Table whitelist rules (union)'"
+                                      @click="toggleDbObjectRulesExpanded(dbName)"
+                                    >
+                                      <ChevronDown v-if="isDbObjectRulesExpanded(dbName)" class="h-2.5 w-2.5 shrink-0" />
+                                      <ChevronRight v-else class="h-2.5 w-2.5 shrink-0" />
+                                      <span>{{
+                                        objectRulesForDb(dbName).length > 0 ? (isZh ? `${matrixSupportsSchemas ? "Schema/表" : "表规则"} (${objectRulesForDb(dbName).length})` : `Tables (${objectRulesForDb(dbName).length})`) : isZh ? (matrixSupportsSchemas ? "+ Schema/表" : "+ 按表") : "+ Tables"
+                                      }}</span>
+                                    </button>
+                                    <button
+                                      v-if="matrixSupportsTableRules && isDbObjectRulesExpanded(dbName)"
+                                      type="button"
+                                      class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded border bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground cursor-pointer"
+                                      :title="isZh ? '新增一条表级白名单规则' : 'Add another table rule'"
+                                      @click="addMatrixObjectRule(dbName)"
+                                    >
+                                      <Plus class="h-2.5 w-2.5" />
+                                    </button>
+                                  </div>
+                                </td>
+                                <td v-for="col in matrixPermColumns" :key="`${dbName}-${col.key}`" class="px-1.5 py-1.5 text-center align-middle">
+                                  <div class="flex h-6 items-center justify-center">
+                                    <Switch :model-value="getMatrixDbCell(dbName, col.key)" size="sm" @update:model-value="(val) => setMatrixDbCell(dbName, col.key, Boolean(val))" />
+                                  </div>
+                                </td>
+                                <td class="px-2 py-1.5 text-center align-middle whitespace-nowrap">
+                                  <div class="flex h-6 items-center justify-center">
+                                    <Select v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])" :model-value="getMatrixDbClearance(dbName)" @update:model-value="(val) => setMatrixRowClearance(dbName, val)">
+                                      <SelectTrigger size="sm" :class="`h-6 data-[size=sm]:h-6 w-[106px] py-0 px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                                      <SelectContent>
+                                        <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
+                                        <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
+                                        <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
+                                        <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
+                                      </SelectContent>
+                                    </Select>
+                                    <span v-else class="inline-flex h-6 w-[106px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                                  </div>
+                                </td>
+                                <td class="px-2 py-1.5 text-center align-middle whitespace-nowrap">
+                                  <div class="flex h-6 items-center justify-center">
+                                    <TeamGrantDeadlinePicker
+                                      v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])"
+                                      :now-unix-sec="nowUnixSec"
+                                      :is-zh="isZh"
+                                      :locale="String(locale)"
+                                      align="center"
+                                      show-preset-bar
+                                      :active-preset="rowValidityActivePreset(getMatrixDbValidity(dbName))"
+                                      :current-expires-at="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
+                                      :model-value="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
+                                      @select-preset="(preset) => setMatrixRowPreset(dbName, preset)"
+                                      @extend="(secs) => extendMatrixRowValidity(dbName, secs)"
+                                      @apply="(ts) => setMatrixRowCustomTimestamp(dbName, ts)"
+                                    >
+                                      <template #trigger="{ open }">
+                                        <button
+                                          type="button"
+                                          :title="rowValidityDisplayText(getMatrixDbValidity(dbName))"
+                                          class="inline-flex h-6 w-[164px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] tabular-nums transition-colors cursor-pointer"
+                                          :class="isRowValidityTemporary(getMatrixDbValidity(dbName)) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
+                                        >
+                                          <span class="truncate">{{ rowValidityDisplayText(getMatrixDbValidity(dbName)) }}</span>
+                                          <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
+                                        </button>
+                                      </template>
+                                    </TeamGrantDeadlinePicker>
+                                    <span v-else class="inline-flex h-6 w-[164px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                                  </div>
+                                </td>
+                                <td class="px-3 py-1.5 text-right align-middle whitespace-nowrap">
+                                  <div class="flex h-6 items-center justify-end gap-1">
+                                    <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
+                                    <span class="text-muted-foreground/40">·</span>
+                                    <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
+                                    <span class="text-muted-foreground/40">·</span>
+                                    <button type="button" class="text-[11px] text-muted-foreground hover:text-foreground hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'clear')">{{ isZh ? "清空" : "Clear" }}</button>
+                                  </div>
+                                </td>
+                              </tr>
+                              <tr v-for="objRule in matrixSupportsTableRules && isDbObjectRulesExpanded(dbName) ? objectRulesForDb(dbName) : []" :key="objRule.uid" class="border-b last:border-b-0 bg-primary/[0.03] hover:bg-primary/[0.06]">
+                                <td class="px-3 py-1 align-middle">
+                                  <div class="flex h-6 min-w-0 items-center gap-1 pl-1">
+                                    <span class="text-muted-foreground/60 select-none text-[11px] shrink-0">↳</span>
+                                    <template v-if="matrixSupportsSchemas">
+                                      <Input
+                                        :model-value="objRule.schemaInput"
+                                        class="h-6 w-[66px] shrink-0 px-1.5 font-mono text-[11px] bg-background"
+                                        :placeholder="isZh ? 'Schema/*' : 'Schema/*'"
+                                        :title="isZh ? 'Schema 白名单（逗号分隔多个，或填 * 代表全部 Schema）' : 'Schema whitelist (comma-separated or * for all)'"
+                                        @update:model-value="(val) => updateMatrixObjectRuleSchema(objRule.uid, String(val))"
+                                      />
+                                      <span class="text-muted-foreground/60 font-mono text-[11px] shrink-0">.</span>
                                     </template>
-                                  </TeamGrantDeadlinePicker>
-                                  <span v-else class="inline-flex h-6 w-[164px] items-center justify-center text-muted-foreground/50 select-none">-</span>
-                                </div>
-                              </td>
-                              <td class="px-3 py-1.5 text-right align-middle whitespace-nowrap">
-                                <div class="flex h-6 items-center justify-end gap-1">
-                                  <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
-                                  <span class="text-muted-foreground/40">·</span>
-                                  <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
-                                  <span class="text-muted-foreground/40">·</span>
-                                  <button type="button" class="text-[11px] text-muted-foreground hover:text-foreground hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'clear')">{{ isZh ? "清空" : "Clear" }}</button>
-                                </div>
-                              </td>
-                            </tr>
+                                    <Input
+                                      :model-value="objRule.tablesInput"
+                                      class="h-6 min-w-[60px] flex-1 px-1.5 font-mono text-[11px] bg-background"
+                                      :placeholder="isZh ? '表名, tmp_* 或 *' : 'tables, tmp_* or *'"
+                                      :title="isZh ? '表 / 视图白名单（逗号分隔，支持 * 与 ? 通配符，如 orders, tmp_*）' : 'Table/view whitelist (comma-separated, supports * and ? wildcards)'"
+                                      @update:model-value="(val) => updateMatrixObjectRuleTables(objRule.uid, String(val))"
+                                    />
+                                    <Popover
+                                      @update:open="
+                                        (open) => {
+                                          if (open) {
+                                            objectTablePickerSearch = '';
+                                            ensureDbObjectsLoaded(matrixConnectionId, dbName, objRule.schemaInput);
+                                          }
+                                        }
+                                      "
+                                    >
+                                      <PopoverTrigger as-child>
+                                        <button
+                                          type="button"
+                                          class="inline-flex h-6 w-5 shrink-0 items-center justify-center rounded border bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground cursor-pointer"
+                                          :title="isZh ? '从数据库勾选 Schema / 表' : 'Pick Schema / Tables from database'"
+                                        >
+                                          <ChevronDown class="h-3 w-3" />
+                                        </button>
+                                      </PopoverTrigger>
+                                      <PopoverContent align="start" class="w-72 p-2.5 space-y-2 text-xs">
+                                        <div class="flex items-center justify-between gap-1.5">
+                                          <span class="font-semibold truncate">{{ isZh ? `选择对象 (${dbName})` : `Pick Objects (${dbName})` }}</span>
+                                          <button
+                                            type="button"
+                                            class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground cursor-pointer"
+                                            :disabled="isLoadingTablesForRule(objRule)"
+                                            @click="ensureDbObjectsLoaded(matrixConnectionId, dbName, objRule.schemaInput, true)"
+                                          >
+                                            <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': isLoadingTablesForRule(objRule) }" />
+                                            <span>{{ isZh ? "刷新" : "Refresh" }}</span>
+                                          </button>
+                                        </div>
+
+                                        <div v-if="matrixSupportsSchemas" class="space-y-1">
+                                          <div class="text-[11px] text-muted-foreground">{{ isZh ? "Schema 范围（点击切换）：" : "Schema scope:" }}</div>
+                                          <div class="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
+                                            <button
+                                              v-for="sch in ['*', ...discoveredSchemasForDb(dbName)]"
+                                              :key="`${objRule.uid}-sch-${sch}`"
+                                              type="button"
+                                              class="rounded border px-1.5 py-0.5 font-mono text-[11px] cursor-pointer transition-colors"
+                                              :class="objRule.schemaInput.trim().toLowerCase() === sch.toLowerCase() ? 'dbx-choice-selected font-medium' : 'bg-background hover:bg-muted/50'"
+                                              @click="updateMatrixObjectRuleSchema(objRule.uid, sch)"
+                                            >
+                                              {{ sch === "*" ? (isZh ? "* 全部Schema" : "* All") : sch }}
+                                            </button>
+                                          </div>
+                                        </div>
+
+                                        <Input v-model="objectTablePickerSearch" class="h-7 text-xs font-mono" :placeholder="isZh ? '搜索表或视图名...' : 'Filter tables / views...'" />
+
+                                        <button
+                                          type="button"
+                                          class="flex w-full items-center justify-between rounded-md border px-2.5 py-1.5 text-left font-mono text-[11px] cursor-pointer transition-colors"
+                                          :class="isRuleTableSelected(objRule, '*') ? 'dbx-choice-selected font-medium' : 'bg-background hover:bg-muted/50'"
+                                          @click="toggleMatrixObjectRuleTableChoice(objRule, '*')"
+                                        >
+                                          <span>{{ isZh ? "* 全部表与视图 (整 Schema)" : "* All Tables & Views" }}</span>
+                                          <Check v-if="isRuleTableSelected(objRule, '*')" class="h-3.5 w-3.5 shrink-0 text-primary" />
+                                        </button>
+
+                                        <div class="max-h-48 overflow-y-auto divide-y rounded-md border">
+                                          <div v-if="isLoadingTablesForRule(objRule)" class="px-3 py-4 text-center text-muted-foreground">
+                                            <Loader2 class="h-3.5 w-3.5 animate-spin inline mr-1" />
+                                            <span>{{ isZh ? "正在读取表清单..." : "Loading tables..." }}</span>
+                                          </div>
+                                          <div v-else-if="discoveredTablesForRule(objRule).length === 0" class="px-3 py-4 text-center text-muted-foreground">
+                                            {{ isZh ? "暂无枚举结果，可直接在输入框填写表名或 tmp_* 通配符" : "No tables listed; enter names or tmp_* wildcards directly" }}
+                                          </div>
+                                          <button
+                                            v-for="tbl in discoveredTablesForRule(objRule)"
+                                            :key="`${objRule.uid}-tbl-${tbl}`"
+                                            type="button"
+                                            class="flex w-full items-center justify-between px-2.5 py-1.5 text-left font-mono text-[11px] cursor-pointer transition-colors"
+                                            :class="isRuleTableSelected(objRule, tbl) ? 'bg-primary/10 text-primary font-medium' : 'hover:bg-muted/40'"
+                                            @click="toggleMatrixObjectRuleTableChoice(objRule, tbl)"
+                                          >
+                                            <span class="truncate">{{ tbl }}</span>
+                                            <Check v-if="isRuleTableSelected(objRule, tbl)" class="h-3.5 w-3.5 shrink-0 text-primary" />
+                                          </button>
+                                        </div>
+
+                                        <p class="text-[11px] text-muted-foreground leading-snug">
+                                          {{ isZh ? "支持多选表名或手动输入 * 通配符（如 tmp_*），多条规则按白名单并集生效。" : "Multi-select tables or type * wildcards (e.g. tmp_*); rules combine via union." }}
+                                        </p>
+                                      </PopoverContent>
+                                    </Popover>
+                                  </div>
+                                </td>
+                                <td v-for="col in matrixPermColumns" :key="`${objRule.uid}-${col.key}`" class="px-1.5 py-1 text-center align-middle">
+                                  <div class="flex h-6 items-center justify-center">
+                                    <Switch :model-value="objRule.perms[col.key]" size="sm" @update:model-value="(val) => setMatrixObjectRuleCell(objRule.uid, col.key, Boolean(val))" />
+                                  </div>
+                                </td>
+                                <td class="px-2 py-1 text-center align-middle whitespace-nowrap">
+                                  <div class="flex h-6 items-center justify-center">
+                                    <Select v-if="hasAnyPerm(objRule.perms)" :model-value="objRule.clearanceLevel" @update:model-value="(val) => setMatrixObjectRuleClearance(objRule.uid, val)">
+                                      <SelectTrigger size="sm" :class="`h-6 data-[size=sm]:h-6 w-[106px] py-0 px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                                      <SelectContent>
+                                        <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
+                                        <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
+                                        <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
+                                        <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
+                                      </SelectContent>
+                                    </Select>
+                                    <span v-else class="inline-flex h-6 w-[106px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                                  </div>
+                                </td>
+                                <td class="px-2 py-1 text-center align-middle whitespace-nowrap">
+                                  <div class="flex h-6 items-center justify-center">
+                                    <TeamGrantDeadlinePicker
+                                      v-if="hasAnyPerm(objRule.perms)"
+                                      :now-unix-sec="nowUnixSec"
+                                      :is-zh="isZh"
+                                      :locale="String(locale)"
+                                      align="center"
+                                      show-preset-bar
+                                      :active-preset="rowValidityActivePreset(objRule.validity)"
+                                      :current-expires-at="rowValidityCurrentExpiresAt(objRule.validity)"
+                                      :model-value="rowValidityCurrentExpiresAt(objRule.validity)"
+                                      @select-preset="(preset) => setMatrixObjectRulePreset(objRule.uid, preset)"
+                                      @extend="(secs) => extendMatrixObjectRuleValidity(objRule.uid, secs)"
+                                      @apply="(ts) => setMatrixObjectRuleCustomTimestamp(objRule.uid, ts)"
+                                    >
+                                      <template #trigger="{ open }">
+                                        <button
+                                          type="button"
+                                          :title="rowValidityDisplayText(objRule.validity)"
+                                          class="inline-flex h-6 w-[164px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] tabular-nums transition-colors cursor-pointer"
+                                          :class="isRowValidityTemporary(objRule.validity) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
+                                        >
+                                          <span class="truncate">{{ rowValidityDisplayText(objRule.validity) }}</span>
+                                          <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
+                                        </button>
+                                      </template>
+                                    </TeamGrantDeadlinePicker>
+                                    <span v-else class="inline-flex h-6 w-[164px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                                  </div>
+                                </td>
+                                <td class="px-3 py-1 text-right align-middle whitespace-nowrap">
+                                  <div class="flex h-6 items-center justify-end gap-1">
+                                    <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyObjectRuleActionPreset(objRule.uid, 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
+                                    <span class="text-muted-foreground/40">·</span>
+                                    <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyObjectRuleActionPreset(objRule.uid, 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
+                                    <span class="text-muted-foreground/40">·</span>
+                                    <button type="button" class="text-[11px] text-destructive/85 hover:text-destructive hover:underline cursor-pointer" @click="removeMatrixObjectRule(objRule.uid)">{{ isZh ? "移除" : "Del" }}</button>
+                                  </div>
+                                </td>
+                              </tr>
+                            </template>
                           </tbody>
                         </table>
                       </div>
@@ -4266,8 +4965,29 @@ async function handleChangeOwnPassword() {
                         <tbody>
                           <tr class="border-b bg-muted/30">
                             <td class="px-3 py-2 align-middle">
-                              <div class="flex h-6 min-w-0 items-center">
+                              <div class="flex h-6 min-w-0 items-center gap-1.5">
                                 <span class="truncate font-semibold" :title="isZh ? '* 全部数据库 (连接级通配)' : '* All Databases (Wildcard)'">{{ isZh ? "* 全部数据库 (连接级通配)" : "* All Databases (Wildcard)" }}</span>
+                                <button
+                                  v-if="matrixSupportsTableRules"
+                                  type="button"
+                                  class="ml-auto inline-flex h-5 shrink-0 items-center gap-0.5 rounded border px-1.5 text-[10px] font-medium transition-colors cursor-pointer"
+                                  :class="objectRulesForDb('*').length > 0 ? 'border-primary/40 bg-primary/10 text-primary hover:bg-primary/15' : 'border-border/70 bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground'"
+                                  :title="isZh ? '跨全部库按 Schema / 表名细化白名单授权' : 'Configure wildcard-DB Schema / Table whitelist rules'"
+                                  @click="toggleDbObjectRulesExpanded('*')"
+                                >
+                                  <ChevronDown v-if="isDbObjectRulesExpanded('*')" class="h-2.5 w-2.5 shrink-0" />
+                                  <ChevronRight v-else class="h-2.5 w-2.5 shrink-0" />
+                                  <span>{{ objectRulesForDb("*").length > 0 ? (isZh ? `${matrixSupportsSchemas ? "Schema/表" : "表规则"} (${objectRulesForDb("*").length})` : `Tables (${objectRulesForDb("*").length})`) : isZh ? (matrixSupportsSchemas ? "+ Schema/表" : "+ 按表") : "+ Tables" }}</span>
+                                </button>
+                                <button
+                                  v-if="matrixSupportsTableRules && isDbObjectRulesExpanded('*')"
+                                  type="button"
+                                  class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded border bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground cursor-pointer"
+                                  :title="isZh ? '新增跨库表级白名单规则' : 'Add wildcard-DB table rule'"
+                                  @click="addMatrixObjectRule('*')"
+                                >
+                                  <Plus class="h-2.5 w-2.5" />
+                                </button>
                               </div>
                             </td>
                             <td v-for="col in matrixPermColumns" :key="`gwc-${col.key}`" class="px-1.5 py-2 text-center align-middle">
@@ -4330,6 +5050,89 @@ async function handleChangeOwnPassword() {
                               </div>
                             </td>
                           </tr>
+                          <tr v-for="objRule in matrixSupportsTableRules && isDbObjectRulesExpanded('*') ? objectRulesForDb('*') : []" :key="`grp-${objRule.uid}`" class="border-b bg-primary/[0.03] hover:bg-primary/[0.06]">
+                            <td class="px-3 py-1 align-middle">
+                              <div class="flex h-6 min-w-0 items-center gap-1 pl-1">
+                                <span class="text-muted-foreground/60 select-none text-[11px] shrink-0">↳</span>
+                                <template v-if="matrixSupportsSchemas">
+                                  <Input
+                                    :model-value="objRule.schemaInput"
+                                    class="h-6 w-[66px] shrink-0 px-1.5 font-mono text-[11px] bg-background"
+                                    :placeholder="isZh ? 'Schema/*' : 'Schema/*'"
+                                    :title="isZh ? 'Schema 白名单（逗号分隔多个，或填 * 代表全部 Schema）' : 'Schema whitelist (comma-separated or * for all)'"
+                                    @update:model-value="(val) => updateMatrixObjectRuleSchema(objRule.uid, String(val))"
+                                  />
+                                  <span class="text-muted-foreground/60 font-mono text-[11px] shrink-0">.</span>
+                                </template>
+                                <Input
+                                  :model-value="objRule.tablesInput"
+                                  class="h-6 min-w-[64px] flex-1 px-1.5 font-mono text-[11px] bg-background"
+                                  :placeholder="isZh ? '表名, tmp_* 或 *' : 'tables, tmp_* or *'"
+                                  :title="isZh ? '表 / 视图白名单（逗号分隔，支持 * 与 ? 通配符，如 orders, tmp_*）' : 'Table/view whitelist (comma-separated, supports * and ? wildcards)'"
+                                  @update:model-value="(val) => updateMatrixObjectRuleTables(objRule.uid, String(val))"
+                                />
+                              </div>
+                            </td>
+                            <td v-for="col in matrixPermColumns" :key="`grp-${objRule.uid}-${col.key}`" class="px-1.5 py-1 text-center align-middle">
+                              <div class="flex h-6 items-center justify-center">
+                                <Switch :model-value="objRule.perms[col.key]" size="sm" @update:model-value="(val) => setMatrixObjectRuleCell(objRule.uid, col.key, Boolean(val))" />
+                              </div>
+                            </td>
+                            <td class="px-2 py-1 text-center align-middle whitespace-nowrap">
+                              <div class="flex h-6 items-center justify-center">
+                                <Select v-if="hasAnyPerm(objRule.perms)" :model-value="objRule.clearanceLevel" @update:model-value="(val) => setMatrixObjectRuleClearance(objRule.uid, val)">
+                                  <SelectTrigger size="sm" :class="`h-6 data-[size=sm]:h-6 w-[106px] py-0 px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
+                                    <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
+                                    <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
+                                    <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                                <span v-else class="inline-flex h-6 w-[106px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                              </div>
+                            </td>
+                            <td class="px-2 py-1 text-center align-middle whitespace-nowrap">
+                              <div class="flex h-6 items-center justify-center">
+                                <TeamGrantDeadlinePicker
+                                  v-if="hasAnyPerm(objRule.perms)"
+                                  :now-unix-sec="nowUnixSec"
+                                  :is-zh="isZh"
+                                  :locale="String(locale)"
+                                  align="center"
+                                  show-preset-bar
+                                  :active-preset="rowValidityActivePreset(objRule.validity)"
+                                  :current-expires-at="rowValidityCurrentExpiresAt(objRule.validity)"
+                                  :model-value="rowValidityCurrentExpiresAt(objRule.validity)"
+                                  @select-preset="(preset) => setMatrixObjectRulePreset(objRule.uid, preset)"
+                                  @extend="(secs) => extendMatrixObjectRuleValidity(objRule.uid, secs)"
+                                  @apply="(ts) => setMatrixObjectRuleCustomTimestamp(objRule.uid, ts)"
+                                >
+                                  <template #trigger="{ open }">
+                                    <button
+                                      type="button"
+                                      :title="rowValidityDisplayText(objRule.validity)"
+                                      class="inline-flex h-6 w-[164px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] tabular-nums transition-colors cursor-pointer"
+                                      :class="isRowValidityTemporary(objRule.validity) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
+                                    >
+                                      <span class="truncate">{{ rowValidityDisplayText(objRule.validity) }}</span>
+                                      <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
+                                    </button>
+                                  </template>
+                                </TeamGrantDeadlinePicker>
+                                <span v-else class="inline-flex h-6 w-[164px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                              </div>
+                            </td>
+                            <td class="px-3 py-1 text-right align-middle whitespace-nowrap">
+                              <div class="flex h-6 items-center justify-end gap-1">
+                                <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyObjectRuleActionPreset(objRule.uid, 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
+                                <span class="text-muted-foreground/40">·</span>
+                                <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyObjectRuleActionPreset(objRule.uid, 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
+                                <span class="text-muted-foreground/40">·</span>
+                                <button type="button" class="text-[11px] text-destructive/85 hover:text-destructive hover:underline cursor-pointer" @click="removeMatrixObjectRule(objRule.uid)">{{ isZh ? "移除" : "Del" }}</button>
+                              </div>
+                            </td>
+                          </tr>
 
                           <tr v-if="isMatrixDiscoveryLoading && visibleMatrixDatabases.length === 0">
                             <td colspan="9" class="px-4 py-8 text-center text-muted-foreground">
@@ -4343,72 +5146,267 @@ async function handleChangeOwnPassword() {
                             </td>
                           </tr>
 
-                          <tr v-for="dbName in visibleMatrixDatabases" :key="`grp-${dbName}`" class="border-b last:border-b-0 hover:bg-muted/30">
-                            <td class="px-3 py-1.5 align-middle">
-                              <div class="flex h-6 min-w-0 items-center">
-                                <span class="truncate font-mono font-medium" :title="dbName">{{ dbName }}</span>
-                              </div>
-                            </td>
-                            <td v-for="col in matrixPermColumns" :key="`grp-${dbName}-${col.key}`" class="px-1.5 py-1.5 text-center align-middle">
-                              <div class="flex h-6 items-center justify-center">
-                                <Switch :model-value="getMatrixDbCell(dbName, col.key)" size="sm" @update:model-value="(val) => setMatrixDbCell(dbName, col.key, Boolean(val))" />
-                              </div>
-                            </td>
-                            <td class="px-2 py-1.5 text-center align-middle whitespace-nowrap">
-                              <div class="flex h-6 items-center justify-center">
-                                <Select v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])" :model-value="getMatrixDbClearance(dbName)" @update:model-value="(val) => setMatrixRowClearance(dbName, val)">
-                                  <SelectTrigger size="sm" :class="`h-6 data-[size=sm]:h-6 w-[106px] py-0 px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
-                                  <SelectContent>
-                                    <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
-                                    <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
-                                    <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
-                                    <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
-                                  </SelectContent>
-                                </Select>
-                                <span v-else class="inline-flex h-6 w-[106px] items-center justify-center text-muted-foreground/50 select-none">-</span>
-                              </div>
-                            </td>
-                            <td class="px-2 py-1.5 text-center align-middle whitespace-nowrap">
-                              <div class="flex h-6 items-center justify-center">
-                                <TeamGrantDeadlinePicker
-                                  v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])"
-                                  :now-unix-sec="nowUnixSec"
-                                  :is-zh="isZh"
-                                  :locale="String(locale)"
-                                  align="center"
-                                  show-preset-bar
-                                  :active-preset="rowValidityActivePreset(getMatrixDbValidity(dbName))"
-                                  :current-expires-at="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
-                                  :model-value="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
-                                  @select-preset="(preset) => setMatrixRowPreset(dbName, preset)"
-                                  @extend="(secs) => extendMatrixRowValidity(dbName, secs)"
-                                  @apply="(ts) => setMatrixRowCustomTimestamp(dbName, ts)"
-                                >
-                                  <template #trigger="{ open }">
-                                    <button
-                                      type="button"
-                                      :title="rowValidityDisplayText(getMatrixDbValidity(dbName))"
-                                      class="inline-flex h-6 w-[164px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] tabular-nums transition-colors cursor-pointer"
-                                      :class="isRowValidityTemporary(getMatrixDbValidity(dbName)) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
-                                    >
-                                      <span class="truncate">{{ rowValidityDisplayText(getMatrixDbValidity(dbName)) }}</span>
-                                      <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
-                                    </button>
+                          <template v-for="dbName in visibleMatrixDatabases" :key="`grp-${dbName}`">
+                            <tr class="border-b last:border-b-0 hover:bg-muted/30">
+                              <td class="px-3 py-1.5 align-middle">
+                                <div class="flex h-6 min-w-0 items-center gap-1.5">
+                                  <span class="truncate font-mono font-medium" :title="dbName">{{ dbName }}</span>
+                                  <button
+                                    v-if="matrixSupportsTableRules"
+                                    type="button"
+                                    class="ml-auto inline-flex h-5 shrink-0 items-center gap-0.5 rounded border px-1.5 text-[10px] font-medium transition-colors cursor-pointer"
+                                    :class="objectRulesForDb(dbName).length > 0 ? 'border-primary/40 bg-primary/10 text-primary hover:bg-primary/15' : 'border-border/70 bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground'"
+                                    :title="isZh ? '按 Schema / 表细化白名单授权（多规则并集叠加）' : 'Configure fine-grained Schema / Table whitelist rules (union)'"
+                                    @click="toggleDbObjectRulesExpanded(dbName)"
+                                  >
+                                    <ChevronDown v-if="isDbObjectRulesExpanded(dbName)" class="h-2.5 w-2.5 shrink-0" />
+                                    <ChevronRight v-else class="h-2.5 w-2.5 shrink-0" />
+                                    <span>{{
+                                      objectRulesForDb(dbName).length > 0 ? (isZh ? `${matrixSupportsSchemas ? "Schema/表" : "表规则"} (${objectRulesForDb(dbName).length})` : `Tables (${objectRulesForDb(dbName).length})`) : isZh ? (matrixSupportsSchemas ? "+ Schema/表" : "+ 按表") : "+ Tables"
+                                    }}</span>
+                                  </button>
+                                  <button
+                                    v-if="matrixSupportsTableRules && isDbObjectRulesExpanded(dbName)"
+                                    type="button"
+                                    class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded border bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground cursor-pointer"
+                                    :title="isZh ? '新增一条表级白名单规则' : 'Add another table rule'"
+                                    @click="addMatrixObjectRule(dbName)"
+                                  >
+                                    <Plus class="h-2.5 w-2.5" />
+                                  </button>
+                                </div>
+                              </td>
+                              <td v-for="col in matrixPermColumns" :key="`grp-${dbName}-${col.key}`" class="px-1.5 py-1.5 text-center align-middle">
+                                <div class="flex h-6 items-center justify-center">
+                                  <Switch :model-value="getMatrixDbCell(dbName, col.key)" size="sm" @update:model-value="(val) => setMatrixDbCell(dbName, col.key, Boolean(val))" />
+                                </div>
+                              </td>
+                              <td class="px-2 py-1.5 text-center align-middle whitespace-nowrap">
+                                <div class="flex h-6 items-center justify-center">
+                                  <Select v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])" :model-value="getMatrixDbClearance(dbName)" @update:model-value="(val) => setMatrixRowClearance(dbName, val)">
+                                    <SelectTrigger size="sm" :class="`h-6 data-[size=sm]:h-6 w-[106px] py-0 px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                                    <SelectContent>
+                                      <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
+                                      <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
+                                      <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
+                                      <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
+                                    </SelectContent>
+                                  </Select>
+                                  <span v-else class="inline-flex h-6 w-[106px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                                </div>
+                              </td>
+                              <td class="px-2 py-1.5 text-center align-middle whitespace-nowrap">
+                                <div class="flex h-6 items-center justify-center">
+                                  <TeamGrantDeadlinePicker
+                                    v-if="hasAnyPerm(matrixDbPerms[resolveCanonicalDbKey(dbName)])"
+                                    :now-unix-sec="nowUnixSec"
+                                    :is-zh="isZh"
+                                    :locale="String(locale)"
+                                    align="center"
+                                    show-preset-bar
+                                    :active-preset="rowValidityActivePreset(getMatrixDbValidity(dbName))"
+                                    :current-expires-at="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
+                                    :model-value="rowValidityCurrentExpiresAt(getMatrixDbValidity(dbName))"
+                                    @select-preset="(preset) => setMatrixRowPreset(dbName, preset)"
+                                    @extend="(secs) => extendMatrixRowValidity(dbName, secs)"
+                                    @apply="(ts) => setMatrixRowCustomTimestamp(dbName, ts)"
+                                  >
+                                    <template #trigger="{ open }">
+                                      <button
+                                        type="button"
+                                        :title="rowValidityDisplayText(getMatrixDbValidity(dbName))"
+                                        class="inline-flex h-6 w-[164px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] tabular-nums transition-colors cursor-pointer"
+                                        :class="isRowValidityTemporary(getMatrixDbValidity(dbName)) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
+                                      >
+                                        <span class="truncate">{{ rowValidityDisplayText(getMatrixDbValidity(dbName)) }}</span>
+                                        <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
+                                      </button>
+                                    </template>
+                                  </TeamGrantDeadlinePicker>
+                                  <span v-else class="inline-flex h-6 w-[164px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                                </div>
+                              </td>
+                              <td class="px-3 py-1.5 text-right align-middle whitespace-nowrap">
+                                <div class="flex h-6 items-center justify-end gap-1">
+                                  <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
+                                  <span class="text-muted-foreground/40">·</span>
+                                  <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
+                                  <span class="text-muted-foreground/40">·</span>
+                                  <button type="button" class="text-[11px] text-muted-foreground hover:text-foreground hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'clear')">{{ isZh ? "清空" : "Clear" }}</button>
+                                </div>
+                              </td>
+                            </tr>
+                            <tr v-for="objRule in matrixSupportsTableRules && isDbObjectRulesExpanded(dbName) ? objectRulesForDb(dbName) : []" :key="`grp-${objRule.uid}`" class="border-b last:border-b-0 bg-primary/[0.03] hover:bg-primary/[0.06]">
+                              <td class="px-3 py-1 align-middle">
+                                <div class="flex h-6 min-w-0 items-center gap-1 pl-1">
+                                  <span class="text-muted-foreground/60 select-none text-[11px] shrink-0">↳</span>
+                                  <template v-if="matrixSupportsSchemas">
+                                    <Input
+                                      :model-value="objRule.schemaInput"
+                                      class="h-6 w-[66px] shrink-0 px-1.5 font-mono text-[11px] bg-background"
+                                      :placeholder="isZh ? 'Schema/*' : 'Schema/*'"
+                                      :title="isZh ? 'Schema 白名单（逗号分隔多个，或填 * 代表全部 Schema）' : 'Schema whitelist (comma-separated or * for all)'"
+                                      @update:model-value="(val) => updateMatrixObjectRuleSchema(objRule.uid, String(val))"
+                                    />
+                                    <span class="text-muted-foreground/60 font-mono text-[11px] shrink-0">.</span>
                                   </template>
-                                </TeamGrantDeadlinePicker>
-                                <span v-else class="inline-flex h-6 w-[164px] items-center justify-center text-muted-foreground/50 select-none">-</span>
-                              </div>
-                            </td>
-                            <td class="px-3 py-1.5 text-right align-middle whitespace-nowrap">
-                              <div class="flex h-6 items-center justify-end gap-1">
-                                <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
-                                <span class="text-muted-foreground/40">·</span>
-                                <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
-                                <span class="text-muted-foreground/40">·</span>
-                                <button type="button" class="text-[11px] text-muted-foreground hover:text-foreground hover:underline cursor-pointer" @click="applyRowPreset(dbName, 'clear')">{{ isZh ? "清空" : "Clear" }}</button>
-                              </div>
-                            </td>
-                          </tr>
+                                  <Input
+                                    :model-value="objRule.tablesInput"
+                                    class="h-6 min-w-[60px] flex-1 px-1.5 font-mono text-[11px] bg-background"
+                                    :placeholder="isZh ? '表名, tmp_* 或 *' : 'tables, tmp_* or *'"
+                                    :title="isZh ? '表 / 视图白名单（逗号分隔，支持 * 与 ? 通配符，如 orders, tmp_*）' : 'Table/view whitelist (comma-separated, supports * and ? wildcards)'"
+                                    @update:model-value="(val) => updateMatrixObjectRuleTables(objRule.uid, String(val))"
+                                  />
+                                  <Popover
+                                    @update:open="
+                                      (open) => {
+                                        if (open) {
+                                          objectTablePickerSearch = '';
+                                          ensureDbObjectsLoaded(matrixConnectionId, dbName, objRule.schemaInput);
+                                        }
+                                      }
+                                    "
+                                  >
+                                    <PopoverTrigger as-child>
+                                      <button
+                                        type="button"
+                                        class="inline-flex h-6 w-5 shrink-0 items-center justify-center rounded border bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground cursor-pointer"
+                                        :title="isZh ? '从数据库勾选 Schema / 表' : 'Pick Schema / Tables from database'"
+                                      >
+                                        <ChevronDown class="h-3 w-3" />
+                                      </button>
+                                    </PopoverTrigger>
+                                    <PopoverContent align="start" class="w-72 p-2.5 space-y-2 text-xs">
+                                      <div class="flex items-center justify-between gap-1.5">
+                                        <span class="font-semibold truncate">{{ isZh ? `选择对象 (${dbName})` : `Pick Objects (${dbName})` }}</span>
+                                        <button
+                                          type="button"
+                                          class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground cursor-pointer"
+                                          :disabled="isLoadingTablesForRule(objRule)"
+                                          @click="ensureDbObjectsLoaded(matrixConnectionId, dbName, objRule.schemaInput, true)"
+                                        >
+                                          <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': isLoadingTablesForRule(objRule) }" />
+                                          <span>{{ isZh ? "刷新" : "Refresh" }}</span>
+                                        </button>
+                                      </div>
+
+                                      <div v-if="matrixSupportsSchemas" class="space-y-1">
+                                        <div class="text-[11px] text-muted-foreground">{{ isZh ? "Schema 范围（点击切换）：" : "Schema scope:" }}</div>
+                                        <div class="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
+                                          <button
+                                            v-for="sch in ['*', ...discoveredSchemasForDb(dbName)]"
+                                            :key="`grp-${objRule.uid}-sch-${sch}`"
+                                            type="button"
+                                            class="rounded border px-1.5 py-0.5 font-mono text-[11px] cursor-pointer transition-colors"
+                                            :class="objRule.schemaInput.trim().toLowerCase() === sch.toLowerCase() ? 'dbx-choice-selected font-medium' : 'bg-background hover:bg-muted/50'"
+                                            @click="updateMatrixObjectRuleSchema(objRule.uid, sch)"
+                                          >
+                                            {{ sch === "*" ? (isZh ? "* 全部Schema" : "* All") : sch }}
+                                          </button>
+                                        </div>
+                                      </div>
+
+                                      <Input v-model="objectTablePickerSearch" class="h-7 text-xs font-mono" :placeholder="isZh ? '搜索表或视图名...' : 'Filter tables / views...'" />
+
+                                      <button
+                                        type="button"
+                                        class="flex w-full items-center justify-between rounded-md border px-2.5 py-1.5 text-left font-mono text-[11px] cursor-pointer transition-colors"
+                                        :class="isRuleTableSelected(objRule, '*') ? 'dbx-choice-selected font-medium' : 'bg-background hover:bg-muted/50'"
+                                        @click="toggleMatrixObjectRuleTableChoice(objRule, '*')"
+                                      >
+                                        <span>{{ isZh ? "* 全部表与视图 (整 Schema)" : "* All Tables & Views" }}</span>
+                                        <Check v-if="isRuleTableSelected(objRule, '*')" class="h-3.5 w-3.5 shrink-0 text-primary" />
+                                      </button>
+
+                                      <div class="max-h-48 overflow-y-auto divide-y rounded-md border">
+                                        <div v-if="isLoadingTablesForRule(objRule)" class="px-3 py-4 text-center text-muted-foreground">
+                                          <Loader2 class="h-3.5 w-3.5 animate-spin inline mr-1" />
+                                          <span>{{ isZh ? "正在读取表清单..." : "Loading tables..." }}</span>
+                                        </div>
+                                        <div v-else-if="discoveredTablesForRule(objRule).length === 0" class="px-3 py-4 text-center text-muted-foreground">
+                                          {{ isZh ? "暂无枚举结果，可直接在输入框填写表名或 tmp_* 通配符" : "No tables listed; enter names or tmp_* wildcards directly" }}
+                                        </div>
+                                        <button
+                                          v-for="tbl in discoveredTablesForRule(objRule)"
+                                          :key="`grp-${objRule.uid}-tbl-${tbl}`"
+                                          type="button"
+                                          class="flex w-full items-center justify-between px-2.5 py-1.5 text-left font-mono text-[11px] cursor-pointer transition-colors"
+                                          :class="isRuleTableSelected(objRule, tbl) ? 'bg-primary/10 text-primary font-medium' : 'hover:bg-muted/40'"
+                                          @click="toggleMatrixObjectRuleTableChoice(objRule, tbl)"
+                                        >
+                                          <span class="truncate">{{ tbl }}</span>
+                                          <Check v-if="isRuleTableSelected(objRule, tbl)" class="h-3.5 w-3.5 shrink-0 text-primary" />
+                                        </button>
+                                      </div>
+
+                                      <p class="text-[11px] text-muted-foreground leading-snug">
+                                        {{ isZh ? "支持多选表名或手动输入 * 通配符（如 tmp_*），多条规则按白名单并集生效。" : "Multi-select tables or type * wildcards (e.g. tmp_*); rules combine via union." }}
+                                      </p>
+                                    </PopoverContent>
+                                  </Popover>
+                                </div>
+                              </td>
+                              <td v-for="col in matrixPermColumns" :key="`grp-${objRule.uid}-${col.key}`" class="px-1.5 py-1 text-center align-middle">
+                                <div class="flex h-6 items-center justify-center">
+                                  <Switch :model-value="objRule.perms[col.key]" size="sm" @update:model-value="(val) => setMatrixObjectRuleCell(objRule.uid, col.key, Boolean(val))" />
+                                </div>
+                              </td>
+                              <td class="px-2 py-1 text-center align-middle whitespace-nowrap">
+                                <div class="flex h-6 items-center justify-center">
+                                  <Select v-if="hasAnyPerm(objRule.perms)" :model-value="objRule.clearanceLevel" @update:model-value="(val) => setMatrixObjectRuleClearance(objRule.uid, val)">
+                                    <SelectTrigger size="sm" :class="`h-6 data-[size=sm]:h-6 w-[106px] py-0 px-2 text-[11px] bg-background ${teamSelectTriggerClass}`"><SelectValue /></SelectTrigger>
+                                    <SelectContent>
+                                      <SelectItem value="L1" class="text-xs">{{ isZh ? "L1 仅脱敏" : "L1 Masked" }}</SelectItem>
+                                      <SelectItem value="L2" class="text-xs">{{ isZh ? "L2 内部明文" : "L2 Internal" }}</SelectItem>
+                                      <SelectItem value="L3" class="text-xs">{{ isZh ? "L3 敏感明文" : "L3 Sensitive" }}</SelectItem>
+                                      <SelectItem value="L4" class="text-xs">{{ isZh ? "L4 机密明文" : "L4 Secret" }}</SelectItem>
+                                    </SelectContent>
+                                  </Select>
+                                  <span v-else class="inline-flex h-6 w-[106px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                                </div>
+                              </td>
+                              <td class="px-2 py-1 text-center align-middle whitespace-nowrap">
+                                <div class="flex h-6 items-center justify-center">
+                                  <TeamGrantDeadlinePicker
+                                    v-if="hasAnyPerm(objRule.perms)"
+                                    :now-unix-sec="nowUnixSec"
+                                    :is-zh="isZh"
+                                    :locale="String(locale)"
+                                    align="center"
+                                    show-preset-bar
+                                    :active-preset="rowValidityActivePreset(objRule.validity)"
+                                    :current-expires-at="rowValidityCurrentExpiresAt(objRule.validity)"
+                                    :model-value="rowValidityCurrentExpiresAt(objRule.validity)"
+                                    @select-preset="(preset) => setMatrixObjectRulePreset(objRule.uid, preset)"
+                                    @extend="(secs) => extendMatrixObjectRuleValidity(objRule.uid, secs)"
+                                    @apply="(ts) => setMatrixObjectRuleCustomTimestamp(objRule.uid, ts)"
+                                  >
+                                    <template #trigger="{ open }">
+                                      <button
+                                        type="button"
+                                        :title="rowValidityDisplayText(objRule.validity)"
+                                        class="inline-flex h-6 w-[164px] items-center justify-between gap-1.5 rounded-md border px-2 text-[11px] tabular-nums transition-colors cursor-pointer"
+                                        :class="isRowValidityTemporary(objRule.validity) ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15' : 'bg-background text-foreground hover:bg-muted/60'"
+                                      >
+                                        <span class="truncate">{{ rowValidityDisplayText(objRule.validity) }}</span>
+                                        <ChevronDown class="h-3 w-3 shrink-0 opacity-65 transition-transform duration-150" :class="{ 'rotate-180': open }" />
+                                      </button>
+                                    </template>
+                                  </TeamGrantDeadlinePicker>
+                                  <span v-else class="inline-flex h-6 w-[164px] items-center justify-center text-muted-foreground/50 select-none">-</span>
+                                </div>
+                              </td>
+                              <td class="px-3 py-1 text-right align-middle whitespace-nowrap">
+                                <div class="flex h-6 items-center justify-end gap-1">
+                                  <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyObjectRuleActionPreset(objRule.uid, 'readonly')">{{ isZh ? "只读" : "Read" }}</button>
+                                  <span class="text-muted-foreground/40">·</span>
+                                  <button type="button" class="text-[11px] text-primary hover:underline cursor-pointer" @click="applyObjectRuleActionPreset(objRule.uid, 'readwrite')">{{ isZh ? "读写" : "R/W" }}</button>
+                                  <span class="text-muted-foreground/40">·</span>
+                                  <button type="button" class="text-[11px] text-destructive/85 hover:text-destructive hover:underline cursor-pointer" @click="removeMatrixObjectRule(objRule.uid)">{{ isZh ? "移除" : "Del" }}</button>
+                                </div>
+                              </td>
+                            </tr>
+                          </template>
                         </tbody>
                       </table>
                     </div>
@@ -4552,6 +5550,7 @@ async function handleChangeOwnPassword() {
                     <td class="px-3.5 py-2.5 max-w-[240px]">
                       <Badge v-if="g.allDatabases" variant="outline" class="rounded font-mono text-[11px] px-1.5 py-0">* ({{ isZh ? "全部库" : "All DBs" }})</Badge>
                       <TruncatedTextTooltip v-else :text="g.databases.join(', ')" class="block max-w-[240px] font-mono" />
+                      <div v-if="formatGrantObjectScopeLabel(g)" class="mt-0.5 truncate font-mono text-[10px] text-primary/85" :title="formatGrantObjectScopeLabel(g)">↳ {{ formatGrantObjectScopeLabel(g) }}</div>
                     </td>
                     <td class="px-3.5 py-2.5">
                       <div class="flex flex-wrap items-center gap-1">
@@ -5216,6 +6215,7 @@ async function handleChangeOwnPassword() {
                           <td class="px-3 py-2.5 align-middle">
                             <Badge v-if="scope.isWildcard" variant="outline" class="rounded border-primary/30 bg-primary/5 px-2 py-0.5 font-mono text-[11px] font-medium text-foreground whitespace-nowrap"> * {{ isZh ? "全部数据库" : "All Databases" }} </Badge>
                             <TruncatedTextTooltip v-else :text="scope.database" class="block max-w-[180px] xl:max-w-[240px] font-mono font-medium text-foreground" />
+                            <div v-if="scope.objectScopeLabel" class="mt-0.5 max-w-[240px] truncate font-mono text-[10px] text-primary/85" :title="scope.objectScopeLabel">↳ {{ scope.objectScopeLabel }}</div>
                           </td>
                           <td class="px-3 py-2.5 align-middle">
                             <div class="flex flex-wrap items-center gap-1.5">

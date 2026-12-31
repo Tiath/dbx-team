@@ -279,7 +279,7 @@ pub async fn list_tables(
         .as_deref()
         .and_then(|value| serde_json::from_str::<dbx_core::schema::TableNameFilter>(value).ok());
     if q.exact_identity.unwrap_or(false) {
-        let result = dbx_core::schema::exact_metadata::tables(
+        let mut result = dbx_core::schema::exact_metadata::tables(
             &state.app,
             &q.connection_id,
             database,
@@ -292,6 +292,24 @@ pub async fn list_tables(
         )
         .await
         .map_err(AppError::from)?;
+        if state.app.team_runtime().is_some() {
+            let mut allowed = Vec::with_capacity(result.len());
+            for item in result {
+                if dbx_core::team::team_check_object_visibility(
+                    &state.app,
+                    &q.connection_id,
+                    database,
+                    (!schema.trim().is_empty()).then_some(schema),
+                    &item.name,
+                )
+                .await
+                .is_ok()
+                {
+                    allowed.push(item);
+                }
+            }
+            result = allowed;
+        }
         return Ok(Json(serde_json::to_value(result).map_err(|error| AppError::from(error.to_string()))?));
     }
     let result = if let Some(catalog) = external_doris_catalog(&state, &q.connection_id, q.catalog.as_deref()).await {
@@ -382,7 +400,7 @@ pub async fn list_objects(
         .and_then(|value| serde_json::from_str::<dbx_core::schema::TableNameFilter>(value).ok());
     let result = run_cancellable(&state, execution_id, async {
         if q.exact_identity.unwrap_or(false) {
-            return dbx_core::schema::exact_metadata::objects(
+            let mut objs = dbx_core::schema::exact_metadata::objects(
                 &state.app,
                 &connection_id,
                 &database,
@@ -393,7 +411,31 @@ pub async fn list_objects(
                 object_types.as_deref(),
                 table_name_filter.as_ref(),
             )
-            .await;
+            .await?;
+            if state.app.team_runtime().is_some() {
+                let mut allowed = Vec::with_capacity(objs.len());
+                for item in objs {
+                    let eff_sch = item
+                        .schema
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| (!schema.trim().is_empty()).then_some(schema.as_str()));
+                    if dbx_core::team::team_check_object_visibility(
+                        &state.app,
+                        &connection_id,
+                        &database,
+                        eff_sch,
+                        &item.name,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        allowed.push(item);
+                    }
+                }
+                objs = allowed;
+            }
+            return Ok(objs);
         }
         if let Some(catalog) = external_doris_catalog(&state, &connection_id, catalog.as_deref()).await {
             let tables = dbx_core::schema::list_doris_catalog_tables_core(
@@ -631,6 +673,17 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T, AppError>>,
 {
+    if !table.trim().is_empty() {
+        dbx_core::team::team_check_object_visibility(
+            state,
+            connection_id,
+            database,
+            (!schema.trim().is_empty()).then_some(schema),
+            table,
+        )
+        .await
+        .map_err(AppError::forbidden)?;
+    }
     let key = metadata_cache_key(connection_id, database, schema, table, catalog, facet);
     if let Ok(Some(cached)) = state.storage.load_schema_cache(&key).await {
         if let Some(value) = decode_metadata_cache(cached) {
@@ -674,6 +727,15 @@ pub async fn list_columns(
     // Exact reads revalidate the current process contract and never reuse a
     // persisted ordinary/synonym-resolved snapshot as an editing baseline.
     if q.exact_identity.unwrap_or(false) {
+        dbx_core::team::team_check_object_visibility(
+            &state.app,
+            &q.connection_id,
+            database,
+            (!schema.trim().is_empty()).then_some(schema),
+            table,
+        )
+        .await
+        .map_err(AppError::forbidden)?;
         let result = dbx_core::schema::exact_metadata::columns(
             &state.app,
             &q.connection_id,
@@ -740,6 +802,18 @@ pub async fn get_schema_diff_metadata_batch(
     State(state): State<Arc<WebState>>,
     Json(request): Json<SchemaDiffMetadataBatchRequest>,
 ) -> Result<Json<dbx_core::schema::SchemaDiffTableMetadataBatch>, AppError> {
+    let eff_sch = (!request.schema.trim().is_empty()).then_some(request.schema.as_str());
+    for tbl in &request.tables {
+        dbx_core::team::team_check_object_visibility(
+            &state.app,
+            &request.connection_id,
+            &request.database,
+            eff_sch,
+            tbl,
+        )
+        .await
+        .map_err(AppError::forbidden)?;
+    }
     let result = dbx_core::schema::get_schema_diff_metadata_batch_core(
         &state.app,
         &request.connection_id,

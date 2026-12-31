@@ -102,4 +102,80 @@ describe("grantValidity helpers", () => {
     expect(filtered[0]!.connectionId).toBe("conn-b");
     expect(filtered[0]!.scopes.map((s) => s.database)).toEqual(["sandbox"]);
   });
+
+  it("renders fine-grained schema and table objectRules in effective connection items", () => {
+    const connections: AdminConnectionSummary[] = [
+      { id: "pg-main", name: "Core PG", dbType: "postgres", database: "app" },
+      { id: "my-main", name: "Order MySQL", dbType: "mysql", database: "shop" },
+    ];
+    const myGrants: EffectiveConnectionAccess[] = [
+      {
+        connectionId: "pg-main",
+        allowed: true,
+        allDatabases: false,
+        databases: ["app"],
+        perms: READ_WRITE_PERMS,
+        databasePerms: [],
+        objectRules: [
+          {
+            allDatabases: false,
+            databases: ["app"],
+            allSchemas: false,
+            schemas: ["bi"],
+            allTables: true,
+            tables: [],
+            perms: READ_ONLY_PERMS,
+            clearanceLevel: "L1",
+            expiresAt: null,
+          },
+          {
+            allDatabases: false,
+            databases: ["app"],
+            allSchemas: false,
+            schemas: ["sandbox"],
+            allTables: false,
+            tables: ["tmp_*", "orders"],
+            perms: READ_WRITE_PERMS,
+            clearanceLevel: "L2",
+            expiresAt: 1800000000,
+          },
+        ],
+        earliestExpiresAt: 1800000000,
+      },
+      {
+        connectionId: "my-main",
+        allowed: true,
+        allDatabases: false,
+        databases: ["shop"],
+        perms: READ_ONLY_PERMS,
+        databasePerms: [],
+        objectRules: [
+          {
+            allDatabases: false,
+            databases: ["shop"],
+            allSchemas: true,
+            schemas: [],
+            allTables: false,
+            tables: ["orders"],
+            perms: READ_ONLY_PERMS,
+            clearanceLevel: "L1",
+            expiresAt: null,
+          },
+        ],
+        earliestExpiresAt: null,
+      },
+    ];
+
+    const items = buildEffectiveConnectionGrantItems(myGrants, connections, new Map(), true, "", (t) => (t === "mysql" ? "MySQL" : "PostgreSQL"));
+    expect(items).toHaveLength(2);
+    expect(items[0]!.scopes.map((s) => s.objectScopeLabel)).toEqual(["Schema: bi · *", "sandbox · tmp_*, orders"]);
+    expect(items[1]!.scopes.map((s) => s.objectScopeLabel)).toEqual(["表: orders"]);
+
+    // Search filters by schema/table objectScopeLabel too
+    const filteredByTable = buildEffectiveConnectionGrantItems(myGrants, connections, new Map(), true, "tmp_*", (t) => (t === "mysql" ? "MySQL" : "PostgreSQL"));
+    expect(filteredByTable).toHaveLength(1);
+    expect(filteredByTable[0]!.connectionId).toBe("pg-main");
+    expect(filteredByTable[0]!.scopes).toHaveLength(1);
+    expect(filteredByTable[0]!.scopes[0]!.objectScopeLabel).toBe("sandbox · tmp_*, orders");
+  });
 });

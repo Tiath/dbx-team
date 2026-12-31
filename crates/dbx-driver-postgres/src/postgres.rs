@@ -10685,6 +10685,17 @@ async fn postgres_search_path_baseline(
     Ok(baseline)
 }
 
+tokio::task_local! {
+    static STRICT_SINGLE_SCHEMA_SEARCH_PATH: bool;
+}
+
+/// Scope a future so `set_postgres_search_path` pins `search_path` strictly to `<schema>`
+/// without appending baseline schemas (`"$user", public`), preventing unqualified relation
+/// fallback across schemas when Team schema/table RBAC restrictions apply.
+pub async fn with_strict_single_schema_search_path<F: std::future::Future>(strict: bool, fut: F) -> F::Output {
+    STRICT_SINGLE_SCHEMA_SEARCH_PATH.scope(strict, fut).await
+}
+
 pub async fn set_postgres_search_path(
     client: &deadpool_postgres::Client,
     schema: &str,
@@ -10695,7 +10706,8 @@ pub async fn set_postgres_search_path(
         return Ok(0);
     };
     let client = &EncodingClient::new(client);
-    if postgres_client_uses_single_schema_search_path(client) {
+    let force_single = STRICT_SINGLE_SCHEMA_SEARCH_PATH.try_with(|v| *v).unwrap_or(false);
+    if force_single || postgres_client_uses_single_schema_search_path(client) {
         return execute_postgres_infra_statement(
             client,
             &postgres_set_single_schema_search_path_sql(schema, context),

@@ -450,10 +450,12 @@ pub async fn start_export(
     let export_id = req.export_id.clone();
     if let Some(team) = state.app.team_runtime() {
         let cfg = dbx_core::team::lookup_connection_config(&state.app, &req.connection_id).await;
-        team.authorize_and_record_export(
+        team.authorize_and_record_table_export(
             &req.connection_id,
             cfg.as_ref(),
             Some(&req.database),
+            None,
+            &req.collection,
             "EXPORT:MONGO_COLLECTION",
             &format!("MONGO EXPORT {}.{} format={:?}", req.database, req.collection, req.format),
         )

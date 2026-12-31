@@ -28,10 +28,12 @@ pub async fn start_table_export(
     let TableExportInvocation { request: mut req, xlsx_font_family } = body.request;
     if let Some(team) = state.app.team_runtime() {
         let cfg = dbx_core::team::lookup_connection_config(&state.app, &req.connection_id).await;
-        team.authorize_and_record_export(
+        team.authorize_and_record_table_export(
             &req.connection_id,
             cfg.as_ref(),
             Some(&req.database),
+            req.schema.as_deref(),
+            &req.table_name,
             "EXPORT:TABLE",
             &format!("EXPORT TABLE {}.{} format={}", req.database, req.table_name, req.format),
         )

@@ -82,6 +82,25 @@ pub struct ConnectionDatabasesResponse {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ListConnectionObjectsQuery {
+    pub database: String,
+    #[serde(default)]
+    pub schema: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionDatabaseObjectsResponse {
+    pub connection_id: String,
+    pub database: String,
+    pub supports_schemas: bool,
+    pub schemas: Vec<String>,
+    pub active_schema: Option<String>,
+    pub tables: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AdminResetPasswordRequest {
     pub new_password: String,
     #[serde(default)]
@@ -227,6 +246,156 @@ pub async fn list_connection_databases(
     }
 
     Ok(Json(ConnectionDatabasesResponse { connection_id, databases: names }))
+}
+
+pub async fn list_connection_objects(
+    State(state): State<Arc<WebState>>,
+    Path(connection_id): Path<String>,
+    Query(query): Query<ListConnectionObjectsQuery>,
+) -> Result<Json<ConnectionDatabaseObjectsResponse>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    if !actor.role.is_admin() {
+        return Err(AppError::forbidden("Administrator role required"));
+    }
+
+    let database = query.database.trim().to_string();
+    if database.is_empty() {
+        return Err(AppError::bad_request("database query parameter is required"));
+    }
+
+    let stored = state
+        .app
+        .storage
+        .load_connections()
+        .await
+        .map_err(AppError::from)?
+        .into_iter()
+        .find(|c| c.id == connection_id)
+        .ok_or_else(|| AppError::not_found(format!("Connection '{connection_id}' not found")))?;
+
+    {
+        let mut runtime_configs = state.app.configs.write().await;
+        runtime_configs.entry(connection_id.clone()).or_insert_with(|| stored.clone());
+    }
+
+    use dbx_core::models::connection::DatabaseType;
+    match stored.db_type {
+        DatabaseType::Redis => Ok(Json(ConnectionDatabaseObjectsResponse {
+            connection_id,
+            database,
+            supports_schemas: false,
+            schemas: Vec::new(),
+            active_schema: None,
+            tables: Vec::new(),
+        })),
+        DatabaseType::MongoDb
+        | DatabaseType::DynamoDb
+        | DatabaseType::Elasticsearch
+        | DatabaseType::Easysearch
+        | DatabaseType::Solr
+        | DatabaseType::CouchDb
+        | DatabaseType::Meilisearch => {
+            if !state.app.is_connection_open(&connection_id).await {
+                state.app.get_or_create_pool(&connection_id, None).await.map_err(AppError::from)?;
+            }
+            let collections = dbx_core::document_ops::list_collections_core(&state.app, &connection_id, &database)
+                .await
+                .map_err(AppError::from)?
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
+            Ok(Json(ConnectionDatabaseObjectsResponse {
+                connection_id,
+                database,
+                supports_schemas: false,
+                schemas: Vec::new(),
+                active_schema: None,
+                tables: collections,
+            }))
+        }
+        _ => {
+            let model = dbx_core::team::resolve_namespace_model(stored.db_type, Some(&stored));
+            if model.is_three_tier() {
+                let schemas = dbx_core::schema::list_schemas_core(&state.app, &connection_id, &database)
+                    .await
+                    .map_err(AppError::from)?;
+                let requested_schema = query.schema.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let active_schema = if let Some(req_sch) = requested_schema {
+                    Some(
+                        schemas
+                            .iter()
+                            .find(|s| s.eq_ignore_ascii_case(req_sch))
+                            .cloned()
+                            .unwrap_or_else(|| req_sch.to_string()),
+                    )
+                } else if let Some(def_sch) = model.default_schema() {
+                    schemas
+                        .iter()
+                        .find(|s| s.eq_ignore_ascii_case(def_sch))
+                        .cloned()
+                        .or_else(|| schemas.first().cloned())
+                        .or_else(|| Some(def_sch.to_string()))
+                } else {
+                    schemas.first().cloned()
+                };
+
+                let tables = if let Some(ref sch) = active_schema {
+                    dbx_core::schema::list_tables_core(
+                        &state.app,
+                        &connection_id,
+                        &database,
+                        sch,
+                        None,
+                        Some(1000),
+                        Some(0),
+                        None,
+                        None,
+                    )
+                    .await
+                    .map_err(AppError::from)?
+                    .into_iter()
+                    .map(|t| t.name)
+                    .collect()
+                } else {
+                    Vec::new()
+                };
+                Ok(Json(ConnectionDatabaseObjectsResponse {
+                    connection_id,
+                    database,
+                    supports_schemas: true,
+                    schemas,
+                    active_schema,
+                    tables,
+                }))
+            } else {
+                let tables = dbx_core::schema::list_tables_core(
+                    &state.app,
+                    &connection_id,
+                    &database,
+                    &database,
+                    None,
+                    Some(1000),
+                    Some(0),
+                    None,
+                    None,
+                )
+                .await
+                .map_err(AppError::from)?
+                .into_iter()
+                .map(|t| t.name)
+                .collect();
+                Ok(Json(ConnectionDatabaseObjectsResponse {
+                    connection_id,
+                    database,
+                    supports_schemas: false,
+                    schemas: Vec::new(),
+                    active_schema: None,
+                    tables,
+                }))
+            }
+        }
+    }
 }
 
 pub async fn list_users(State(state): State<Arc<WebState>>) -> Result<Json<Vec<TeamUser>>, AppError> {
@@ -448,6 +617,8 @@ pub async fn upsert_grant(
     let actor = team.require_principal().map_err(AppError::unauthorized)?;
     let grant = team.iam.upsert_grant(input, &actor.username).map_err(AppError::bad_request)?;
     let scope_desc = if grant.all_databases { "*".to_string() } else { grant.databases.join(",") };
+    let schema_desc = if grant.all_schemas { "*".to_string() } else { grant.schemas.join(",") };
+    let table_desc = if grant.all_tables { "*".to_string() } else { grant.tables.join(",") };
     let expiry_desc = grant.expires_at.map_or_else(|| "permanent".to_string(), |ts| format!("expires_at={ts}"));
     team.audit
         .record_management_event(
@@ -455,9 +626,11 @@ pub async fn upsert_grant(
             AuditCategory::Management,
             "IAM:UPSERT_GRANT",
             &format!(
-                "Granted connection='{}' dbs='{}' to {}:{} (query={}, dml={}, ddl={}, export={}, admin={}, clearance={}, {})",
+                "Granted connection='{}' dbs='{}' schemas='{}' tables='{}' to {}:{} (query={}, dml={}, ddl={}, export={}, admin={}, clearance={}, {})",
                 grant.connection_id,
                 scope_desc,
+                schema_desc,
+                table_desc,
                 grant.subject_type.as_str(),
                 grant.subject_id,
                 grant.perms.can_query,

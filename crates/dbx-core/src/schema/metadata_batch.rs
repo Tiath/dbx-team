@@ -44,6 +44,10 @@ pub(crate) async fn load_with_concurrency(
     if tables.len() > MAX_TABLES {
         return Err(format!("Metadata batch exceeds {MAX_TABLES} tables"));
     }
+    for table in &tables {
+        crate::team::team_check_object_visibility(state, &connection_id, &database, Some(&table.schema), &table.name)
+            .await?;
+    }
     if columns_and_indexes_only {
         let [table] = tables.as_slice() else { return Ok(Vec::new()) };
         if database.is_empty() || table.name.is_empty() || (!table.schema.is_empty() && table.schema != database) {

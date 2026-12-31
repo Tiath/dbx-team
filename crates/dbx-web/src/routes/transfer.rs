@@ -122,33 +122,99 @@ async fn enforce_team_transfer_policy(state: &WebState, req: &TransferRequest) -
 
     if !actor.role.is_admin() {
         let src_base = dbx_core::team::base_connection_id(&req.source_connection_id);
+        let src_cfg = dbx_core::team::lookup_connection_config(&state.app, src_base).await;
+        let src_is_3t = src_cfg.as_ref().is_some_and(|c| dbx_core::team::supports_schema_hierarchy(c.db_type, Some(c)));
+        let src_schema_opt = (!req.source_schema.trim().is_empty()).then_some(req.source_schema.trim());
         let src_access = team.iam.effective_access(&actor.user_id, actor.role, src_base).map_err(AppError::internal)?;
-        if !src_access.allows_operation(src_db_opt, dbx_core::team::OperationPerm::Query) {
-            return Err(AppError::forbidden(format!(
-                "Permission denied: query permission is required on source database '{}'",
-                req.source_database
-            )));
-        }
-        if transfers_data && !src_access.allows_operation(src_db_opt, dbx_core::team::OperationPerm::Export) {
-            return Err(AppError::forbidden(format!(
-                "Permission denied: export permission is required to transfer table data from '{}'",
-                req.source_database
-            )));
-        }
 
         let dst_base = dbx_core::team::base_connection_id(&req.target_connection_id);
+        let dst_cfg = dbx_core::team::lookup_connection_config(&state.app, dst_base).await;
+        let dst_is_3t = dst_cfg.as_ref().is_some_and(|c| dbx_core::team::supports_schema_hierarchy(c.db_type, Some(c)));
+        let dst_schema_opt = (!req.target_schema.trim().is_empty()).then_some(req.target_schema.trim());
         let dst_access = team.iam.effective_access(&actor.user_id, actor.role, dst_base).map_err(AppError::internal)?;
-        if transfers_ddl && !dst_access.allows_operation(dst_db_opt, dbx_core::team::OperationPerm::Ddl) {
-            return Err(AppError::forbidden(format!(
-                "Permission denied: ddl permission is required on target database '{}'",
-                req.target_database
-            )));
-        }
-        if transfers_data && !dst_access.allows_operation(dst_db_opt, dbx_core::team::OperationPerm::Dml) {
-            return Err(AppError::forbidden(format!(
-                "Permission denied: dml permission is required on target database '{}'",
-                req.target_database
-            )));
+
+        if req.tables.is_empty() || has_non_table_objects {
+            if !src_access.allows_operation(src_db_opt, dbx_core::team::OperationPerm::Query) {
+                return Err(AppError::forbidden(format!(
+                    "Permission denied: database-wide query permission is required on source database '{}'",
+                    req.source_database
+                )));
+            }
+            if transfers_data && !src_access.allows_operation(src_db_opt, dbx_core::team::OperationPerm::Export) {
+                return Err(AppError::forbidden(format!(
+                    "Permission denied: database-wide export permission is required to transfer all tables from '{}'",
+                    req.source_database
+                )));
+            }
+            if transfers_ddl && !dst_access.allows_operation(dst_db_opt, dbx_core::team::OperationPerm::Ddl) {
+                return Err(AppError::forbidden(format!(
+                    "Permission denied: database-wide ddl permission is required on target database '{}'",
+                    req.target_database
+                )));
+            }
+            if transfers_data && !dst_access.allows_operation(dst_db_opt, dbx_core::team::OperationPerm::Dml) {
+                return Err(AppError::forbidden(format!(
+                    "Permission denied: database-wide dml permission is required on target database '{}'",
+                    req.target_database
+                )));
+            }
+        } else {
+            for tbl in &req.tables {
+                if !src_access.allows_object_operation(
+                    src_db_opt,
+                    src_schema_opt,
+                    tbl,
+                    src_is_3t,
+                    dbx_core::team::OperationPerm::Query,
+                ) {
+                    return Err(AppError::forbidden(format!(
+                        "Permission denied: query permission is not granted on source table '{}' in '{}'",
+                        tbl, req.source_database
+                    )));
+                }
+                if transfers_data
+                    && !src_access.allows_object_operation(
+                        src_db_opt,
+                        src_schema_opt,
+                        tbl,
+                        src_is_3t,
+                        dbx_core::team::OperationPerm::Export,
+                    )
+                {
+                    return Err(AppError::forbidden(format!(
+                        "Permission denied: export permission is not granted on source table '{}' in '{}'",
+                        tbl, req.source_database
+                    )));
+                }
+                if transfers_ddl
+                    && !dst_access.allows_object_operation(
+                        dst_db_opt,
+                        dst_schema_opt,
+                        tbl,
+                        dst_is_3t,
+                        dbx_core::team::OperationPerm::Ddl,
+                    )
+                {
+                    return Err(AppError::forbidden(format!(
+                        "Permission denied: ddl permission is not granted on target table '{}' in '{}'",
+                        tbl, req.target_database
+                    )));
+                }
+                if transfers_data
+                    && !dst_access.allows_object_operation(
+                        dst_db_opt,
+                        dst_schema_opt,
+                        tbl,
+                        dst_is_3t,
+                        dbx_core::team::OperationPerm::Dml,
+                    )
+                {
+                    return Err(AppError::forbidden(format!(
+                        "Permission denied: dml permission is not granted on target table '{}' in '{}'",
+                        tbl, req.target_database
+                    )));
+                }
+            }
         }
     }
 

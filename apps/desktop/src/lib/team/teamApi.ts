@@ -166,6 +166,10 @@ export interface ConnectionGrant {
   subjectId: string;
   allDatabases: boolean;
   databases: string[];
+  allSchemas?: boolean;
+  schemas?: string[];
+  allTables?: boolean;
+  tables?: string[];
   perms: PermSet;
   clearanceLevel?: SensitivityLevel;
   expiresAt?: number | null;
@@ -181,6 +185,10 @@ export interface SaveConnectionGrantInput {
   subjectId: string;
   allDatabases: boolean;
   databases: string[];
+  allSchemas?: boolean;
+  schemas?: string[];
+  allTables?: boolean;
+  tables?: string[];
   perms: PermSet;
   clearanceLevel?: SensitivityLevel;
   expiresAt?: number | null;
@@ -188,6 +196,18 @@ export interface SaveConnectionGrantInput {
 
 export interface DatabaseScopedPerm {
   database: string;
+  perms: PermSet;
+  clearanceLevel?: SensitivityLevel;
+  expiresAt?: number | null;
+}
+
+export interface ScopedObjectPermRule {
+  allDatabases: boolean;
+  databases: string[];
+  allSchemas: boolean;
+  schemas: string[];
+  allTables: boolean;
+  tables: string[];
   perms: PermSet;
   clearanceLevel?: SensitivityLevel;
   expiresAt?: number | null;
@@ -202,6 +222,7 @@ export interface EffectiveConnectionAccess {
   allDatabasesPerms?: PermSet;
   allDatabasesClearance?: SensitivityLevel;
   databasePerms?: DatabaseScopedPerm[];
+  objectRules?: ScopedObjectPermRule[];
   earliestExpiresAt?: number | null;
   allDatabasesExpiresAt?: number | null;
 }
@@ -209,6 +230,15 @@ export interface EffectiveConnectionAccess {
 export interface ConnectionDatabasesResponse {
   connectionId: string;
   databases: string[];
+}
+
+export interface ConnectionDatabaseObjectsResponse {
+  connectionId: string;
+  database: string;
+  supportsSchemas: boolean;
+  schemas: string[];
+  activeSchema?: string | null;
+  tables: string[];
 }
 
 export interface TeamSessionInfo {
@@ -357,6 +387,14 @@ export function fetchConnectionsSummary(): Promise<AdminConnectionSummary[]> {
 
 export function fetchConnectionDatabases(connectionId: string): Promise<ConnectionDatabasesResponse> {
   return requestJson<ConnectionDatabasesResponse>(`/api/team/connections/${encodeURIComponent(connectionId)}/databases`);
+}
+
+export function fetchConnectionObjects(connectionId: string, database: string, schema?: string): Promise<ConnectionDatabaseObjectsResponse> {
+  const params = new URLSearchParams({ database });
+  if (schema && schema.trim()) {
+    params.set("schema", schema.trim());
+  }
+  return requestJson<ConnectionDatabaseObjectsResponse>(`/api/team/connections/${encodeURIComponent(connectionId)}/objects?${params.toString()}`);
 }
 
 export function fetchTeamUsers(): Promise<TeamUser[]> {

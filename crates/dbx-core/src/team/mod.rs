@@ -11,6 +11,7 @@ pub mod object_store;
 pub mod principal;
 pub mod runtime;
 pub mod storage_sync;
+pub mod table_rbac;
 
 #[cfg(test)]
 mod tests;
@@ -29,10 +30,10 @@ pub use cluster::{
     BACKUP_LEADER_LEASE_KEY, CLUSTER_NOTIFY_CHANNEL, DEFAULT_POD_LEASE_TTL_MS,
 };
 pub use iam::{
-    AuthFailure, ConnectionGrant, CreateTeamUserInput, DataMaskingRule, DatabaseScopedPerm, EffectiveConnectionAccess,
-    GrantSubjectType, IssuedTeamMcpToken, MaskingAlgorithm, SaveConnectionGrantInput, SaveDataMaskingRuleInput,
-    SaveTeamGroupInput, TeamGroup, TeamIamStore, TeamMaskingPolicy, TeamMcpTokenInfo, TeamSessionInfo, TeamUser,
-    TeamWatermarkSettings, UnresolvedQueryMode, UpdateTeamUserInput,
+    wildcard_pattern_matches, AuthFailure, ConnectionGrant, CreateTeamUserInput, DataMaskingRule, DatabaseScopedPerm,
+    EffectiveConnectionAccess, GrantSubjectType, IssuedTeamMcpToken, MaskingAlgorithm, SaveConnectionGrantInput,
+    SaveDataMaskingRuleInput, SaveTeamGroupInput, ScopedObjectPermRule, TeamGroup, TeamIamStore, TeamMaskingPolicy,
+    TeamMcpTokenInfo, TeamSessionInfo, TeamUser, TeamWatermarkSettings, UnresolvedQueryMode, UpdateTeamUserInput,
 };
 pub use masking::{
     apply_partial_mask, sanitize_sensitive_error_text, CompiledMaskingEngine, MaskingOutcomeSummary, ResolvedRowMasker,
@@ -48,13 +49,18 @@ pub use principal::{
 pub use runtime::{
     backend_error_audit_text, base_connection_id, canonical_team_db_type, lookup_connection_config, team_audit_op,
     team_begin_mongo, team_begin_mongo_aggregate, team_begin_mongo_run_command, team_begin_operation, team_begin_redis,
-    team_begin_sql, team_begin_sql_batch, team_check_sql_permission_only, team_check_table_or_collection_laundering,
-    team_finish_batch_tickets, team_finish_ok, team_finish_result, team_mask_document_query_result,
-    team_mask_json_documents, team_mask_mongo_distinct_result, team_plan_sql_masking, team_postprocess_sql_outcome,
-    team_resolve_snapshot_masker, team_resolve_table_export_masker, team_sanitize_error_string, TeamRuntime,
-    TeamRuntimeConfig,
+    team_begin_sql, team_begin_sql_batch, team_check_object_operation, team_check_object_visibility,
+    team_check_sql_permission_only, team_check_table_or_collection_laundering, team_finish_batch_tickets,
+    team_finish_ok, team_finish_result, team_mask_document_query_result, team_mask_json_documents,
+    team_mask_mongo_distinct_result, team_plan_sql_masking, team_postgres_strict_schema_context,
+    team_postprocess_sql_outcome, team_resolve_snapshot_masker, team_resolve_table_export_masker,
+    team_sanitize_error_string, TeamRuntime, TeamRuntimeConfig,
 };
 pub use storage_sync::{StoragePullReport, StorageReplicator, REPLICATED_STORAGE_TABLES};
+pub use table_rbac::{
+    resolve_namespace_model, resolve_parts_to_table_ref, supports_schema_hierarchy, validate_sql_table_rbac,
+    ResolvedTableRef, SchemaNamespaceModel,
+};
 
 pub fn gunzip_bytes(data: &[u8]) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
