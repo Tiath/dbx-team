@@ -332,6 +332,40 @@ pub async fn execute_import(
 
     let import_id = req.import_id.clone();
     if let Some(team) = state.app.team_runtime() {
+        let schema_opt = (!req.schema.trim().is_empty()).then_some(req.schema.as_str());
+        let needs_ddl = req.create_table || matches!(req.mode, dbx_core::table_import::TableImportMode::Truncate);
+        if needs_ddl {
+            if let Err(err) = dbx_core::team::team_check_object_operation(
+                &state.app,
+                &req.connection_id,
+                &req.database,
+                schema_opt,
+                &req.table,
+                dbx_core::team::OperationPerm::Ddl,
+            )
+            .await
+            {
+                if !req.retain_source {
+                    cleanup_uploaded_import_source(&req.file_path).await;
+                }
+                return Err(AppError::forbidden(err));
+            }
+        }
+        if let Err(err) = dbx_core::team::team_check_object_operation(
+            &state.app,
+            &req.connection_id,
+            &req.database,
+            schema_opt,
+            &req.table,
+            dbx_core::team::OperationPerm::Dml,
+        )
+        .await
+        {
+            if !req.retain_source {
+                cleanup_uploaded_import_source(&req.file_path).await;
+            }
+            return Err(AppError::forbidden(err));
+        }
         team.claim_handle("import", &import_id);
     }
 

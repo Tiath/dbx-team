@@ -440,6 +440,18 @@ pub async fn list_collections_core(
         }
     }
     .await;
+    let mut res = res;
+    if let Ok(ref mut items) = res {
+        if let (Some(team), Some(principal)) = (state.team_runtime(), crate::team::current_principal()) {
+            if !principal.is_system && principal.role != crate::team::TeamRole::Admin {
+                let base_id = crate::team::base_connection_id(connection_id);
+                let access = team.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+                if !access.allows_all_objects_in_schema(database, None, false) {
+                    items.retain(|info| access.allows_listed_object(database, None, &info.name, false));
+                }
+            }
+        }
+    }
     crate::team::team_finish_result(state, ticket, &res, false, |items| (None, Some(items.len() as u64)));
     res
 }

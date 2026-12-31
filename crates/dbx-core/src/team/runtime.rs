@@ -32,6 +32,7 @@ use super::principal::{
     TeamMcpMode, TeamRole,
 };
 use super::storage_sync::StorageReplicator;
+use super::table_rbac::{supports_schema_hierarchy, validate_sql_table_rbac};
 
 const HANDLE_TTL_SECS: i64 = 24 * 3600;
 const MAX_TRACKED_HANDLES: usize = 32_768;
@@ -500,7 +501,9 @@ impl TeamRuntime {
         let mut maybe_deny = self.check_mcp_principal_operation(&principal, classified.perm).err();
         if maybe_deny.is_none() && !principal.is_system && principal.role != TeamRole::Admin {
             let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
-            maybe_deny = validate_sql_access(&principal, &access, config, database, sql, classified).err();
+            maybe_deny =
+                validate_sql_table_rbac(&principal, &access, config, database, schema, sql, classified, origin, false)
+                    .err();
         }
         if maybe_deny.is_none() && !principal.is_system {
             let engine = self.masking_engine_for(&principal);
@@ -709,7 +712,12 @@ impl TeamRuntime {
         let mut maybe_deny = self.check_mcp_principal_operation(&principal, classified.perm).err();
         if maybe_deny.is_none() && !principal.is_system && principal.role != TeamRole::Admin {
             let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
-            if !access.allows_operation(auth_db_clean, classified.perm) {
+            let op_allowed = if origin == "system_metadata" && classified.perm == OperationPerm::Query {
+                access.allows_any_object_operation(auth_db_clean, OperationPerm::Query)
+            } else {
+                access.allows_operation(auth_db_clean, classified.perm)
+            };
+            if !op_allowed {
                 maybe_deny = Some(if !access.allowed {
                     format!(
                         "Permission denied: user '{}' is not authorized to access connection '{}'",
@@ -801,7 +809,12 @@ impl TeamRuntime {
         let mut maybe_deny = self.check_mcp_principal_operation(&principal, OperationPerm::Export).err();
         if maybe_deny.is_none() && !principal.is_system && principal.role != TeamRole::Admin {
             let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
-            if !access.allows_operation(database, OperationPerm::Export) {
+            let allowed = if matches!(export_kind, "EXPORT:LOB" | "EXPORT:SNAPSHOT") {
+                access.allows_any_object_operation(database, OperationPerm::Export)
+            } else {
+                access.allows_operation(database, OperationPerm::Export)
+            };
+            if !allowed {
                 maybe_deny = Some(format!(
                     "Permission denied: export permission is not granted on connection '{}' database '{}'",
                     conn_name, db_name
@@ -865,6 +878,180 @@ impl TeamRuntime {
             db_host,
             database_name: db_name.to_string(),
             schema_name: String::new(),
+            operation_perm: OperationPerm::Export,
+            statement_type: export_kind.to_string(),
+            statement_text: detail.to_string(),
+            execution_id: None,
+        };
+        self.audit.record_immediate(start, AuditDecision::Allowed, None, AuditStatus::Ok, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_and_record_table_export(
+        &self,
+        connection_id: &str,
+        config: Option<&ConnectionConfig>,
+        database: Option<&str>,
+        schema: Option<&str>,
+        table_name: &str,
+        export_kind: &str,
+        detail: &str,
+    ) -> Result<(), String> {
+        let base_id = base_connection_id(connection_id);
+        let principal = self.require_principal()?;
+        let (conn_name, db_type_str, db_host) = describe_connection(base_id, config);
+        let db_name = database.unwrap_or("");
+        let schema_name = schema.unwrap_or("");
+        let db_type = config.map(|c| c.db_type).unwrap_or(DatabaseType::Mysql);
+        let is_three_tier = supports_schema_hierarchy(db_type, config);
+
+        let audit_source = effective_audit_source(&principal, "export");
+        let mut maybe_deny = self.check_mcp_principal_operation(&principal, OperationPerm::Export).err();
+        if maybe_deny.is_none() && !principal.is_system && principal.role != TeamRole::Admin {
+            let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+            if !access.allows_object_operation(database, schema, table_name, is_three_tier, OperationPerm::Query) {
+                maybe_deny = Some(format!(
+                    "Permission denied: 'query' permission is not granted on table '{}' in database '{}'",
+                    table_name, db_name
+                ));
+            } else if !access.allows_object_operation(
+                database,
+                schema,
+                table_name,
+                is_three_tier,
+                OperationPerm::Export,
+            ) {
+                maybe_deny = Some(format!(
+                    "Permission denied: 'export' permission is not granted on table '{}' in database '{}'",
+                    table_name, db_name
+                ));
+            }
+        }
+        if maybe_deny.is_none() && !principal.is_system && export_kind == "EXPORT:MONGO_COLLECTION" {
+            let engine = self.masking_engine_for(&principal);
+            if engine.is_active_for_connection(base_id) {
+                let db_opt = if db_name.trim().is_empty() { None } else { Some(db_name.trim()) };
+                let clearance = self.effective_clearance_for(&principal, base_id, db_opt)?;
+                if let Some(req_lvl) =
+                    engine.table_or_wildcard_restricted_level(base_id, db_name, schema, table_name, clearance)
+                {
+                    maybe_deny = Some(format!(
+                        "Data masking protection: native export ({export_kind}) on '{table_name}' is blocked because sensitive field rules apply (requires {} plaintext clearance, current {})",
+                        req_lvl.as_str(),
+                        clearance.as_str()
+                    ));
+                }
+            }
+        }
+        if let Some(reason) = maybe_deny {
+            let start = AuditStartInput {
+                principal,
+                category: AuditCategory::Export,
+                source: audit_source,
+                origin: "user".to_string(),
+                connection_id: base_id.to_string(),
+                connection_name: conn_name,
+                db_type: db_type_str,
+                db_host,
+                database_name: db_name.to_string(),
+                schema_name: schema_name.to_string(),
+                operation_perm: OperationPerm::Export,
+                statement_type: export_kind.to_string(),
+                statement_text: detail.to_string(),
+                execution_id: None,
+            };
+            self.audit.record_immediate(
+                start,
+                AuditDecision::Denied,
+                Some(&reason),
+                AuditStatus::Denied,
+                Some(&reason),
+            )?;
+            return Err(reason);
+        }
+
+        let start = AuditStartInput {
+            principal,
+            category: AuditCategory::Export,
+            source: audit_source,
+            origin: "user".to_string(),
+            connection_id: base_id.to_string(),
+            connection_name: conn_name,
+            db_type: db_type_str,
+            db_host,
+            database_name: db_name.to_string(),
+            schema_name: schema_name.to_string(),
+            operation_perm: OperationPerm::Export,
+            statement_type: export_kind.to_string(),
+            statement_text: detail.to_string(),
+            execution_id: None,
+        };
+        self.audit.record_immediate(start, AuditDecision::Allowed, None, AuditStatus::Ok, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_and_record_query_export(
+        &self,
+        connection_id: &str,
+        config: Option<&ConnectionConfig>,
+        database: &str,
+        schema: Option<&str>,
+        sql: &str,
+        export_kind: &str,
+        detail: &str,
+    ) -> Result<(), String> {
+        let base_id = base_connection_id(connection_id);
+        let principal = self.require_principal()?;
+        let (conn_name, db_type_str, db_host) = describe_connection(base_id, config);
+        let db_type = config.map(|c| c.db_type).unwrap_or(DatabaseType::Mysql);
+        let classified = classify_sql(sql, db_type);
+
+        let audit_source = effective_audit_source(&principal, "export");
+        let mut maybe_deny = self.check_mcp_principal_operation(&principal, OperationPerm::Export).err();
+        if maybe_deny.is_none() && !principal.is_system && principal.role != TeamRole::Admin {
+            let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+            maybe_deny =
+                validate_sql_table_rbac(&principal, &access, config, database, schema, sql, classified, "user", true)
+                    .err();
+        }
+        if let Some(reason) = maybe_deny {
+            let start = AuditStartInput {
+                principal,
+                category: AuditCategory::Export,
+                source: audit_source,
+                origin: "user".to_string(),
+                connection_id: base_id.to_string(),
+                connection_name: conn_name,
+                db_type: db_type_str,
+                db_host,
+                database_name: database.to_string(),
+                schema_name: schema.unwrap_or("").to_string(),
+                operation_perm: OperationPerm::Export,
+                statement_type: export_kind.to_string(),
+                statement_text: detail.to_string(),
+                execution_id: None,
+            };
+            self.audit.record_immediate(
+                start,
+                AuditDecision::Denied,
+                Some(&reason),
+                AuditStatus::Denied,
+                Some(&reason),
+            )?;
+            return Err(reason);
+        }
+
+        let start = AuditStartInput {
+            principal,
+            category: AuditCategory::Export,
+            source: audit_source,
+            origin: "user".to_string(),
+            connection_id: base_id.to_string(),
+            connection_name: conn_name,
+            db_type: db_type_str,
+            db_host,
+            database_name: database.to_string(),
+            schema_name: schema.unwrap_or("").to_string(),
             operation_perm: OperationPerm::Export,
             statement_type: export_kind.to_string(),
             statement_text: detail.to_string(),
@@ -949,50 +1136,28 @@ fn validate_sql_access(
     sql: &str,
     classified: ClassifiedOperation,
 ) -> Result<(), String> {
-    if !access.allowed {
-        return Err(format!(
-            "Permission denied: user '{}' has no access to connection '{}'",
-            principal.username, access.connection_id
-        ));
-    }
-    let db_opt = if database.trim().is_empty() { None } else { Some(database.trim()) };
-    if !access.allows_database(db_opt) {
-        return Err(format!(
-            "Permission denied: database '{}' is not in the authorized scope for user '{}'",
-            database, principal.username
-        ));
-    }
-    if !access.allows_operation(db_opt, classified.perm) {
-        return Err(format!(
-            "Permission denied: '{}' permission is required for {} statement on database '{}'",
-            classified.perm.as_str(),
-            classified.statement_type,
-            database
-        ));
-    }
+    validate_sql_table_rbac(principal, access, config, database, None, sql, classified, "user", false)
+}
 
-    // For MySQL / StarRocks / Doris connections, validate every cross-database object reference
-    // (`USE other_db`, `FROM other_db.tbl`, `JOIN other_db.tbl`, `UPDATE other_db.tbl`, etc.)
-    // against both database visibility and per-database action permissions.
-    let is_mysql_family = config.is_none_or(|cfg| {
-        cfg.is_starrocks()
-            || cfg.is_doris()
-            || matches!(cfg.db_type, DatabaseType::Mysql | DatabaseType::StarRocks | DatabaseType::Doris)
-    });
-    if is_mysql_family && (!access.all_databases || !access.all_databases_perms.allows(classified.perm)) {
-        for ref_db in extract_mysql_referenced_databases(sql) {
-            if !access.allows_database(Some(&ref_db)) {
-                return Err(format!("Permission denied: SQL references unauthorized database '{ref_db}'"));
-            }
-            if !access.allows_operation(Some(&ref_db), classified.perm) {
-                return Err(format!(
-                    "Permission denied: '{}' permission is not granted on referenced database '{ref_db}'",
-                    classified.perm.as_str()
-                ));
+pub(crate) fn extract_mysql_use_databases(sql: &str) -> Vec<String> {
+    let stripped = strip_sql_comments_and_literals(sql);
+    let mut out = Vec::new();
+    let raw_tokens: Vec<&str> = stripped
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '(' | ')' | ';'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let unquote = |ident: &str| -> String { ident.trim_matches(|c| matches!(c, '`' | '"')).trim().to_string() };
+    for idx in 0..raw_tokens.len() {
+        if raw_tokens[idx].eq_ignore_ascii_case("USE") {
+            if let Some(target) = raw_tokens.get(idx + 1) {
+                let db = unquote(target);
+                if !db.is_empty() {
+                    out.push(db);
+                }
             }
         }
     }
-    Ok(())
+    out
 }
 
 /// Extract database names referenced via `USE <db>` or two-part object qualifiers after
@@ -1774,4 +1939,113 @@ pub fn team_resolve_snapshot_masker(
     let db_opt = if database.trim().is_empty() { None } else { Some(database.trim()) };
     let clearance = team.effective_clearance_for(&principal, base_id, db_opt)?;
     Ok(Some(engine.resolve_table_columns(base_id, database, None, "*", columns, clearance)))
+}
+
+/// Check whether the current Team principal is permitted to view/inspect a specific
+/// `(database, schema, object_name)` table/view/collection in metadata endpoints.
+pub async fn team_check_object_visibility(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    schema: Option<&str>,
+    object_name: &str,
+) -> Result<(), String> {
+    let Some(team) = state.team_runtime() else {
+        return Ok(());
+    };
+    let Some(principal) = current_principal() else {
+        return Ok(());
+    };
+    if principal.is_system || principal.role == TeamRole::Admin {
+        return Ok(());
+    }
+    let obj = object_name.trim();
+    if obj.is_empty() {
+        return Ok(());
+    }
+    let base_id = base_connection_id(connection_id);
+    let cfg = lookup_connection_config(state, base_id).await;
+    let db_type = cfg.as_ref().map(|c| c.db_type).unwrap_or(DatabaseType::Mysql);
+    let is_three_tier = supports_schema_hierarchy(db_type, cfg.as_ref());
+    let access = team.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+    if access.allows_listed_object(database, schema, obj, is_three_tier) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Permission denied: object '{}' in database '{}' is outside authorized scope for user '{}'",
+            obj, database, principal.username
+        ))
+    }
+}
+
+/// Check whether the current Team principal holds `perm` on a specific `(database, schema, object_name)`
+/// table or collection (used by table import, data compare, transfer, and collection mutations).
+pub async fn team_check_object_operation(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    schema: Option<&str>,
+    object_name: &str,
+    perm: OperationPerm,
+) -> Result<(), String> {
+    let Some(team) = state.team_runtime() else {
+        return Ok(());
+    };
+    let principal = team.require_principal()?;
+    if principal.is_system {
+        return Ok(());
+    }
+    team.check_mcp_principal_operation(&principal, perm)?;
+    if principal.role == TeamRole::Admin {
+        return Ok(());
+    }
+    let base_id = base_connection_id(connection_id);
+    let cfg = lookup_connection_config(state, base_id).await;
+    let db_type = cfg.as_ref().map(|c| c.db_type).unwrap_or(DatabaseType::Mysql);
+    let is_three_tier = supports_schema_hierarchy(db_type, cfg.as_ref());
+    let access = team.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+    let db_opt = (!database.trim().is_empty()).then_some(database.trim());
+    if access.allows_object_operation(db_opt, schema, object_name, is_three_tier, perm) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Permission denied: '{}' permission is not granted on table '{}' in database '{}' for user '{}'",
+            perm.as_str(),
+            object_name,
+            database,
+            principal.username
+        ))
+    }
+}
+
+/// When a non-admin Team user holds schema/table-restricted permissions on a PostgreSQL-family database,
+/// return `(effective_schema_to_pin, true)` so PostgreSQL execution pins `search_path` strictly to a
+/// single schema (preventing fallback to `public` or `"$user"`).
+pub fn team_postgres_strict_schema_context(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    requested_schema: Option<&str>,
+) -> (Option<String>, bool) {
+    let clean_req = requested_schema.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let Some(team) = state.team_runtime() else {
+        return (clean_req, false);
+    };
+    let Some(principal) = current_principal() else {
+        return (clean_req, false);
+    };
+    if principal.is_system || principal.role == TeamRole::Admin {
+        return (clean_req, false);
+    }
+    let base_id = base_connection_id(connection_id);
+    let Ok(access) = team.iam.effective_access(&principal.user_id, principal.role, base_id) else {
+        return (clean_req, false);
+    };
+    let db_opt = (!database.trim().is_empty()).then_some(database.trim());
+    if access.allows_operation(db_opt, OperationPerm::Query) {
+        // Unrestricted whole-database Query permission (`*.*`) — standard PG search_path applies.
+        return (clean_req, false);
+    }
+    let pinned = clean_req.or_else(|| Some("public".to_string()));
+    (pinned, true)
 }

@@ -36,10 +36,12 @@ pub async fn start_query_result_export(
     } = body.request;
     if let Some(team) = state.app.team_runtime() {
         let cfg = dbx_core::team::lookup_connection_config(&state.app, &req.connection_id).await;
-        team.authorize_and_record_export(
+        team.authorize_and_record_query_export(
             &req.connection_id,
             cfg.as_ref(),
-            Some(&req.database),
+            &req.database,
+            req.schema.as_deref(),
+            &req.sql,
             "EXPORT:QUERY_RESULT",
             &format!("EXPORT QUERY RESULT format={} sql={}", req.format, req.sql),
         )

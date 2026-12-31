@@ -79,6 +79,7 @@ pub fn add_team_routes(router: Router<Arc<WebState>>) -> Router<Arc<WebState>> {
         .route("/team/my-grants", get(routes::get_my_grants))
         .route("/team/connections-summary", get(routes::list_connections_summary))
         .route("/team/connections/{connection_id}/databases", get(routes::list_connection_databases))
+        .route("/team/connections/{connection_id}/objects", get(routes::list_connection_objects))
         .route("/team/users", get(routes::list_users).post(routes::create_user))
         .route("/team/users/{user_id}", put(routes::update_user).delete(routes::delete_user))
         .route("/team/users/{user_id}/password", post(routes::reset_user_password))
@@ -2779,6 +2780,69 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(alice_get_wm["customText"], "内部敏感数据 严禁外传");
+
+        // 3b. Fine-grained Schema & Table whitelist grant roundtrip + member forbidden on admin `/objects` discovery
+        let member_objects_forbidden = client
+            .get(format!("http://{addr}/api/team/connections/sr-prod/objects?database=analytics"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member_objects_forbidden.status(), StatusCode::FORBIDDEN);
+
+        let create_table_grant = client
+            .post(format!("http://{addr}/api/team/grants"))
+            .header(header::COOKIE, &admin_cookie)
+            .json(&serde_json::json!({
+                "connectionId": "sr-prod",
+                "subjectType": "user",
+                "subjectId": alice_id,
+                "allDatabases": false,
+                "databases": ["analytics"],
+                "allSchemas": false,
+                "schemas": ["bi"],
+                "allTables": false,
+                "tables": ["orders", "tmp_*"],
+                "perms": { "canQuery": true, "canDml": true, "canDdl": false, "canExport": false, "canAdmin": false },
+                "clearanceLevel": "L2"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_table_grant.status(), StatusCode::OK);
+        let table_grant_json: serde_json::Value = create_table_grant.json().await.unwrap();
+        let table_grant_id = table_grant_json["id"].as_str().unwrap().to_string();
+        assert_eq!(table_grant_json["allSchemas"], false);
+        assert_eq!(table_grant_json["schemas"], serde_json::json!(["bi"]));
+        assert_eq!(table_grant_json["allTables"], false);
+        assert_eq!(table_grant_json["tables"], serde_json::json!(["orders", "tmp_*"]));
+
+        let alice_table_my_grants: Vec<serde_json::Value> = client
+            .get(format!("http://{addr}/api/team/my-grants"))
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_table_my_grants.len(), 1);
+        assert_eq!(alice_table_my_grants[0]["databases"], serde_json::json!(["analytics"]));
+        let obj_rules = alice_table_my_grants[0]["objectRules"].as_array().expect("objectRules array");
+        assert_eq!(obj_rules.len(), 1);
+        assert_eq!(obj_rules[0]["allSchemas"], false);
+        assert_eq!(obj_rules[0]["schemas"], serde_json::json!(["bi"]));
+        assert_eq!(obj_rules[0]["allTables"], false);
+        assert_eq!(obj_rules[0]["tables"], serde_json::json!(["orders", "tmp_*"]));
+        assert_eq!(obj_rules[0]["clearanceLevel"], "L2");
+
+        let delete_table_grant = client
+            .delete(format!("http://{addr}/api/team/grants/{table_grant_id}"))
+            .header(header::COOKIE, &admin_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(delete_table_grant.status(), StatusCode::OK);
 
         // 4. Temporary grant lifecycle: active before TTL, immediately revoked on expiry, cleaned up via /expired
         let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;

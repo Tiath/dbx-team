@@ -3750,16 +3750,26 @@ async fn execute_sql_statement_with_options_typed_with_outcome(
     // The token is consumed by the inner call; keep a clone so a cancelled
     // statement can be reported as such instead of as a generic error.
     let cancel_token_for_observation = cancel_token.clone();
-    let mut result = crate::team::with_sql_audit_active(execute_sql_statement_with_options_typed_inner(
-        state,
-        connection_id,
-        database,
-        sql,
-        schema,
-        cancel_token,
-        options,
-        &mut transaction,
-    ))
+    let is_pg_family = db_type.is_some_and(|dt| crate::team::resolve_namespace_model(dt, None).is_postgres_family());
+    let (pg_schema_override, strict_pg_schema) = if is_pg_family {
+        crate::team::team_postgres_strict_schema_context(state, connection_id, database, schema)
+    } else {
+        (None, false)
+    };
+    let effective_exec_schema = if strict_pg_schema { pg_schema_override.as_deref() } else { schema };
+    let mut result = db::postgres::with_strict_single_schema_search_path(
+        strict_pg_schema,
+        crate::team::with_sql_audit_active(execute_sql_statement_with_options_typed_inner(
+            state,
+            connection_id,
+            database,
+            sql,
+            effective_exec_schema,
+            cancel_token,
+            options,
+            &mut transaction,
+        )),
+    )
     .await;
     crate::team::team_postprocess_sql_outcome(
         state,
@@ -6679,14 +6689,24 @@ pub async fn execute_statements(
         crate::team::team_begin_sql_batch(state, connection_id, database, schema, statements, "statements", None)
             .await?;
     let db_type = connection_database_type(state, connection_id).await;
-    let mut result = crate::team::with_sql_audit_active(execute_statements_inner(
-        state,
-        connection_id,
-        database,
-        statements,
-        schema,
-        timeout_secs,
-    ))
+    let is_pg_family = db_type.is_some_and(|dt| crate::team::resolve_namespace_model(dt, None).is_postgres_family());
+    let (pg_schema_override, strict_pg_schema) = if is_pg_family {
+        crate::team::team_postgres_strict_schema_context(state, connection_id, database, schema)
+    } else {
+        (None, false)
+    };
+    let effective_exec_schema = if strict_pg_schema { pg_schema_override.as_deref() } else { schema };
+    let mut result = db::postgres::with_strict_single_schema_search_path(
+        strict_pg_schema,
+        crate::team::with_sql_audit_active(execute_statements_inner(
+            state,
+            connection_id,
+            database,
+            statements,
+            effective_exec_schema,
+            timeout_secs,
+        )),
+    )
     .await;
     if let Some(team) = state.team_runtime() {
         let base_id = crate::team::base_connection_id(connection_id);
@@ -7418,8 +7438,22 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
         let result = match path {
             Some(BatchTransactionPath::Pg(pool)) => {
                 let cancel_context = state.get_postgres_cancel_context(pool_key).await;
-                exec_tx_pg_inner(pool, db_type, statements, schema, start, operation_budget.clone(), cancel_context)
-                    .await
+                let (pg_schema_override, strict_pg_schema) =
+                    crate::team::team_postgres_strict_schema_context(state, connection_id, database, schema);
+                let effective_exec_schema = if strict_pg_schema { pg_schema_override.as_deref() } else { schema };
+                db::postgres::with_strict_single_schema_search_path(
+                    strict_pg_schema,
+                    exec_tx_pg_inner(
+                        pool,
+                        db_type,
+                        statements,
+                        effective_exec_schema,
+                        start,
+                        operation_budget.clone(),
+                        cancel_context,
+                    ),
+                )
+                .await
             }
             Some(BatchTransactionPath::Mysql(pool)) => exec_tx_mysql_inner(
                 state,
@@ -8379,12 +8413,18 @@ async fn begin_transaction_session(
             conn.execute_typed(begin_sql, &[])
                 .await
                 .map_err(|e| format!("BEGIN failed: {}", db::postgres::pg_error_to_string_plain(e)))?;
-            if let Some(schema) = schema {
-                db::postgres::set_postgres_search_path(
-                    &conn,
-                    schema,
-                    db::postgres::PostgresSearchPathContext::LocalTransaction,
-                    db::connection_timeout(),
+            let (pg_schema_override, strict_pg_schema) =
+                crate::team::team_postgres_strict_schema_context(state, connection_id, database, schema);
+            let eff_txn_schema = if strict_pg_schema { pg_schema_override.as_deref() } else { schema };
+            if let Some(schema) = eff_txn_schema {
+                db::postgres::with_strict_single_schema_search_path(
+                    strict_pg_schema,
+                    db::postgres::set_postgres_search_path(
+                        &conn,
+                        schema,
+                        db::postgres::PostgresSearchPathContext::LocalTransaction,
+                        db::connection_timeout(),
+                    ),
                 )
                 .await
                 .map_err(|e| format!("SET search_path failed: {e}"))?;

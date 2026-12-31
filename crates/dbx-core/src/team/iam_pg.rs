@@ -9,9 +9,9 @@ use uuid::Uuid;
 
 use super::cluster::{now_unix_secs, ClusterPgBridge};
 use super::iam::{
-    decode_db_scope, decode_target_users_json, encode_db_scope, hash_password, hash_session_token,
-    normalize_masking_rule_input, resolve_effective_mcp_mode, split_column_patterns, validate_username,
-    verify_password_hash, AuthFailure, ConnectionGrant, CreateTeamUserInput, DataMaskingRule,
+    decode_db_scope, decode_object_scope, decode_target_users_json, encode_db_scope, encode_object_scope,
+    hash_password, hash_session_token, normalize_masking_rule_input, resolve_effective_mcp_mode, split_column_patterns,
+    validate_username, verify_password_hash, AuthFailure, ConnectionGrant, CreateTeamUserInput, DataMaskingRule,
     EffectiveConnectionAccess, GrantSubjectType, IssuedTeamMcpToken, MaskingAlgorithm, SaveConnectionGrantInput,
     SaveDataMaskingRuleInput, SaveTeamGroupInput, ScopedAccessAccumulator, TeamGroup, TeamMaskingPolicy,
     TeamMcpTokenInfo, TeamSessionInfo, TeamUser, UpdateTeamUserInput, DEFAULT_TENANT_ID, LOGIN_LOCKOUT_SECS,
@@ -85,6 +85,8 @@ impl PgTeamIamStore {
                          subject_type TEXT NOT NULL,
                          subject_id TEXT NOT NULL,
                          db_scope_json TEXT NOT NULL,
+                         schema_scope_json TEXT NOT NULL DEFAULT '\"*\"',
+                         table_scope_json TEXT NOT NULL DEFAULT '\"*\"',
                          can_query BIGINT NOT NULL DEFAULT 1,
                          can_dml BIGINT NOT NULL DEFAULT 0,
                          can_ddl BIGINT NOT NULL DEFAULT 0,
@@ -98,6 +100,8 @@ impl PgTeamIamStore {
                      );
                      ALTER TABLE team_connection_grants ADD COLUMN IF NOT EXISTS expires_at BIGINT;
                      ALTER TABLE team_connection_grants ADD COLUMN IF NOT EXISTS clearance_level BIGINT NOT NULL DEFAULT 1;
+                     ALTER TABLE team_connection_grants ADD COLUMN IF NOT EXISTS schema_scope_json TEXT NOT NULL DEFAULT '\"*\"';
+                     ALTER TABLE team_connection_grants ADD COLUMN IF NOT EXISTS table_scope_json TEXT NOT NULL DEFAULT '\"*\"';
                      CREATE INDEX IF NOT EXISTS idx_team_grants_subject
                          ON team_connection_grants(subject_type, subject_id);
                      CREATE INDEX IF NOT EXISTS idx_team_grants_conn
@@ -1068,7 +1072,8 @@ impl PgTeamIamStore {
                 client
                     .query(
                         "SELECT id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-                                can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at, COALESCE(clearance_level, 1)
+                                can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at,
+                                COALESCE(clearance_level, 1), COALESCE(schema_scope_json, '\"*\"'), COALESCE(table_scope_json, '\"*\"')
                          FROM team_connection_grants WHERE connection_id = $1 ORDER BY updated_at DESC",
                         &[cid],
                     )
@@ -1078,7 +1083,8 @@ impl PgTeamIamStore {
                 client
                     .query(
                         "SELECT id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-                                can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at, COALESCE(clearance_level, 1)
+                                can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at,
+                                COALESCE(clearance_level, 1), COALESCE(schema_scope_json, '\"*\"'), COALESCE(table_scope_json, '\"*\"')
                          FROM team_connection_grants ORDER BY updated_at DESC",
                         &[],
                     )
@@ -1089,7 +1095,11 @@ impl PgTeamIamStore {
             for row in rows {
                 let st_raw: String = row.get(3);
                 let scope_raw: String = row.get(5);
+                let schema_raw: String = row.get(16);
+                let table_raw: String = row.get(17);
                 let (all_databases, databases) = decode_db_scope(&scope_raw);
+                let (all_schemas, schemas) = decode_object_scope(&schema_raw);
+                let (all_tables, tables) = decode_object_scope(&table_raw);
                 out.push(ConnectionGrant {
                     id: row.get(0),
                     tenant_id: row.get(1),
@@ -1098,6 +1108,10 @@ impl PgTeamIamStore {
                     subject_id: row.get(4),
                     all_databases,
                     databases,
+                    all_schemas,
+                    schemas,
+                    all_tables,
+                    tables,
                     perms: PermSet {
                         can_query: row.get::<_, i64>(6) != 0,
                         can_dml: row.get::<_, i64>(7) != 0,
@@ -1134,6 +1148,16 @@ impl PgTeamIamStore {
         if !all_databases && databases.is_empty() {
             return Err("Select either all databases ('*') or at least one database name".to_string());
         }
+        let schema_scope_json = encode_object_scope(input.all_schemas, &input.schemas);
+        let (all_schemas, schemas) = decode_object_scope(&schema_scope_json);
+        if !all_schemas && schemas.is_empty() {
+            return Err("Select either all schemas ('*') or at least one schema name".to_string());
+        }
+        let table_scope_json = encode_object_scope(input.all_tables, &input.tables);
+        let (all_tables, tables) = decode_object_scope(&table_scope_json);
+        if !all_tables && tables.is_empty() {
+            return Err("Select either all tables ('*') or at least one table name or pattern".to_string());
+        }
         let explicit_id = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let actor = actor_username.to_string();
         let subject_type = input.subject_type;
@@ -1169,9 +1193,10 @@ impl PgTeamIamStore {
                 tx.query_opt(
                     "SELECT id, created_at FROM team_connection_grants
                      WHERE connection_id = $1 AND subject_type = $2 AND subject_id = $3
-                       AND db_scope_json = $4 AND COALESCE(expires_at, -1::BIGINT) = $5
+                       AND db_scope_json = $4 AND COALESCE(schema_scope_json, '\"*\"') = $5
+                       AND COALESCE(table_scope_json, '\"*\"') = $6 AND COALESCE(expires_at, -1::BIGINT) = $7
                      FOR UPDATE",
-                    &[&cid, &subject_type_s, &sid, &scope_json, &expires_key],
+                    &[&cid, &subject_type_s, &sid, &scope_json, &schema_scope_json, &table_scope_json, &expires_key],
                 )
                 .await
                 .map_err(|e| e.to_string())?
@@ -1189,14 +1214,17 @@ impl PgTeamIamStore {
                     tx.execute(
                         "UPDATE team_connection_grants
                          SET connection_id = $1, subject_type = $2, subject_id = $3, db_scope_json = $4,
-                             can_query = $5, can_dml = $6, can_ddl = $7, can_export = $8, can_admin = $9,
-                             expires_at = $10, clearance_level = $11, updated_at = $12
-                         WHERE id = $13",
+                             schema_scope_json = $5, table_scope_json = $6,
+                             can_query = $7, can_dml = $8, can_ddl = $9, can_export = $10, can_admin = $11,
+                             expires_at = $12, clearance_level = $13, updated_at = $14
+                         WHERE id = $15",
                         &[
                             &cid,
                             &subject_type_s,
                             &sid,
                             &scope_json,
+                            &schema_scope_json,
+                            &table_scope_json,
                             &pq,
                             &pdm,
                             &pdd,
@@ -1213,8 +1241,18 @@ impl PgTeamIamStore {
                     tx.execute(
                         "DELETE FROM team_connection_grants
                          WHERE connection_id = $1 AND subject_type = $2 AND subject_id = $3
-                           AND db_scope_json = $4 AND COALESCE(expires_at, -1::BIGINT) = $5 AND id != $6",
-                        &[&cid, &subject_type_s, &sid, &scope_json, &expires_key, &existing_id],
+                           AND db_scope_json = $4 AND COALESCE(schema_scope_json, '\"*\"') = $5
+                           AND COALESCE(table_scope_json, '\"*\"') = $6 AND COALESCE(expires_at, -1::BIGINT) = $7 AND id != $8",
+                        &[
+                            &cid,
+                            &subject_type_s,
+                            &sid,
+                            &scope_json,
+                            &schema_scope_json,
+                            &table_scope_json,
+                            &expires_key,
+                            &existing_id,
+                        ],
                     )
                     .await
                     .map_err(|e| e.to_string())?;
@@ -1225,9 +1263,10 @@ impl PgTeamIamStore {
                     tx.execute(
                         "INSERT INTO team_connection_grants
                          (id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
+                          schema_scope_json, table_scope_json,
                           can_query, can_dml, can_ddl, can_export, can_admin, expires_at, clearance_level,
                           created_by, created_at, updated_at)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)",
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17)",
                         &[
                             &new_id,
                             &DEFAULT_TENANT_ID,
@@ -1235,6 +1274,8 @@ impl PgTeamIamStore {
                             &subject_type_s,
                             &sid,
                             &scope_json,
+                            &schema_scope_json,
+                            &table_scope_json,
                             &pq,
                             &pdm,
                             &pdd,
@@ -1261,6 +1302,10 @@ impl PgTeamIamStore {
                 subject_id: sid,
                 all_databases,
                 databases,
+                all_schemas,
+                schemas,
+                all_tables,
+                tables,
                 perms,
                 clearance_level,
                 expires_at,
@@ -1316,7 +1361,8 @@ impl PgTeamIamStore {
             let client = pool.get().await.map_err(|e| e.to_string())?;
             let rows = client
                 .query(
-                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at, COALESCE(clearance_level, 1)
+                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at,
+                            COALESCE(clearance_level, 1), COALESCE(schema_scope_json, '\"*\"'), COALESCE(table_scope_json, '\"*\"')
                      FROM team_connection_grants
                      WHERE connection_id = $1
                        AND (expires_at IS NULL OR expires_at > $3)
@@ -1340,7 +1386,9 @@ impl PgTeamIamStore {
                 };
                 let exp: Option<i64> = row.get(6);
                 let clearance = SensitivityLevel::from_i64(row.get::<_, i64>(7));
-                agg.ingest(&scope_raw, p, clearance, exp);
+                let schema_raw: String = row.get(8);
+                let table_raw: String = row.get(9);
+                agg.ingest(&scope_raw, &schema_raw, &table_raw, p, clearance, exp);
             }
             Ok(agg.build(&cid))
         })
@@ -1360,7 +1408,8 @@ impl PgTeamIamStore {
             let client = pool.get().await.map_err(|e| e.to_string())?;
             let rows = client
                 .query(
-                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at, COALESCE(clearance_level, 1)
+                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at,
+                            COALESCE(clearance_level, 1), COALESCE(schema_scope_json, '\"*\"'), COALESCE(table_scope_json, '\"*\"')
                      FROM team_connection_grants
                      WHERE connection_id = $1
                        AND (expires_at IS NULL OR expires_at > $3)
@@ -1384,7 +1433,9 @@ impl PgTeamIamStore {
                 };
                 let exp: Option<i64> = row.get(6);
                 let clearance = SensitivityLevel::from_i64(row.get::<_, i64>(7));
-                agg.ingest(&scope_raw, p, clearance, exp);
+                let schema_raw: String = row.get(8);
+                let table_raw: String = row.get(9);
+                agg.ingest(&scope_raw, &schema_raw, &table_raw, p, clearance, exp);
             }
             Ok(agg.build(&cid).clearance_for_database(db_opt.as_deref()))
         })
@@ -1404,7 +1455,8 @@ impl PgTeamIamStore {
             let client = pool.get().await.map_err(|e| e.to_string())?;
             let rows = client
                 .query(
-                    "SELECT connection_id, db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at, COALESCE(clearance_level, 1)
+                    "SELECT connection_id, db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at,
+                            COALESCE(clearance_level, 1), COALESCE(schema_scope_json, '\"*\"'), COALESCE(table_scope_json, '\"*\"')
                      FROM team_connection_grants
                      WHERE (expires_at IS NULL OR expires_at > $2)
                        AND ((subject_type = 'user' AND subject_id = $1)
@@ -1428,7 +1480,9 @@ impl PgTeamIamStore {
                 };
                 let exp: Option<i64> = row.get(7);
                 let clearance = SensitivityLevel::from_i64(row.get::<_, i64>(8));
-                acc.entry(cid).or_default().ingest(&scope_raw, p, clearance, exp);
+                let schema_raw: String = row.get(9);
+                let table_raw: String = row.get(10);
+                acc.entry(cid).or_default().ingest(&scope_raw, &schema_raw, &table_raw, p, clearance, exp);
             }
             let mut result = HashMap::new();
             for (cid, agg) in acc {

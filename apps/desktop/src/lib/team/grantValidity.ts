@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { calendarDateTimeToUnixSeconds, isValidLocalDateTime, parseLocalDateTime, unixSecondsToCalendarDateTime, type CalendarDateTimeLike } from "@/components/ui/date-time-picker";
 import { normalizeAuditDbType, resolveAuditEngineLabel, type AuditConnectionOption } from "@/lib/team/auditFilterOptions";
-import type { AdminConnectionSummary, EffectiveConnectionAccess, PermSet, SensitivityLevel } from "@/lib/team/teamApi";
+import type { AdminConnectionSummary, EffectiveConnectionAccess, PermSet, ScopedObjectPermRule, SensitivityLevel } from "@/lib/team/teamApi";
 
 export interface GrantDeadlineQuickChip {
   id: string;
@@ -21,10 +21,24 @@ export interface EffectiveGrantScopeRow {
   key: string;
   isWildcard: boolean;
   database: string;
+  objectScopeLabel?: string;
   perms: PermSet;
   clearanceLevel: SensitivityLevel;
   actions: EffectiveGrantActionTag[];
   expiresAt: number | null;
+}
+
+export function formatObjectScopeSummary(rule: Pick<ScopedObjectPermRule, "allSchemas" | "schemas" | "allTables" | "tables">, isZh: boolean): string {
+  const hasSchemas = !rule.allSchemas && rule.schemas.length > 0;
+  const hasTables = !rule.allTables && rule.tables.length > 0;
+  if (!hasSchemas && !hasTables) return "";
+  if (hasSchemas && !hasTables) {
+    return `Schema: ${rule.schemas.join(", ")} · *`;
+  }
+  if (!hasSchemas && hasTables) {
+    return `${isZh ? "表" : "Tables"}: ${rule.tables.join(", ")}`;
+  }
+  return `${rule.schemas.join(", ")} · ${rule.tables.join(", ")}`;
 }
 
 export interface EffectiveConnectionGrantItem {
@@ -183,17 +197,20 @@ export function buildEffectiveConnectionGrantItems(
     const isHistorical = Boolean(!liveConn && histConn?.isHistorical);
 
     const scopes: EffectiveGrantScopeRow[] = [];
+    const hasObjectRules = Boolean(acc.objectRules && acc.objectRules.length > 0);
     if (acc.allDatabases) {
-      const wildcardPerms = hasAnyPerm(acc.allDatabasesPerms) ? acc.allDatabasesPerms! : acc.perms;
-      scopes.push({
-        key: "*",
-        isWildcard: true,
-        database: "*",
-        perms: wildcardPerms,
-        clearanceLevel: normalizeSensitivityLevel(acc.allDatabasesClearance),
-        actions: buildEffectiveActionTags(wildcardPerms, isZh),
-        expiresAt: acc.allDatabasesExpiresAt ?? null,
-      });
+      const wildcardPerms = hasAnyPerm(acc.allDatabasesPerms) ? acc.allDatabasesPerms! : hasObjectRules ? undefined : acc.perms;
+      if (wildcardPerms && hasAnyPerm(wildcardPerms)) {
+        scopes.push({
+          key: "*",
+          isWildcard: true,
+          database: "*",
+          perms: wildcardPerms,
+          clearanceLevel: normalizeSensitivityLevel(acc.allDatabasesClearance),
+          actions: buildEffectiveActionTags(wildcardPerms, isZh),
+          expiresAt: acc.allDatabasesExpiresAt ?? null,
+        });
+      }
     }
 
     if (acc.databasePerms && acc.databasePerms.length > 0) {
@@ -210,7 +227,7 @@ export function buildEffectiveConnectionGrantItems(
           expiresAt: dbPerm.expiresAt ?? null,
         });
       }
-    } else if (!acc.allDatabases && acc.databases.length > 0) {
+    } else if (!acc.allDatabases && !hasObjectRules && acc.databases.length > 0) {
       const sortedDbs = [...acc.databases].sort((a, b) => a.localeCompare(b, "zh-CN"));
       const actions = buildEffectiveActionTags(acc.perms, isZh);
       for (const dbName of sortedDbs) {
@@ -226,12 +243,35 @@ export function buildEffectiveConnectionGrantItems(
       }
     }
 
+    if (acc.objectRules && acc.objectRules.length > 0) {
+      const sortedObjRules = [...acc.objectRules].sort((a, b) => {
+        const dbA = a.allDatabases ? "*" : (a.databases[0] ?? "");
+        const dbB = b.allDatabases ? "*" : (b.databases[0] ?? "");
+        return dbA.localeCompare(dbB, "zh-CN");
+      });
+      sortedObjRules.forEach((rule, idx) => {
+        if (!hasAnyPerm(rule.perms)) return;
+        const dbLabel = rule.allDatabases ? "*" : rule.databases.join(", ");
+        const objSummary = formatObjectScopeSummary(rule, isZh);
+        scopes.push({
+          key: `obj:${idx}:${dbLabel}:${objSummary}`,
+          isWildcard: rule.allDatabases,
+          database: dbLabel,
+          objectScopeLabel: objSummary || undefined,
+          perms: rule.perms,
+          clearanceLevel: mergeSensitivityLevels(acc.allDatabasesClearance, rule.clearanceLevel),
+          actions: buildEffectiveActionTags(rule.perms, isZh),
+          expiresAt: rule.expiresAt ?? null,
+        });
+      });
+    }
+
     if (scopes.length === 0) continue;
 
     const filteredScopes = needle
       ? connectionName.toLowerCase().includes(needle) || engineLabel.toLowerCase().includes(needle) || dbType.includes(needle)
         ? scopes
-        : scopes.filter((scope) => scope.database.toLowerCase().includes(needle) || (scope.isWildcard && (isZh ? "全部数据库" : "all databases").includes(needle)))
+        : scopes.filter((scope) => scope.database.toLowerCase().includes(needle) || Boolean(scope.objectScopeLabel && scope.objectScopeLabel.toLowerCase().includes(needle)) || (scope.isWildcard && (isZh ? "全部数据库" : "all databases").includes(needle)))
       : scopes;
 
     if (filteredScopes.length === 0) continue;

@@ -152,6 +152,10 @@ async fn iam_group_grants_db_scope_and_fail_closed_audit_gateway_work_end_to_end
                 subject_id: analysts.id.clone(),
                 all_databases: false,
                 databases: vec!["analytics".to_string()],
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: true,
+                tables: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
                 clearance_level: SensitivityLevel::L1,
                 expires_at: None,
@@ -380,6 +384,10 @@ async fn per_database_differentiated_grants_and_in_place_adjustment_enforce_exac
                 subject_id: charlie.id.clone(),
                 all_databases: false,
                 databases: vec!["orders".to_string()],
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: true,
+                tables: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
                 clearance_level: SensitivityLevel::L1,
                 expires_at: None,
@@ -399,6 +407,10 @@ async fn per_database_differentiated_grants_and_in_place_adjustment_enforce_exac
                 subject_id: charlie.id.clone(),
                 all_databases: false,
                 databases: vec!["sandbox".to_string()],
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: true,
+                tables: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: true, can_ddl: false, can_export: false, can_admin: false },
                 clearance_level: SensitivityLevel::L1,
                 expires_at: None,
@@ -516,6 +528,10 @@ async fn per_database_differentiated_grants_and_in_place_adjustment_enforce_exac
                 subject_id: charlie.id.clone(),
                 all_databases: false,
                 databases: vec!["orders".to_string(), "analytics".to_string()],
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: true,
+                tables: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: true, can_admin: false },
                 clearance_level: SensitivityLevel::L1,
                 expires_at: None,
@@ -589,6 +605,10 @@ async fn legacy_unique_grants_table_migrates_seamlessly_preserving_existing_rows
                 subject_id: "u-1".to_string(),
                 all_databases: false,
                 databases: vec!["db_b".to_string()],
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: true,
+                tables: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: true, can_ddl: false, can_export: false, can_admin: false },
                 clearance_level: SensitivityLevel::L1,
                 expires_at: None,
@@ -739,6 +759,10 @@ async fn audit_facets_and_nacos_mq_core_gates_scope_by_user_and_block_ungranted_
                 subject_id: alice.id.clone(),
                 all_databases: true,
                 databases: Vec::new(),
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: true,
+                tables: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: true, can_admin: false },
                 clearance_level: SensitivityLevel::L1,
                 expires_at: None,
@@ -998,6 +1022,10 @@ async fn mcp_user_and_group_modes_token_revocation_and_readonly_ceiling_work_end
                 subject_id: dev.id.clone(),
                 all_databases: false,
                 databases: vec!["sandbox".to_string()],
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: true,
+                tables: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: true, can_ddl: false, can_export: false, can_admin: false },
                 clearance_level: SensitivityLevel::L1,
                 expires_at: None,
@@ -1015,6 +1043,10 @@ async fn mcp_user_and_group_modes_token_revocation_and_readonly_ceiling_work_end
                 subject_id: dev.id.clone(),
                 all_databases: false,
                 databases: vec!["orders".to_string()],
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: true,
+                tables: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
                 clearance_level: SensitivityLevel::L1,
                 expires_at: None,
@@ -1412,6 +1444,10 @@ async fn temporary_expiring_grants_enforce_instant_cutoff_union_algebra_and_clea
                 subject_id: alice.id.clone(),
                 all_databases: false,
                 databases: vec!["orders".to_string()],
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: true,
+                tables: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
                 clearance_level: SensitivityLevel::L1,
                 expires_at: Some(now - 10),
@@ -1431,6 +1467,10 @@ async fn temporary_expiring_grants_enforce_instant_cutoff_union_algebra_and_clea
                 subject_id: alice.id.clone(),
                 all_databases: false,
                 databases: vec!["orders".to_string()],
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: true,
+                tables: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
                 clearance_level: SensitivityLevel::L1,
                 expires_at: None,
@@ -1449,6 +1489,10 @@ async fn temporary_expiring_grants_enforce_instant_cutoff_union_algebra_and_clea
                 subject_id: alice.id.clone(),
                 all_databases: false,
                 databases: vec!["orders".to_string()],
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: true,
+                tables: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: true, can_ddl: false, can_export: false, can_admin: false },
                 clearance_level: SensitivityLevel::L1,
                 expires_at: Some(now + 7200),
@@ -1469,6 +1513,10 @@ async fn temporary_expiring_grants_enforce_instant_cutoff_union_algebra_and_clea
                 subject_id: alice.id.clone(),
                 all_databases: false,
                 databases: vec!["audit_tmp".to_string()],
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: true,
+                tables: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
                 clearance_level: SensitivityLevel::L1,
                 expires_at: Some(now + 3600),
@@ -1485,6 +1533,10 @@ async fn temporary_expiring_grants_enforce_instant_cutoff_union_algebra_and_clea
                 subject_id: oncall_group.id.clone(),
                 all_databases: false,
                 databases: vec!["audit_tmp".to_string()],
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: true,
+                tables: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
                 clearance_level: SensitivityLevel::L1,
                 expires_at: Some(now + 14400),
@@ -1772,6 +1824,10 @@ async fn dynamic_masking_jit_clearance_ai_mcp_ceiling_laundering_export_and_audi
                 subject_id: alice.id.clone(),
                 all_databases: false,
                 databases: vec!["analytics".to_string()],
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: true,
+                tables: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: true, can_ddl: true, can_export: true, can_admin: false },
                 clearance_level: SensitivityLevel::L1,
                 expires_at: None,
@@ -1789,6 +1845,10 @@ async fn dynamic_masking_jit_clearance_ai_mcp_ceiling_laundering_export_and_audi
                 subject_id: alice.id.clone(),
                 all_databases: false,
                 databases: vec!["analytics".to_string()],
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: true,
+                tables: Vec::new(),
                 perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
                 clearance_level: SensitivityLevel::L3,
                 expires_at: Some(now + 3600),
@@ -2438,6 +2498,10 @@ async fn masking_rule_multi_select_target_users_scopes_members_and_admins_and_mi
                     subject_id: uid.clone(),
                     all_databases: false,
                     databases: vec!["analytics".to_string()],
+                    all_schemas: true,
+                    schemas: Vec::new(),
+                    all_tables: true,
+                    tables: Vec::new(),
                     perms: PermSet {
                         can_query: true,
                         can_dml: false,
@@ -2563,4 +2627,496 @@ async fn masking_rule_multi_select_target_users_scopes_members_and_admins_and_mi
     admin_masker.mask_row_in_place(&mut admin_row);
     assert_eq!(admin_row[0], serde_json::json!("[REDACTED]"));
     assert_eq!(admin_row[1], serde_json::json!("admin@example.com"));
+}
+
+#[tokio::test]
+async fn postgres_three_tier_schema_and_table_whitelist_rbac_enforces_search_path_read_write_split_and_catalog_gates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = crate::persistence::test_storage::open(&dir.path().join("dbx.db")).await.expect("open test storage");
+    let state = Arc::new(crate::connection::AppState::new(storage));
+    let runtime = Arc::new(
+        TeamRuntime::open(TeamRuntimeConfig {
+            iam_db_path: dir.path().join("team.db"),
+            audit_db_path: dir.path().join("audit.db"),
+            audit_metadata: false,
+            session_ttl_secs: 3600,
+            session_idle_secs: 1800,
+            cluster: None,
+            object_store: None,
+        })
+        .await
+        .expect("open team runtime"),
+    );
+    state.set_team_runtime(runtime.clone());
+
+    let admin = runtime.iam.bootstrap_admin("admin", "AdminPass#2026").expect("bootstrap admin");
+    let alice = runtime
+        .iam
+        .create_user(CreateTeamUserInput {
+            username: "alice".to_string(),
+            display_name: Some("Alice PG".to_string()),
+            password: "AlicePassword#1".to_string(),
+            role: TeamRole::Member,
+            enabled: true,
+            must_change_password: false,
+            group_ids: Vec::new(),
+            mcp_mode: None,
+        })
+        .expect("create alice");
+
+    let analysts = runtime
+        .iam
+        .create_group(SaveTeamGroupInput {
+            name: "pg-analysts".to_string(),
+            description: "PG Sandbox Writers".to_string(),
+            member_user_ids: vec![alice.id.clone()],
+            mcp_mode: TeamMcpMode::Disabled,
+        })
+        .expect("create pg-analysts");
+
+    let pg_cfg: ConnectionConfig = serde_json::from_value(serde_json::json!({
+        "id": "pg-main",
+        "name": "Core PostgreSQL",
+        "db_type": "postgres",
+        "host": "10.0.1.10",
+        "port": 5432,
+        "username": "app_svc",
+        "password": "",
+        "database": "app"
+    }))
+    .expect("valid pg config");
+    state.configs.write().await.insert("pg-main".to_string(), pg_cfg.clone());
+
+    // Whitelist union on `pg-main` database `app`:
+    // 1) User rule: schema `bi`, all tables `*`, `query + export` (L1)
+    // 2) Group rule: schema `sandbox`, tables `tmp_*` + `orders_stage`, `query + dml + ddl` (L2)
+    // 3) User rule: schema `public`, table `users` ONLY, `query` (L1)
+    runtime
+        .iam
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "pg-main".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: alice.id.clone(),
+                all_databases: false,
+                databases: vec!["app".to_string()],
+                all_schemas: false,
+                schemas: vec!["bi".to_string()],
+                all_tables: true,
+                tables: Vec::new(),
+                perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: true, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
+                expires_at: None,
+            },
+            "admin",
+        )
+        .expect("grant bi.* query+export");
+    runtime
+        .iam
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "pg-main".to_string(),
+                subject_type: GrantSubjectType::Group,
+                subject_id: analysts.id.clone(),
+                all_databases: false,
+                databases: vec!["app".to_string()],
+                all_schemas: false,
+                schemas: vec!["sandbox".to_string()],
+                all_tables: false,
+                tables: vec!["tmp_*".to_string(), "orders_stage".to_string()],
+                perms: PermSet { can_query: true, can_dml: true, can_ddl: true, can_export: false, can_admin: false },
+                clearance_level: SensitivityLevel::L2,
+                expires_at: None,
+            },
+            "admin",
+        )
+        .expect("grant sandbox.tmp_* query+dml+ddl");
+    runtime
+        .iam
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "pg-main".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: alice.id.clone(),
+                all_databases: false,
+                databases: vec!["app".to_string()],
+                all_schemas: false,
+                schemas: vec!["public".to_string()],
+                all_tables: false,
+                tables: vec!["users".to_string()],
+                perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
+                expires_at: None,
+            },
+            "admin",
+        )
+        .expect("grant public.users query");
+
+    // Verify EffectiveConnectionAccess visibility, restrictions, and object clearance union
+    let access = runtime.iam.effective_access(&alice.id, TeamRole::Member, "pg-main").expect("effective access");
+    assert!(access.allowed);
+    assert_eq!(access.databases, vec!["app".to_string()]);
+    assert_eq!(access.object_rules.len(), 3);
+    assert!(
+        !access.allows_operation(Some("app"), OperationPerm::Query),
+        "whole-DB query must NOT be implicitly granted"
+    );
+    assert!(access.allows_any_object_operation(Some("app"), OperationPerm::Query));
+    assert!(access.has_object_restrictions_for_perm(Some("app"), OperationPerm::Query));
+    assert!(access.allows_listed_schema("app", "bi"));
+    assert!(access.allows_listed_schema("app", "sandbox"));
+    assert!(access.allows_listed_schema("app", "public"));
+    assert!(!access.allows_listed_schema("app", "pay"), "ungranted schema `pay` must be hidden from sidebar");
+    assert!(access.allows_listed_object("app", Some("bi"), "any_fact_table", true));
+    assert!(access.allows_listed_object("app", Some("public"), "users", true));
+    assert!(!access.allows_listed_object("app", Some("public"), "payroll", true));
+    assert!(access.allows_listed_object("app", Some("sandbox"), "tmp_2026_12", true));
+    assert!(!access.allows_listed_object("app", Some("sandbox"), "core_ledger", true));
+    assert_eq!(access.clearance_for_object(Some("app"), Some("sandbox"), "tmp_2026_12", true), SensitivityLevel::L2);
+    assert_eq!(access.clearance_for_object(Some("app"), Some("public"), "users", true), SensitivityLevel::L1);
+
+    let alice_p = Arc::new(Principal {
+        user_id: alice.id.clone(),
+        username: alice.username.clone(),
+        display_name: alice.display_name.clone(),
+        role: TeamRole::Member,
+        session_id: "alice-pg-sess".to_string(),
+        client_ip: Some("10.0.1.22".to_string()),
+        user_agent: None,
+        is_system: false,
+        mcp_mode: None,
+    });
+    let admin_p = Arc::new(Principal {
+        user_id: admin.id.clone(),
+        username: admin.username.clone(),
+        display_name: admin.display_name.clone(),
+        role: TeamRole::Admin,
+        session_id: "admin-pg-sess".to_string(),
+        client_ip: None,
+        user_agent: None,
+        is_system: false,
+        mcp_mode: None,
+    });
+
+    // Admin does not use strict single-schema search_path; restricted Alice DOES!
+    with_principal(admin_p, async {
+        assert_eq!(super::runtime::team_postgres_strict_schema_context(&state, "pg-main", "app", None), (None, false));
+    })
+    .await;
+
+    with_principal(alice_p, async {
+        assert_eq!(
+            super::runtime::team_postgres_strict_schema_context(&state, "pg-main", "app", None),
+            (Some("public".to_string()), true)
+        );
+        assert_eq!(
+            super::runtime::team_postgres_strict_schema_context(&state, "pg-main", "app", Some("bi")),
+            (Some("bi".to_string()), true)
+        );
+
+        let allow_sql = |active_schema: Option<&str>, sql: &str, origin: &str| {
+            let ticket = runtime
+                .authorize_and_begin_sql("pg-main", Some(&pg_cfg), "app", active_schema, sql, "editor", origin, None)
+                .unwrap_or_else(|e| panic!("expected SQL to be ALLOWED (`{sql}`), got: {e}"));
+            runtime.finish_ticket(
+                ticket,
+                AuditFinishInput {
+                    status: AuditStatus::Ok,
+                    error_message: None,
+                    affected_rows: None,
+                    returned_rows: Some(1),
+                    duration_ms_override: Some(1),
+                },
+            );
+        };
+        let deny_sql = |active_schema: Option<&str>, sql: &str| -> String {
+            runtime
+                .authorize_and_begin_sql("pg-main", Some(&pg_cfg), "app", active_schema, sql, "editor", "user", None)
+                .expect_err(&format!("expected SQL to be DENIED: `{sql}`"))
+        };
+
+        // 1. Schema qualification & active_schema resolution (defaulting to `public` when None)
+        allow_sql(None, "SELECT * FROM bi.daily_revenue", "user");
+        allow_sql(Some("bi"), "SELECT * FROM daily_revenue", "user");
+        allow_sql(None, "SELECT id, username FROM users", "user"); // resolves to `public.users`
+        assert!(deny_sql(None, "SELECT * FROM daily_revenue").contains("public.daily_revenue"));
+        assert!(deny_sql(None, "SELECT * FROM pay.daily_revenue").contains("pay.daily_revenue"));
+        assert!(deny_sql(None, "SELECT * FROM other_db.bi.daily_revenue").contains("other_db"));
+
+        // 2. Mixed read-vs-write AST targets (Query on sources, DML/DDL on destinations)
+        allow_sql(
+            None,
+            "INSERT INTO sandbox.tmp_report SELECT u.id, o.total FROM public.users u JOIN bi.orders o ON u.id = o.user_id",
+            "user",
+        );
+        allow_sql(
+            None,
+            "UPDATE sandbox.tmp_report SET name = u.username FROM public.users u WHERE sandbox.tmp_report.id = u.id",
+            "user",
+        );
+        allow_sql(
+            None,
+            "DELETE FROM sandbox.tmp_report USING public.users WHERE sandbox.tmp_report.id = public.users.id",
+            "user",
+        );
+        allow_sql(None, "CREATE TABLE sandbox.tmp_ctas AS SELECT * FROM bi.kpi", "user");
+        allow_sql(None, "COMMENT ON COLUMN sandbox.tmp_report.note IS 'verified'", "user");
+
+        // Unauthorized write targets or unauthorized read sources inside mixed statements are DENIED
+        assert!(deny_sql(None, "INSERT INTO public.users VALUES (1, 'eve')").contains("dml"));
+        assert!(deny_sql(None, "INSERT INTO sandbox.tmp_leak SELECT * FROM pay.salaries").contains("pay.salaries"));
+        assert!(
+            deny_sql(None, "UPDATE public.users SET username = t.name FROM sandbox.tmp_report t WHERE public.users.id = t.id")
+                .contains("public.users")
+        );
+        assert!(deny_sql(None, "WITH d AS (DELETE FROM public.users RETURNING *) SELECT * FROM d").contains("public.users"));
+        assert!(deny_sql(None, "CREATE VIEW sandbox.tmp_view AS SELECT * FROM pay.salaries").contains("pay.salaries"));
+        assert!(
+            deny_sql(None, "CREATE TABLE sandbox.tmp_part PARTITION OF public.users DEFAULT").contains("public.users"),
+            "attaching a partition to an ungranted parent table must require DDL on parent"
+        );
+        assert!(deny_sql(None, "COMMENT ON COLUMN public.users.username IS 'nope'").contains("public.users"));
+
+        // 3. PostgreSQL search_path, dynamic SQL, procedural blocks, and catalog enumeration bypasses blocked fail-closed
+        assert!(deny_sql(None, "SET search_path TO pay, public").contains("search_path"));
+        assert!(deny_sql(None, "RESET search_path").contains("search_path"));
+        assert!(deny_sql(None, "SELECT set_config('search_path', 'pay', true)").contains("search_path"));
+        assert!(deny_sql(None, "DO $$ BEGIN DELETE FROM public.users; END $$").contains("database-level"));
+        assert!(deny_sql(None, "PREPARE p1 AS SELECT * FROM public.users").contains("database-level"));
+        assert!(deny_sql(None, "SELECT * FROM pg_catalog.pg_tables").contains("system catalog"));
+        assert!(deny_sql(None, "SELECT * FROM pg_stats").contains("system catalog"));
+        assert!(deny_sql(None, "SELECT * FROM information_schema.columns").contains("system catalog"));
+
+        // DBX internal metadata driver queries (`origin = "system_metadata"`) remain permitted (filtered in Rust)
+        allow_sql(None, "SELECT nspname FROM pg_catalog.pg_namespace", "system_metadata");
+
+        // 4. Table-level vs Query-level vs Whole-Database Export gates
+        runtime
+            .authorize_and_record_table_export(
+                "pg-main",
+                Some(&pg_cfg),
+                Some("app"),
+                Some("bi"),
+                "daily_revenue",
+                "CSV",
+                "EXPORT bi.daily_revenue",
+            )
+            .expect("bi.* has export permission");
+        assert!(runtime
+            .authorize_and_record_table_export(
+                "pg-main",
+                Some(&pg_cfg),
+                Some("app"),
+                Some("public"),
+                "users",
+                "CSV",
+                "EXPORT public.users",
+            )
+            .is_err());
+        assert!(
+            runtime
+                .authorize_and_record_export("pg-main", Some(&pg_cfg), Some("app"), "SQL", "DUMP app")
+                .is_err(),
+            "whole-database export must be denied when user only holds schema/table-scoped export"
+        );
+        runtime
+            .authorize_and_record_query_export(
+                "pg-main",
+                Some(&pg_cfg),
+                "app",
+                Some("bi"),
+                "SELECT * FROM daily_revenue",
+                "CSV",
+                "EXPORT QUERY bi.daily_revenue",
+            )
+            .expect("query export on bi.daily_revenue allowed");
+        assert!(runtime
+            .authorize_and_record_query_export(
+                "pg-main",
+                Some(&pg_cfg),
+                "app",
+                Some("bi"),
+                "SELECT * FROM daily_revenue JOIN public.users ON true",
+                "CSV",
+                "EXPORT QUERY join public.users",
+            )
+            .is_err());
+    })
+    .await;
+
+    let verify = runtime.audit.verify_hash_chain(None).expect("verify audit chain");
+    assert!(verify.valid, "hash chain broken: {}", verify.message);
+}
+
+#[tokio::test]
+async fn two_tier_mysql_starrocks_table_whitelist_enforces_cross_db_joins_and_show_commands() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runtime = Arc::new(
+        TeamRuntime::open(TeamRuntimeConfig {
+            iam_db_path: dir.path().join("team.db"),
+            audit_db_path: dir.path().join("audit.db"),
+            audit_metadata: false,
+            session_ttl_secs: 3600,
+            session_idle_secs: 1800,
+            cluster: None,
+            object_store: None,
+        })
+        .await
+        .expect("open team runtime"),
+    );
+    runtime.iam.bootstrap_admin("admin", "AdminPass#2026").expect("bootstrap admin");
+    let bob = runtime
+        .iam
+        .create_user(CreateTeamUserInput {
+            username: "bob".to_string(),
+            display_name: Some("Bob BI".to_string()),
+            password: "BobPassword#1".to_string(),
+            role: TeamRole::Member,
+            enabled: true,
+            must_change_password: false,
+            group_ids: Vec::new(),
+            mcp_mode: None,
+        })
+        .expect("create bob");
+
+    // On 2-tier StarRocks/MySQL:
+    // - `analytics`: tables `events`, `fact_*` (`query + export`)
+    // - `staging`: tables `load_*` (`query + dml`)
+    runtime
+        .iam
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "sr-prod".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: bob.id.clone(),
+                all_databases: false,
+                databases: vec!["analytics".to_string()],
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: false,
+                tables: vec!["events".to_string(), "fact_*".to_string()],
+                perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: true, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
+                expires_at: None,
+            },
+            "admin",
+        )
+        .expect("grant analytics tables");
+    runtime
+        .iam
+        .upsert_grant(
+            SaveConnectionGrantInput {
+                id: None,
+                connection_id: "sr-prod".to_string(),
+                subject_type: GrantSubjectType::User,
+                subject_id: bob.id.clone(),
+                all_databases: false,
+                databases: vec!["staging".to_string()],
+                all_schemas: true,
+                schemas: Vec::new(),
+                all_tables: false,
+                tables: vec!["load_*".to_string()],
+                perms: PermSet { can_query: true, can_dml: true, can_ddl: false, can_export: false, can_admin: false },
+                clearance_level: SensitivityLevel::L1,
+                expires_at: None,
+            },
+            "admin",
+        )
+        .expect("grant staging tables");
+
+    let sr_cfg = sample_starrocks_config();
+    let bob_p = Arc::new(Principal {
+        user_id: bob.id.clone(),
+        username: bob.username.clone(),
+        display_name: bob.display_name.clone(),
+        role: TeamRole::Member,
+        session_id: "bob-sr-sess".to_string(),
+        client_ip: None,
+        user_agent: None,
+        is_system: false,
+        mcp_mode: None,
+    });
+
+    with_principal(bob_p, async {
+        // Cross-DB JOIN across two granted table patterns (`analytics.events` + `staging.load_2026`) succeeds!
+        let t1 = runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "analytics",
+                None,
+                "SELECT e.id FROM events e JOIN staging.load_2026 s ON e.id = s.id",
+                "editor",
+                "user",
+                None,
+            )
+            .expect("cross-db join on granted tables allowed");
+        runtime.finish_ticket(
+            t1,
+            AuditFinishInput {
+                status: AuditStatus::Ok,
+                error_message: None,
+                affected_rows: None,
+                returned_rows: Some(2),
+                duration_ms_override: Some(2),
+            },
+        );
+
+        // `SHOW CREATE TABLE` and `DESCRIBE` on granted tables succeed, while `SHOW TABLES` and ungranted tables fail!
+        let t2 = runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "analytics",
+                None,
+                "SHOW CREATE TABLE fact_orders",
+                "editor",
+                "user",
+                None,
+            )
+            .expect("SHOW CREATE TABLE on granted wildcard table allowed");
+        runtime.finish_ticket(
+            t2,
+            AuditFinishInput {
+                status: AuditStatus::Ok,
+                error_message: None,
+                affected_rows: None,
+                returned_rows: Some(1),
+                duration_ms_override: Some(1),
+            },
+        );
+
+        assert!(runtime
+            .authorize_and_begin_sql("sr-prod", Some(&sr_cfg), "analytics", None, "SHOW TABLES", "editor", "user", None)
+            .is_err());
+        assert!(runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "analytics",
+                None,
+                "SHOW CREATE TABLE secret_customers",
+                "editor",
+                "user",
+                None,
+            )
+            .is_err());
+        assert!(runtime
+            .authorize_and_begin_sql(
+                "sr-prod",
+                Some(&sr_cfg),
+                "analytics",
+                None,
+                "SELECT * FROM analytics.secret_customers",
+                "editor",
+                "user",
+                None,
+            )
+            .is_err());
+    })
+    .await;
 }

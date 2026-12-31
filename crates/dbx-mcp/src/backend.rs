@@ -1706,15 +1706,21 @@ impl LocalBackend {
                 continue;
             };
             allowed_connection_ids.push(cfg.id.clone());
-            let base_perms = if access.all_databases { access.all_databases_perms } else { access.perms };
+            let base_perms = access.perms;
             let (conn_ro, conn_danger) = flags_for_perms(base_perms);
             let mut database_policies = Vec::new();
+            let mut candidate_dbs: Vec<String> = access.databases.clone();
             for item in &access.database_perms {
-                let db_perms = access.perms_for_database(Some(&item.database));
+                if !candidate_dbs.iter().any(|d| d.eq_ignore_ascii_case(&item.database)) {
+                    candidate_dbs.push(item.database.clone());
+                }
+            }
+            for db_name in &candidate_dbs {
+                let db_perms = access.any_object_perms_for_database(Some(db_name));
                 let (db_ro, db_danger) = flags_for_perms(db_perms);
                 if (db_ro, db_danger) != (conn_ro, conn_danger) {
                     database_policies.push(dbx_core::storage::McpDatabasePolicy {
-                        database_name: item.database.clone(),
+                        database_name: db_name.clone(),
                         read_only: db_ro,
                         allow_dangerous_sql: db_danger,
                     });

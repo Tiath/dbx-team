@@ -273,6 +273,24 @@ fn filter_team_databases(
     Ok(list)
 }
 
+async fn team_schema_object_access(
+    state: &AppState,
+    connection_id: &str,
+) -> Result<Option<(crate::team::EffectiveConnectionAccess, bool)>, String> {
+    let (Some(team), Some(principal)) = (state.team_runtime(), crate::team::current_principal()) else {
+        return Ok(None);
+    };
+    if principal.is_system || principal.role == crate::team::TeamRole::Admin {
+        return Ok(None);
+    }
+    let base_id = crate::team::base_connection_id(connection_id);
+    let cfg = connection_config(state, base_id).await;
+    let db_type = cfg.as_ref().map(|c| c.db_type).unwrap_or(DatabaseType::Mysql);
+    let is_three_tier = crate::team::supports_schema_hierarchy(db_type, cfg.as_ref());
+    let access = team.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+    Ok(Some((access, is_three_tier)))
+}
+
 pub async fn list_database_storage_core(
     state: &AppState,
     connection_id: &str,
@@ -921,10 +939,14 @@ pub async fn list_schemas_core_with_visible_filter(
     database: &str,
     apply_visible_filter: bool,
 ) -> Result<Vec<String>, String> {
-    retry_metadata_connection(state, connection_id, Some(database), || {
+    let mut schemas = retry_metadata_connection(state, connection_id, Some(database), || {
         list_schemas_once(state, connection_id, database, apply_visible_filter)
     })
-    .await
+    .await?;
+    if let Some((access, _)) = team_schema_object_access(state, connection_id).await? {
+        schemas.retain(|s| access.allows_listed_schema(database, s));
+    }
+    Ok(schemas)
 }
 
 pub async fn list_schema_infos_core(
@@ -932,10 +954,14 @@ pub async fn list_schema_infos_core(
     connection_id: &str,
     database: &str,
 ) -> Result<Vec<db::SchemaInfo>, String> {
-    retry_metadata_connection(state, connection_id, Some(database), || {
+    let mut infos = retry_metadata_connection(state, connection_id, Some(database), || {
         list_schema_infos_once(state, connection_id, database)
     })
-    .await
+    .await?;
+    if let Some((access, _)) = team_schema_object_access(state, connection_id).await? {
+        infos.retain(|info| access.allows_listed_schema(database, &info.name));
+    }
+    Ok(infos)
 }
 
 async fn list_schema_infos_once(
@@ -1280,6 +1306,17 @@ async fn list_tables_core_impl(
             return Ok(vec![]);
         }
     }
+    let team_gate = team_schema_object_access(state, connection_id).await?;
+    let team_restricts = team_gate.as_ref().is_some_and(|(access, is_three_tier)| {
+        !access.allows_all_objects_in_schema(database, Some(schema), *is_three_tier)
+    });
+    if let Some((ref access, is_three_tier)) = team_gate {
+        if is_three_tier && !schema.trim().is_empty() && !access.allows_listed_schema(database, schema) {
+            return Ok(vec![]);
+        }
+    }
+    let driver_limit = if team_restricts { None } else { limit };
+    let driver_offset = if team_restricts { None } else { offset };
     let metadata_session = TableReadSession::open(state, connection_id, database, "tables").await?;
     let result = retry_metadata_connection_for_session(
         state,
@@ -1293,8 +1330,8 @@ async fn list_tables_core_impl(
                 database,
                 schema,
                 filter,
-                limit,
-                offset,
+                driver_limit,
+                driver_offset,
                 object_types,
                 table_name_filter,
                 metadata_session.client_session_id(),
@@ -1305,7 +1342,16 @@ async fn list_tables_core_impl(
     )
     .await;
     metadata_session.finish(state, connection_id, database, result.is_ok()).await;
-    result
+    let mut tables = result?;
+    if team_restricts {
+        if let Some((access, is_three_tier)) = team_gate {
+            tables.retain(|t| access.allows_listed_object(database, Some(schema), &t.name, is_three_tier));
+            let skip = offset.unwrap_or(0);
+            let take = limit.unwrap_or(usize::MAX);
+            tables = tables.into_iter().skip(skip).take(take).collect();
+        }
+    }
+    Ok(tables)
 }
 
 /// List vector database collections, returning structured info (name, id, dimension).
@@ -8929,48 +8975,54 @@ pub async fn list_objects_core_with_loading_options(
     options: &MetadataReadOptions,
     lightweight: Option<bool>,
 ) -> Result<Vec<db::ObjectInfo>, String> {
+    let team_gate = team_schema_object_access(state, connection_id).await?;
+    let team_restricts = team_gate.as_ref().is_some_and(|(access, is_three_tier)| {
+        !access.allows_all_objects_in_schema(database, Some(schema), *is_three_tier)
+    });
     let config = connection_config(state, connection_id).await;
-    if let Some(lightweight) = lightweight.filter(|_| config.as_ref().is_some_and(is_native_mysql_browser_config)) {
-        let lightweight_comment = mysql_lightweight_comment_for_config(config.as_ref());
-        let pool_key = state.get_or_create_metadata_pool_for_session(connection_id, Some(database), None).await?;
-        if matches!(
-            clone_metadata_pool(state, &pool_key).await,
-            Some(PoolKind::Mysql(_, MysqlMode::Normal | MysqlMode::Bare))
-        ) {
-            // `lightweight` selects the cheaper query shape, not a separate wall clock:
-            // both paths follow the session query timeout.
-            let budget = mysql_browser_interactive_budget(config.as_ref());
-            return retry_metadata_connection(state, connection_id, Some(database), || async {
-                let pool_key =
-                    state.get_or_create_metadata_pool_for_session(connection_id, Some(database), None).await?;
-                let Some(PoolKind::Mysql(pool, MysqlMode::Normal | MysqlMode::Bare)) =
-                    clone_metadata_pool(state, &pool_key).await
-                else {
-                    return Err("MySQL metadata pool unavailable".to_string());
-                };
-                let can_page = filter.is_none_or(|value| value.trim().is_empty())
-                    && table_name_filter.is_none_or(|filter| filter.is_empty());
-                let result = db::mysql::list_objects_for_browser(
-                    &pool,
-                    database,
-                    object_types,
-                    if can_page { limit } else { None },
-                    if can_page { offset } else { None },
-                    lightweight,
-                    lightweight_comment,
-                    budget,
-                )
-                .await?;
-                Ok(filter_object_infos(
-                    result.objects,
-                    filter,
-                    limit,
-                    if result.paging_applied { Some(0) } else { offset },
-                    object_types,
-                    table_name_filter,
-                ))
-            })
-            .await;
+    if !team_restricts {
+        if let Some(lightweight) = lightweight.filter(|_| config.as_ref().is_some_and(is_native_mysql_browser_config)) {
+            let lightweight_comment = mysql_lightweight_comment_for_config(config.as_ref());
+            let pool_key = state.get_or_create_metadata_pool_for_session(connection_id, Some(database), None).await?;
+            if matches!(
+                clone_metadata_pool(state, &pool_key).await,
+                Some(PoolKind::Mysql(_, MysqlMode::Normal | MysqlMode::Bare))
+            ) {
+                // `lightweight` selects the cheaper query shape, not a separate wall clock:
+                // both paths follow the session query timeout.
+                let budget = mysql_browser_interactive_budget(config.as_ref());
+                return retry_metadata_connection(state, connection_id, Some(database), || async {
+                    let pool_key =
+                        state.get_or_create_metadata_pool_for_session(connection_id, Some(database), None).await?;
+                    let Some(PoolKind::Mysql(pool, MysqlMode::Normal | MysqlMode::Bare)) =
+                        clone_metadata_pool(state, &pool_key).await
+                    else {
+                        return Err("MySQL metadata pool unavailable".to_string());
+                    };
+                    let can_page = filter.is_none_or(|value| value.trim().is_empty())
+                        && table_name_filter.is_none_or(|filter| filter.is_empty());
+                    let result = db::mysql::list_objects_for_browser(
+                        &pool,
+                        database,
+                        object_types,
+                        if can_page { limit } else { None },
+                        if can_page { offset } else { None },
+                        lightweight,
+                        lightweight_comment,
+                        budget,
+                    )
+                    .await?;
+                    Ok(filter_object_infos(
+                        result.objects,
+                        filter,
+                        limit,
+                        if result.paging_applied { Some(0) } else { offset },
+                        object_types,
+                        table_name_filter,
+                    ))
+                })
+                .await;
+            }
         }
     }
     list_objects_core_with_options(
@@ -9007,6 +9059,17 @@ pub async fn list_objects_core_with_options(
             return Ok(vec![]);
         }
     }
+    let team_gate = team_schema_object_access(state, connection_id).await?;
+    let team_restricts = team_gate.as_ref().is_some_and(|(access, is_three_tier)| {
+        !access.allows_all_objects_in_schema(database, Some(schema), *is_three_tier)
+    });
+    if let Some((ref access, is_three_tier)) = team_gate {
+        if is_three_tier && !schema.trim().is_empty() && !access.allows_listed_schema(database, schema) {
+            return Ok(vec![]);
+        }
+    }
+    let driver_limit = if team_restricts { None } else { limit };
+    let driver_offset = if team_restricts { None } else { offset };
     let metadata_session = EphemeralAgentMetadataSession::open(state, connection_id, Some(database), "objects").await;
     let result = retry_metadata_connection_for_session(
         state,
@@ -9020,16 +9083,24 @@ pub async fn list_objects_core_with_options(
                 database,
                 schema,
                 filter,
-                limit,
-                offset,
+                driver_limit,
+                driver_offset,
                 object_types,
                 table_name_filter,
                 metadata_session.client_session_id(),
                 options,
             )
             .await
-            .map(|outcome| {
-                let final_offset = if outcome.paging_applied { Some(0) } else { offset };
+            .map(|mut outcome| {
+                if let Some((ref access, is_three_tier)) = team_gate {
+                    if team_restricts {
+                        outcome.objects.retain(|obj| {
+                            let eff_sch = obj.schema.as_deref().filter(|s| !s.trim().is_empty()).or(Some(schema));
+                            access.allows_listed_object(database, eff_sch, &obj.name, is_three_tier)
+                        });
+                    }
+                }
+                let final_offset = if outcome.paging_applied && !team_restricts { Some(0) } else { offset };
                 filter_object_infos(outcome.objects, filter, limit, final_offset, object_types, table_name_filter)
             })?;
             Ok(objects)
@@ -9096,7 +9167,16 @@ pub async fn list_completion_objects_core(
     )
     .await;
     metadata_session.finish(state, connection_id, Some(database)).await;
-    result
+    let mut objects = result?;
+    if let Some((access, is_three_tier)) = team_schema_object_access(state, connection_id).await? {
+        if !access.allows_all_objects_in_schema(database, Some(schema), is_three_tier) {
+            objects.retain(|obj| {
+                let eff_sch = obj.schema.as_deref().filter(|s| !s.trim().is_empty()).or(Some(schema));
+                access.allows_listed_object(database, eff_sch, &obj.name, is_three_tier)
+            });
+        }
+    }
+    Ok(objects)
 }
 
 fn ephemeral_agent_metadata_session_id(config: Option<&ConnectionConfig>, task_kind: &str) -> Option<String> {
@@ -9147,7 +9227,7 @@ pub async fn completion_assistant_search_core(
         request.mask,
         request.max_results
     );
-    retry_metadata_connection(state, &request.connection_id, Some(&request.database), || async {
+    let mut response = retry_metadata_connection(state, &request.connection_id, Some(&request.database), || async {
         let pool_key = state
             .get_or_create_metadata_pool_for_session(&request.connection_id, Some(&request.database), None)
             .await?;
@@ -9270,7 +9350,33 @@ pub async fn completion_assistant_search_core(
         }
         response
     })
-    .await
+    .await?;
+    if let Some((access, is_three_tier)) = team_schema_object_access(state, &request.connection_id).await? {
+        let req_db = request.database.as_str();
+        let req_schema = request.schema.as_deref();
+        response.candidates.retain(|cand| {
+            let eff_db = cand.database.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(req_db);
+            match cand.kind {
+                db::CompletionAssistantCandidateKind::Database => access.allows_listed_database(&cand.name),
+                db::CompletionAssistantCandidateKind::Schema => access.allows_listed_schema(eff_db, &cand.name),
+                db::CompletionAssistantCandidateKind::Column => {
+                    let tbl = cand.parent_name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&cand.name);
+                    let eff_sch = cand
+                        .parent_schema
+                        .as_deref()
+                        .or(cand.schema.as_deref())
+                        .or(req_schema)
+                        .filter(|s| !s.trim().is_empty());
+                    access.allows_listed_object(eff_db, eff_sch, tbl, is_three_tier)
+                }
+                _ => {
+                    let eff_sch = cand.schema.as_deref().or(req_schema).filter(|s| !s.trim().is_empty());
+                    access.allows_listed_object(eff_db, eff_sch, &cand.name, is_three_tier)
+                }
+            }
+        });
+    }
+    Ok(response)
 }
 
 fn is_agent_completion_assistant_unsupported(error: &str) -> bool {
@@ -10492,6 +10598,14 @@ pub async fn get_columns_core_for_session_in_context(
     client_session_id: Option<&str>,
     current_schema: Option<&str>,
 ) -> Result<Vec<db::ColumnInfo>, String> {
+    crate::team::team_check_object_visibility(
+        state,
+        connection_id,
+        database,
+        (!schema.trim().is_empty()).then_some(schema).or(current_schema),
+        table,
+    )
+    .await?;
     if connection_config(state, connection_id).await.is_some_and(|config| config.db_type == DatabaseType::MongoDb) {
         return Box::pin(mongodb_columns::get_columns(state, connection_id, database, table)).await;
     }
@@ -15677,6 +15791,15 @@ pub async fn get_object_source_core_with_options(
     relation_name: Option<&str>,
     options: &MetadataReadOptions,
 ) -> Result<db::ObjectSource, String> {
+    let target_obj = relation_name.filter(|s| !s.trim().is_empty()).unwrap_or(name);
+    crate::team::team_check_object_visibility(
+        state,
+        connection_id,
+        database,
+        (!schema.trim().is_empty()).then_some(schema),
+        target_obj,
+    )
+    .await?;
     let config = connection_config(state, connection_id).await;
     let mut source = retry_metadata_connection(state, connection_id, Some(database), || {
         get_object_source_once(

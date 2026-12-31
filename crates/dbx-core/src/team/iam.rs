@@ -417,6 +417,14 @@ pub struct ConnectionGrant {
     pub subject_id: String,
     pub all_databases: bool,
     pub databases: Vec<String>,
+    #[serde(default = "default_true")]
+    pub all_schemas: bool,
+    #[serde(default)]
+    pub schemas: Vec<String>,
+    #[serde(default = "default_true")]
+    pub all_tables: bool,
+    #[serde(default)]
+    pub tables: Vec<String>,
     pub perms: PermSet,
     #[serde(default)]
     pub clearance_level: SensitivityLevel,
@@ -445,6 +453,14 @@ pub struct SaveConnectionGrantInput {
     pub all_databases: bool,
     #[serde(default)]
     pub databases: Vec<String>,
+    #[serde(default = "default_true")]
+    pub all_schemas: bool,
+    #[serde(default)]
+    pub schemas: Vec<String>,
+    #[serde(default = "default_true")]
+    pub all_tables: bool,
+    #[serde(default)]
+    pub tables: Vec<String>,
     pub perms: PermSet,
     #[serde(default)]
     pub clearance_level: SensitivityLevel,
@@ -507,6 +523,131 @@ pub struct DatabaseScopedPerm {
     pub expires_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedObjectPermRule {
+    pub all_databases: bool,
+    #[serde(default)]
+    pub databases: Vec<String>,
+    #[serde(default = "default_true")]
+    pub all_schemas: bool,
+    #[serde(default)]
+    pub schemas: Vec<String>,
+    #[serde(default = "default_true")]
+    pub all_tables: bool,
+    #[serde(default)]
+    pub tables: Vec<String>,
+    pub perms: PermSet,
+    #[serde(default)]
+    pub clearance_level: SensitivityLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+impl ScopedObjectPermRule {
+    pub fn matches_database(&self, database: Option<&str>) -> bool {
+        if self.all_databases {
+            return true;
+        }
+        let Some(db) = database.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        self.databases.iter().any(|allowed| wildcard_pattern_matches(allowed, db))
+    }
+
+    pub fn matches_schema_in_database(&self, database: &str, schema: &str) -> bool {
+        if !self.matches_database(Some(database)) {
+            return false;
+        }
+        let sch = schema.trim();
+        if sch.is_empty() {
+            return false;
+        }
+        if !self.all_schemas && !self.schemas.iter().any(|pat| wildcard_pattern_matches(pat, sch)) {
+            return false;
+        }
+        if self.all_tables {
+            return true;
+        }
+        // If all table patterns are dot-qualified (`schema_pat.table_pat`), require at least one schema prefix to match.
+        let mut has_unqualified = false;
+        for raw_pat in &self.tables {
+            let pat = raw_pat.trim();
+            if pat.is_empty() {
+                continue;
+            }
+            if let Some((s_pat, _)) = pat.split_once('.') {
+                if wildcard_pattern_matches(s_pat, sch) {
+                    return true;
+                }
+            } else {
+                has_unqualified = true;
+            }
+        }
+        has_unqualified
+    }
+
+    pub fn matches_object(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+        table: &str,
+        is_three_tier: bool,
+    ) -> bool {
+        if !self.matches_database(database) {
+            return false;
+        }
+        let tbl = table.trim();
+        if tbl.is_empty() {
+            return false;
+        }
+        let clean_schema = schema.map(str::trim).filter(|s| !s.is_empty());
+        if is_three_tier {
+            if !self.all_schemas {
+                let Some(sch) = clean_schema else {
+                    return false;
+                };
+                if !self.schemas.iter().any(|pat| wildcard_pattern_matches(pat, sch)) {
+                    return false;
+                }
+            }
+        } else if !self.all_schemas {
+            let effective = clean_schema.or_else(|| database.map(str::trim).filter(|s| !s.is_empty()));
+            if let Some(eff) = effective {
+                if !self.schemas.iter().any(|pat| wildcard_pattern_matches(pat, eff)) {
+                    return false;
+                }
+            }
+        }
+
+        if self.all_tables {
+            return true;
+        }
+        for raw_pat in &self.tables {
+            let pat = raw_pat.trim();
+            if pat.is_empty() {
+                continue;
+            }
+            if let Some((prefix_pat, tbl_pat)) = pat.split_once('.') {
+                if is_three_tier {
+                    if let Some(sch) = clean_schema {
+                        if wildcard_pattern_matches(prefix_pat, sch) && wildcard_pattern_matches(tbl_pat, tbl) {
+                            return true;
+                        }
+                    }
+                } else if let Some(db) = database.map(str::trim).filter(|s| !s.is_empty()) {
+                    if wildcard_pattern_matches(prefix_pat, db) && wildcard_pattern_matches(tbl_pat, tbl) {
+                        return true;
+                    }
+                }
+            } else if wildcard_pattern_matches(pat, tbl) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffectiveConnectionAccess {
@@ -523,6 +664,8 @@ pub struct EffectiveConnectionAccess {
     pub all_databases_clearance: SensitivityLevel,
     #[serde(default)]
     pub database_perms: Vec<DatabaseScopedPerm>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub object_rules: Vec<ScopedObjectPermRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub earliest_expires_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -541,6 +684,7 @@ impl EffectiveConnectionAccess {
             clearance_level: SensitivityLevel::L1,
             all_databases_clearance: SensitivityLevel::L1,
             database_perms: Vec::new(),
+            object_rules: Vec::new(),
             earliest_expires_at: None,
             all_databases_expires_at: None,
         }
@@ -557,6 +701,7 @@ impl EffectiveConnectionAccess {
             clearance_level: SensitivityLevel::L4,
             all_databases_clearance: SensitivityLevel::L4,
             database_perms: Vec::new(),
+            object_rules: Vec::new(),
             earliest_expires_at: None,
             all_databases_expires_at: None,
         }
@@ -577,16 +722,19 @@ impl EffectiveConnectionAccess {
         if matches!(db.to_ascii_lowercase().as_str(), "information_schema" | "pg_catalog") {
             return true;
         }
-        self.databases.iter().any(|allowed| allowed.eq_ignore_ascii_case(db))
+        self.databases.iter().any(|allowed| wildcard_pattern_matches(allowed, db))
     }
 
-    /// Resolve effective action permissions for a specific database on this connection,
-    /// combining any connection-wide (`*`) grant with grants targeting `database` specifically.
+    /// Resolve effective whole-database (`*.*` all schemas and all tables) action permissions for `database`,
+    /// combining any connection-wide (`*.*.*`) grant with unrestricted database grants targeting `database`.
     pub fn perms_for_database(&self, database: Option<&str>) -> PermSet {
         if !self.allowed {
             return PermSet::none();
         }
         let Some(db) = database.map(str::trim).filter(|s| !s.is_empty()) else {
+            if !self.object_rules.is_empty() && !self.all_databases_perms.any() && self.database_perms.is_empty() {
+                return PermSet::none();
+            }
             return self.perms;
         };
         if matches!(db.to_ascii_lowercase().as_str(), "information_schema" | "pg_catalog") {
@@ -600,9 +748,10 @@ impl EffectiveConnectionAccess {
                 effective.merge(item.perms);
             }
         }
-        // Backward compatibility if an EffectiveConnectionAccess was constructed without populating database_perms
+        // Backward compatibility if an EffectiveConnectionAccess was constructed without populating database_perms or object_rules
         if !effective.any()
             && self.database_perms.is_empty()
+            && self.object_rules.is_empty()
             && !self.all_databases_perms.any()
             && self.allows_database(Some(db))
         {
@@ -611,12 +760,110 @@ impl EffectiveConnectionAccess {
         effective
     }
 
+    /// Resolve the union of action permissions across BOTH whole-database grants AND any schema/table-scoped
+    /// rules matching `database` (used for coarse read-only capability flags and zero-table scalar queries).
+    pub fn any_object_perms_for_database(&self, database: Option<&str>) -> PermSet {
+        if !self.allowed {
+            return PermSet::none();
+        }
+        let Some(db) = database.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.perms;
+        };
+        let mut effective = self.perms_for_database(Some(db));
+        for rule in &self.object_rules {
+            if rule.matches_database(Some(db)) {
+                effective.merge(rule.perms);
+            }
+        }
+        effective
+    }
+
     pub fn allows_operation(&self, database: Option<&str>, perm: OperationPerm) -> bool {
         self.allows_database(database) && self.perms_for_database(database).allows(perm)
     }
 
+    pub fn allows_any_object_operation(&self, database: Option<&str>, perm: OperationPerm) -> bool {
+        self.allows_database(database) && self.any_object_perms_for_database(database).allows(perm)
+    }
+
+    /// Returns true if the user does NOT hold unrestricted whole-database (`*.*`) `perm` on `database`
+    /// (meaning access on `database` is gated by fine-grained schema/table whitelist rules or denied).
+    pub fn has_object_restrictions_for_perm(&self, database: Option<&str>, perm: OperationPerm) -> bool {
+        !self.allows_operation(database, perm)
+    }
+
+    /// Check whether `perm` is granted on a specific `(database, schema, table)` object.
+    pub fn allows_object_operation(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+        table: &str,
+        is_three_tier: bool,
+        perm: OperationPerm,
+    ) -> bool {
+        if !self.allows_database(database) {
+            return false;
+        }
+        if self.perms_for_database(database).allows(perm) {
+            return true;
+        }
+        self.object_rules
+            .iter()
+            .any(|rule| rule.perms.allows(perm) && rule.matches_object(database, schema, table, is_three_tier))
+    }
+
+    /// Check whether a schema should be visible when enumerating schemas in `database` on a 3-tier engine.
+    pub fn allows_listed_schema(&self, database: &str, schema: &str) -> bool {
+        if !self.allows_database(Some(database)) {
+            return false;
+        }
+        if self.perms_for_database(Some(database)).any() {
+            return true;
+        }
+        self.object_rules.iter().any(|rule| rule.perms.any() && rule.matches_schema_in_database(database, schema))
+    }
+
+    /// Returns true when every table/view inside `(database, schema)` is visible without per-table filtering.
+    pub fn allows_all_objects_in_schema(&self, database: &str, schema: Option<&str>, is_three_tier: bool) -> bool {
+        if !self.allows_database(Some(database)) {
+            return false;
+        }
+        if self.perms_for_database(Some(database)).any() {
+            return true;
+        }
+        let clean_schema = schema.map(str::trim).filter(|s| !s.is_empty());
+        self.object_rules.iter().any(|rule| {
+            if !rule.perms.any() || !rule.all_tables || !rule.matches_database(Some(database)) {
+                return false;
+            }
+            if !is_three_tier || rule.all_schemas {
+                return true;
+            }
+            clean_schema.is_some_and(|sch| rule.schemas.iter().any(|pat| wildcard_pattern_matches(pat, sch)))
+        })
+    }
+
+    /// Check whether a specific table/view/collection should be visible in metadata browsers, completion, or MCP.
+    pub fn allows_listed_object(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        object_name: &str,
+        is_three_tier: bool,
+    ) -> bool {
+        if !self.allows_database(Some(database)) {
+            return false;
+        }
+        if self.perms_for_database(Some(database)).any() {
+            return true;
+        }
+        self.object_rules
+            .iter()
+            .any(|rule| rule.perms.any() && rule.matches_object(Some(database), schema, object_name, is_three_tier))
+    }
+
     /// Resolve effective plaintext sensitivity clearance (`L1..=L4`) for a specific database,
-    /// combining any connection-wide (`*`) clearance with grants targeting `database` specifically.
+    /// combining any connection-wide (`*.*.*`) clearance with whole-database grants targeting `database`.
     pub fn clearance_for_database(&self, database: Option<&str>) -> SensitivityLevel {
         if !self.allowed {
             return SensitivityLevel::L1;
@@ -630,12 +877,48 @@ impl EffectiveConnectionAccess {
                 effective = effective.merge(item.clearance_level);
             }
         }
+        // When no whole-database Query rule applies to `db`, if every active Query object rule on `db`
+        // grants at least clearance `min_obj`, safely elevate `effective` up to `min_obj` without leaking
+        // a single-table L3 grant across sibling L1 tables on the same database.
+        if !self.perms_for_database(Some(db)).allows(OperationPerm::Query) {
+            let mut min_obj_clearance: Option<SensitivityLevel> = None;
+            for rule in &self.object_rules {
+                if rule.perms.allows(OperationPerm::Query) && rule.matches_database(Some(db)) {
+                    min_obj_clearance = Some(match min_obj_clearance {
+                        None => rule.clearance_level,
+                        Some(cur) => cur.min(rule.clearance_level),
+                    });
+                }
+            }
+            if let Some(min_clr) = min_obj_clearance {
+                effective = effective.merge(min_clr);
+            }
+        }
         if effective == SensitivityLevel::L1
             && self.database_perms.is_empty()
+            && self.object_rules.is_empty()
             && !self.all_databases
             && self.allows_database(Some(db))
         {
             return self.clearance_level;
+        }
+        effective
+    }
+
+    /// Resolve effective plaintext sensitivity clearance (`L1..=L4`) for a specific `(database, schema, table)` object,
+    /// merging whole-database clearance with any matching fine-grained schema/table rule clearance.
+    pub fn clearance_for_object(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+        table: &str,
+        is_three_tier: bool,
+    ) -> SensitivityLevel {
+        let mut effective = self.clearance_for_database(database);
+        for rule in &self.object_rules {
+            if rule.perms.allows(OperationPerm::Query) && rule.matches_object(database, schema, table, is_three_tier) {
+                effective = effective.merge(rule.clearance_level);
+            }
         }
         effective
     }
@@ -648,7 +931,7 @@ impl EffectiveConnectionAccess {
             return true;
         }
         let db = database.trim();
-        self.databases.iter().any(|allowed| allowed.eq_ignore_ascii_case(db))
+        self.databases.iter().any(|allowed| wildcard_pattern_matches(allowed, db))
     }
 }
 
@@ -740,6 +1023,78 @@ pub(crate) fn encode_db_scope(all_databases: bool, databases: &[String]) -> Stri
         .into_iter()
         .collect();
     serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".to_string())
+}
+
+pub(crate) fn encode_object_scope(all_items: bool, items: &[String]) -> String {
+    if all_items {
+        return "\"*\"".to_string();
+    }
+    let mut cleaned: Vec<String> = Vec::new();
+    for raw in items {
+        for piece in raw.split([',', ';', '\n']) {
+            let tok = piece.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            if tok == "*" {
+                return "\"*\"".to_string();
+            }
+            if !cleaned.iter().any(|existing| existing.eq_ignore_ascii_case(tok)) {
+                cleaned.push(tok.to_string());
+            }
+        }
+    }
+    cleaned.sort_by_key(|a| a.to_ascii_lowercase());
+    serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".to_string())
+}
+
+pub(crate) fn decode_object_scope(raw: &str) -> (bool, Vec<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" || trimmed == "\"*\"" {
+        return (true, Vec::new());
+    }
+    decode_db_scope(trimmed)
+}
+
+/// Case-insensitive glob matcher supporting `*` (0+ chars) and `?` (single char).
+pub fn wildcard_pattern_matches(pattern: &str, candidate: &str) -> bool {
+    let pat_str = pattern.trim();
+    let cand_str = candidate.trim();
+    if pat_str.is_empty() || cand_str.is_empty() {
+        return false;
+    }
+    if pat_str == "*" {
+        return true;
+    }
+    if !pat_str.contains('*') && !pat_str.contains('?') {
+        return pat_str.eq_ignore_ascii_case(cand_str);
+    }
+    let pat: Vec<char> = pat_str.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let cand: Vec<char> = cand_str.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let (mut p_idx, mut c_idx) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while c_idx < cand.len() {
+        if p_idx < pat.len() && (pat[p_idx] == '?' || pat[p_idx] == cand[c_idx]) {
+            p_idx += 1;
+            c_idx += 1;
+        } else if p_idx < pat.len() && pat[p_idx] == '*' {
+            star_idx = Some(p_idx);
+            match_idx = c_idx;
+            p_idx += 1;
+        } else if let Some(s_idx) = star_idx {
+            p_idx = s_idx + 1;
+            match_idx += 1;
+            c_idx = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while p_idx < pat.len() && pat[p_idx] == '*' {
+        p_idx += 1;
+    }
+    p_idx == pat.len()
 }
 
 pub(crate) fn decode_db_scope(raw: &str) -> (bool, Vec<String>) {
@@ -837,6 +1192,8 @@ impl TeamIamStore {
                      subject_type TEXT NOT NULL,
                      subject_id TEXT NOT NULL,
                      db_scope_json TEXT NOT NULL,
+                     schema_scope_json TEXT NOT NULL DEFAULT '\"*\"',
+                     table_scope_json TEXT NOT NULL DEFAULT '\"*\"',
                      can_query INTEGER NOT NULL DEFAULT 1,
                      can_dml INTEGER NOT NULL DEFAULT 0,
                      can_ddl INTEGER NOT NULL DEFAULT 0,
@@ -923,6 +1280,7 @@ impl TeamIamStore {
             migrate_legacy_grants_unique_constraint(conn)?;
             migrate_grants_expires_at(conn)?;
             migrate_grants_clearance_level(conn)?;
+            migrate_grants_object_scope(conn)?;
             migrate_masking_rules_target_users(conn)?;
             migrate_mcp_schema(conn)
         })?;
@@ -1914,18 +2272,24 @@ impl TeamIamStore {
         db.with_connection(|conn| {
             let sql = if connection_id.is_some() {
                 "SELECT id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-                        can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at, COALESCE(clearance_level, 1)
+                        can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at,
+                        COALESCE(clearance_level, 1), COALESCE(schema_scope_json, '\"*\"'), COALESCE(table_scope_json, '\"*\"')
                  FROM team_connection_grants WHERE connection_id = ?1 ORDER BY updated_at DESC"
             } else {
                 "SELECT id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
-                        can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at, COALESCE(clearance_level, 1)
+                        can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at, expires_at,
+                        COALESCE(clearance_level, 1), COALESCE(schema_scope_json, '\"*\"'), COALESCE(table_scope_json, '\"*\"')
                  FROM team_connection_grants ORDER BY updated_at DESC"
             };
             let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
             let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ConnectionGrant> {
                 let st_raw: String = row.get(3)?;
                 let scope_raw: String = row.get(5)?;
+                let schema_raw: String = row.get(16)?;
+                let table_raw: String = row.get(17)?;
                 let (all_databases, databases) = decode_db_scope(&scope_raw);
+                let (all_schemas, schemas) = decode_object_scope(&schema_raw);
+                let (all_tables, tables) = decode_object_scope(&table_raw);
                 Ok(ConnectionGrant {
                     id: row.get(0)?,
                     tenant_id: row.get(1)?,
@@ -1934,6 +2298,10 @@ impl TeamIamStore {
                     subject_id: row.get(4)?,
                     all_databases,
                     databases,
+                    all_schemas,
+                    schemas,
+                    all_tables,
+                    tables,
                     perms: PermSet {
                         can_query: row.get::<_, i64>(6)? != 0,
                         can_dml: row.get::<_, i64>(7)? != 0,
@@ -1986,6 +2354,16 @@ impl TeamIamStore {
         if !all_databases && databases.is_empty() {
             return Err("Select either all databases ('*') or at least one database name".to_string());
         }
+        let schema_scope_json = encode_object_scope(input.all_schemas, &input.schemas);
+        let (all_schemas, schemas) = decode_object_scope(&schema_scope_json);
+        if !all_schemas && schemas.is_empty() {
+            return Err("Select either all schemas ('*') or at least one schema name".to_string());
+        }
+        let table_scope_json = encode_object_scope(input.all_tables, &input.tables);
+        let (all_tables, tables) = decode_object_scope(&table_scope_json);
+        if !all_tables && tables.is_empty() {
+            return Err("Select either all tables ('*') or at least one table name or pattern".to_string());
+        }
         let explicit_id = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let now = now_unix_secs();
         let expires_at = input.expires_at;
@@ -2014,8 +2392,17 @@ impl TeamIamStore {
                 tx.query_row(
                     "SELECT id, created_at FROM team_connection_grants
                      WHERE connection_id = ?1 AND subject_type = ?2 AND subject_id = ?3
-                       AND db_scope_json = ?4 AND COALESCE(expires_at, -1) = ?5",
-                    params![cid, input.subject_type.as_str(), sid, scope_json, expires_key],
+                       AND db_scope_json = ?4 AND COALESCE(schema_scope_json, '\"*\"') = ?5
+                       AND COALESCE(table_scope_json, '\"*\"') = ?6 AND COALESCE(expires_at, -1) = ?7",
+                    params![
+                        cid,
+                        input.subject_type.as_str(),
+                        sid,
+                        scope_json,
+                        schema_scope_json,
+                        table_scope_json,
+                        expires_key
+                    ],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
@@ -2028,14 +2415,17 @@ impl TeamIamStore {
                     tx.execute(
                         "UPDATE team_connection_grants
                          SET connection_id = ?1, subject_type = ?2, subject_id = ?3, db_scope_json = ?4,
-                             can_query = ?5, can_dml = ?6, can_ddl = ?7, can_export = ?8, can_admin = ?9,
-                             expires_at = ?10, clearance_level = ?11, updated_at = ?12
-                         WHERE id = ?13",
+                             schema_scope_json = ?5, table_scope_json = ?6,
+                             can_query = ?7, can_dml = ?8, can_ddl = ?9, can_export = ?10, can_admin = ?11,
+                             expires_at = ?12, clearance_level = ?13, updated_at = ?14
+                         WHERE id = ?15",
                         params![
                             cid,
                             input.subject_type.as_str(),
                             sid,
                             scope_json,
+                            schema_scope_json,
+                            table_scope_json,
                             i64::from(input.perms.can_query),
                             i64::from(input.perms.can_dml),
                             i64::from(input.perms.can_ddl),
@@ -2052,8 +2442,18 @@ impl TeamIamStore {
                     tx.execute(
                         "DELETE FROM team_connection_grants
                          WHERE connection_id = ?1 AND subject_type = ?2 AND subject_id = ?3
-                           AND db_scope_json = ?4 AND COALESCE(expires_at, -1) = ?5 AND id != ?6",
-                        params![cid, input.subject_type.as_str(), sid, scope_json, expires_key, existing_id],
+                           AND db_scope_json = ?4 AND COALESCE(schema_scope_json, '\"*\"') = ?5
+                           AND COALESCE(table_scope_json, '\"*\"') = ?6 AND COALESCE(expires_at, -1) = ?7 AND id != ?8",
+                        params![
+                            cid,
+                            input.subject_type.as_str(),
+                            sid,
+                            scope_json,
+                            schema_scope_json,
+                            table_scope_json,
+                            expires_key,
+                            existing_id
+                        ],
                     )
                     .map_err(|e| e.to_string())?;
                     (existing_id, created)
@@ -2063,9 +2463,10 @@ impl TeamIamStore {
                     tx.execute(
                         "INSERT INTO team_connection_grants
                          (id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
+                          schema_scope_json, table_scope_json,
                           can_query, can_dml, can_ddl, can_export, can_admin, expires_at, clearance_level,
                           created_by, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)",
                         params![
                             new_id,
                             DEFAULT_TENANT_ID,
@@ -2073,6 +2474,8 @@ impl TeamIamStore {
                             input.subject_type.as_str(),
                             sid,
                             scope_json,
+                            schema_scope_json,
+                            table_scope_json,
                             i64::from(input.perms.can_query),
                             i64::from(input.perms.can_dml),
                             i64::from(input.perms.can_ddl),
@@ -2099,6 +2502,10 @@ impl TeamIamStore {
                 subject_id: sid.to_string(),
                 all_databases,
                 databases,
+                all_schemas,
+                schemas,
+                all_tables,
+                tables,
                 perms: input.perms,
                 clearance_level: input.clearance_level,
                 expires_at,
@@ -2172,7 +2579,8 @@ impl TeamIamStore {
         db.with_connection(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at, COALESCE(clearance_level, 1)
+                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at,
+                            COALESCE(clearance_level, 1), COALESCE(schema_scope_json, '\"*\"'), COALESCE(table_scope_json, '\"*\"')
                      FROM team_connection_grants
                      WHERE connection_id = ?1
                        AND (expires_at IS NULL OR expires_at > ?3)
@@ -2195,14 +2603,16 @@ impl TeamIamStore {
                         },
                         row.get::<_, Option<i64>>(6)?,
                         SensitivityLevel::from_i64(row.get::<_, i64>(7)?),
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
                     ))
                 })
                 .map_err(|e| e.to_string())?;
 
             let mut agg = ScopedAccessAccumulator::default();
             for row in rows {
-                let (scope_raw, p, exp, clearance) = row.map_err(|e| e.to_string())?;
-                agg.ingest(&scope_raw, p, clearance, exp);
+                let (scope_raw, p, exp, clearance, schema_raw, table_raw) = row.map_err(|e| e.to_string())?;
+                agg.ingest(&scope_raw, &schema_raw, &table_raw, p, clearance, exp);
             }
             Ok(agg.build(connection_id))
         })
@@ -2227,7 +2637,8 @@ impl TeamIamStore {
         db.with_connection(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at, COALESCE(clearance_level, 1)
+                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at,
+                            COALESCE(clearance_level, 1), COALESCE(schema_scope_json, '\"*\"'), COALESCE(table_scope_json, '\"*\"')
                      FROM team_connection_grants
                      WHERE connection_id = ?1
                        AND (expires_at IS NULL OR expires_at > ?3)
@@ -2250,13 +2661,15 @@ impl TeamIamStore {
                         },
                         row.get::<_, Option<i64>>(6)?,
                         SensitivityLevel::from_i64(row.get::<_, i64>(7)?),
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
                     ))
                 })
                 .map_err(|e| e.to_string())?;
             let mut agg = ScopedAccessAccumulator::default();
             for row in rows {
-                let (scope_raw, p, exp, clearance) = row.map_err(|e| e.to_string())?;
-                agg.ingest(&scope_raw, p, clearance, exp);
+                let (scope_raw, p, exp, clearance, schema_raw, table_raw) = row.map_err(|e| e.to_string())?;
+                agg.ingest(&scope_raw, &schema_raw, &table_raw, p, clearance, exp);
             }
             Ok(agg.build(connection_id).clearance_for_database(database))
         })
@@ -2296,7 +2709,8 @@ impl TeamIamStore {
         db.with_connection(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT connection_id, db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at, COALESCE(clearance_level, 1)
+                    "SELECT connection_id, db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin, expires_at,
+                            COALESCE(clearance_level, 1), COALESCE(schema_scope_json, '\"*\"'), COALESCE(table_scope_json, '\"*\"')
                      FROM team_connection_grants
                      WHERE (expires_at IS NULL OR expires_at > ?2)
                        AND ((subject_type = 'user' AND subject_id = ?1)
@@ -2319,14 +2733,16 @@ impl TeamIamStore {
                         },
                         row.get::<_, Option<i64>>(7)?,
                         SensitivityLevel::from_i64(row.get::<_, i64>(8)?),
+                        row.get::<_, String>(9)?,
+                        row.get::<_, String>(10)?,
                     ))
                 })
                 .map_err(|e| e.to_string())?;
 
             let mut acc: HashMap<String, ScopedAccessAccumulator> = HashMap::new();
             for row in rows {
-                let (cid, scope_raw, p, exp, clearance) = row.map_err(|e| e.to_string())?;
-                acc.entry(cid).or_default().ingest(&scope_raw, p, clearance, exp);
+                let (cid, scope_raw, p, exp, clearance, schema_raw, table_raw) = row.map_err(|e| e.to_string())?;
+                acc.entry(cid).or_default().ingest(&scope_raw, &schema_raw, &table_raw, p, clearance, exp);
             }
 
             let mut result = HashMap::new();
@@ -2844,6 +3260,18 @@ impl ActionExpirySet {
     }
 }
 
+struct ObjectRuleBucket {
+    all_databases: bool,
+    databases: Vec<String>,
+    all_schemas: bool,
+    schemas: Vec<String>,
+    all_tables: bool,
+    tables: Vec<String>,
+    perms: PermSet,
+    expiry: ActionExpirySet,
+    clearance: SensitivityLevel,
+}
+
 #[derive(Default)]
 pub(crate) struct ScopedAccessAccumulator {
     any_row: bool,
@@ -2853,43 +3281,117 @@ pub(crate) struct ScopedAccessAccumulator {
     all_databases_expiry: ActionExpirySet,
     union_perms: PermSet,
     union_clearance: SensitivityLevel,
+    listed_dbs: BTreeMap<String, String>,
     per_db: BTreeMap<String, (String, PermSet, ActionExpirySet, SensitivityLevel)>,
+    per_object: BTreeMap<String, ObjectRuleBucket>,
 }
 
 impl ScopedAccessAccumulator {
-    pub(crate) fn ingest(&mut self, scope_raw: &str, p: PermSet, clearance: SensitivityLevel, expires_at: Option<i64>) {
+    pub(crate) fn ingest(
+        &mut self,
+        scope_raw: &str,
+        schema_raw: &str,
+        table_raw: &str,
+        p: PermSet,
+        clearance: SensitivityLevel,
+        expires_at: Option<i64>,
+    ) {
         if !p.any() {
             return;
         }
-        let (is_all, dbs) = decode_db_scope(scope_raw);
-        if !is_all && dbs.is_empty() {
+        let (is_all_db, dbs) = decode_db_scope(scope_raw);
+        if !is_all_db && dbs.is_empty() {
             return;
         }
+        let (is_all_schemas, schemas) = decode_object_scope(schema_raw);
+        if !is_all_schemas && schemas.is_empty() {
+            return;
+        }
+        let (is_all_tables, tables) = decode_object_scope(table_raw);
+        if !is_all_tables && tables.is_empty() {
+            return;
+        }
+        let is_whole_db = is_all_schemas && is_all_tables;
         let effective_clearance = if p.allows(OperationPerm::Query) { clearance } else { SensitivityLevel::L1 };
         self.any_row = true;
         self.union_perms.merge(p);
         self.union_clearance = self.union_clearance.merge(effective_clearance);
-        if is_all {
-            self.all_databases = true;
-            self.all_databases_perms.merge(p);
-            self.all_databases_clearance = self.all_databases_clearance.merge(effective_clearance);
-            self.all_databases_expiry.merge_perm(p, expires_at);
+
+        let schema_key = if is_all_schemas {
+            "*".to_string()
         } else {
-            for db in dbs {
-                let key = db.to_ascii_lowercase();
-                let entry = self
-                    .per_db
-                    .entry(key)
-                    .or_insert_with(|| (db, PermSet::none(), ActionExpirySet::default(), SensitivityLevel::L1));
-                entry.1.merge(p);
-                entry.2.merge_perm(p, expires_at);
-                entry.3 = entry.3.merge(effective_clearance);
+            schemas.iter().map(|s| s.to_ascii_lowercase()).collect::<Vec<_>>().join(",")
+        };
+        let table_key = if is_all_tables {
+            "*".to_string()
+        } else {
+            tables.iter().map(|t| t.to_ascii_lowercase()).collect::<Vec<_>>().join(",")
+        };
+
+        if is_all_db {
+            self.all_databases = true;
+            if is_whole_db {
+                self.all_databases_perms.merge(p);
+                self.all_databases_clearance = self.all_databases_clearance.merge(effective_clearance);
+                self.all_databases_expiry.merge_perm(p, expires_at);
+            } else {
+                let obj_key = format!("*|{schema_key}|{table_key}");
+                let entry = self.per_object.entry(obj_key).or_insert_with(|| ObjectRuleBucket {
+                    all_databases: true,
+                    databases: Vec::new(),
+                    all_schemas: is_all_schemas,
+                    schemas,
+                    all_tables: is_all_tables,
+                    tables,
+                    perms: PermSet::none(),
+                    expiry: ActionExpirySet::default(),
+                    clearance: SensitivityLevel::L1,
+                });
+                entry.perms.merge(p);
+                entry.expiry.merge_perm(p, expires_at);
+                entry.clearance = entry.clearance.merge(effective_clearance);
+            }
+        } else {
+            for db in &dbs {
+                self.listed_dbs.entry(db.to_ascii_lowercase()).or_insert_with(|| db.clone());
+            }
+            if is_whole_db {
+                for db in dbs {
+                    let key = db.to_ascii_lowercase();
+                    let entry = self
+                        .per_db
+                        .entry(key)
+                        .or_insert_with(|| (db, PermSet::none(), ActionExpirySet::default(), SensitivityLevel::L1));
+                    entry.1.merge(p);
+                    entry.2.merge_perm(p, expires_at);
+                    entry.3 = entry.3.merge(effective_clearance);
+                }
+            } else {
+                for db in dbs {
+                    let db_lower = db.to_ascii_lowercase();
+                    let canonical_db = self.listed_dbs.get(&db_lower).cloned().unwrap_or(db);
+                    let obj_key = format!("db:{db_lower}|{schema_key}|{table_key}");
+                    let entry = self.per_object.entry(obj_key).or_insert_with(|| ObjectRuleBucket {
+                        all_databases: false,
+                        databases: vec![canonical_db],
+                        all_schemas: is_all_schemas,
+                        schemas: schemas.clone(),
+                        all_tables: is_all_tables,
+                        tables: tables.clone(),
+                        perms: PermSet::none(),
+                        expiry: ActionExpirySet::default(),
+                        clearance: SensitivityLevel::L1,
+                    });
+                    entry.perms.merge(p);
+                    entry.expiry.merge_perm(p, expires_at);
+                    entry.clearance = entry.clearance.merge(effective_clearance);
+                }
             }
         }
     }
 
     pub(crate) fn build(self, connection_id: &str) -> EffectiveConnectionAccess {
-        if !self.any_row || (!self.all_databases && self.per_db.is_empty()) {
+        if !self.any_row || (!self.all_databases && self.listed_dbs.is_empty()) {
             return EffectiveConnectionAccess::denied(connection_id);
         }
         let all_databases_expires_at =
@@ -2901,16 +3403,15 @@ impl ScopedAccessAccumulator {
             }
         };
 
-        let mut databases = Vec::new();
+        let databases: Vec<String> =
+            if self.all_databases { Vec::new() } else { self.listed_dbs.into_values().collect() };
+
         let mut database_perms = Vec::with_capacity(self.per_db.len());
         for (_, (display_name, mut db_perm, mut db_expiry, mut db_clearance)) in self.per_db {
-            if self.all_databases {
+            if self.all_databases && self.all_databases_perms.any() {
                 db_perm.merge(self.all_databases_perms);
                 db_expiry.merge_other(&self.all_databases_expiry);
                 db_clearance = db_clearance.merge(self.all_databases_clearance);
-            }
-            if !self.all_databases {
-                databases.push(display_name.clone());
             }
             let db_expires_at = db_expiry.earliest_expiry();
             record_earliest(db_expires_at);
@@ -2921,6 +3422,24 @@ impl ScopedAccessAccumulator {
                 expires_at: db_expires_at,
             });
         }
+
+        let mut object_rules = Vec::with_capacity(self.per_object.len());
+        for (_, bucket) in self.per_object {
+            let obj_expires_at = bucket.expiry.earliest_expiry();
+            record_earliest(obj_expires_at);
+            object_rules.push(ScopedObjectPermRule {
+                all_databases: bucket.all_databases,
+                databases: bucket.databases,
+                all_schemas: bucket.all_schemas,
+                schemas: bucket.schemas,
+                all_tables: bucket.all_tables,
+                tables: bucket.tables,
+                perms: bucket.perms,
+                clearance_level: bucket.clearance,
+                expires_at: obj_expires_at,
+            });
+        }
+
         EffectiveConnectionAccess {
             connection_id: connection_id.to_string(),
             allowed: true,
@@ -2931,6 +3450,7 @@ impl ScopedAccessAccumulator {
             clearance_level: self.union_clearance,
             all_databases_clearance: self.all_databases_clearance,
             database_perms,
+            object_rules,
             earliest_expires_at: earliest_overall,
             all_databases_expires_at,
         }
@@ -2956,8 +3476,12 @@ fn migrate_legacy_grants_unique_constraint(conn: &rusqlite::Connection) -> Resul
 
     let has_expires_at = table_has_column(conn, "team_connection_grants", "expires_at")?;
     let has_clearance_level = table_has_column(conn, "team_connection_grants", "clearance_level")?;
+    let has_schema_scope = table_has_column(conn, "team_connection_grants", "schema_scope_json")?;
+    let has_table_scope = table_has_column(conn, "team_connection_grants", "table_scope_json")?;
     let expires_expr = if has_expires_at { "expires_at" } else { "NULL" };
     let clearance_expr = if has_clearance_level { "COALESCE(clearance_level, 1)" } else { "1" };
+    let schema_scope_expr = if has_schema_scope { "COALESCE(schema_scope_json, '\"*\"')" } else { "'\"*\"'" };
+    let table_scope_expr = if has_table_scope { "COALESCE(table_scope_json, '\"*\"')" } else { "'\"*\"'" };
 
     let tx = conn
         .unchecked_transaction()
@@ -2970,6 +3494,8 @@ fn migrate_legacy_grants_unique_constraint(conn: &rusqlite::Connection) -> Resul
              subject_type TEXT NOT NULL,
              subject_id TEXT NOT NULL,
              db_scope_json TEXT NOT NULL,
+             schema_scope_json TEXT NOT NULL DEFAULT '\"*\"',
+             table_scope_json TEXT NOT NULL DEFAULT '\"*\"',
              can_query INTEGER NOT NULL DEFAULT 1,
              can_dml INTEGER NOT NULL DEFAULT 0,
              can_ddl INTEGER NOT NULL DEFAULT 0,
@@ -2983,11 +3509,13 @@ fn migrate_legacy_grants_unique_constraint(conn: &rusqlite::Connection) -> Resul
          );
          INSERT INTO team_connection_grants_v2 (
              id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
+             schema_scope_json, table_scope_json,
              can_query, can_dml, can_ddl, can_export, can_admin, clearance_level, expires_at,
              created_by, created_at, updated_at
          )
          SELECT
              id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
+             {schema_scope_expr}, {table_scope_expr},
              can_query, can_dml, can_ddl, can_export, can_admin, {clearance_expr}, {expires_expr},
              created_by, created_at, updated_at
          FROM team_connection_grants;
@@ -3043,6 +3571,24 @@ fn migrate_grants_clearance_level(conn: &rusqlite::Connection) -> Result<(), Str
     if !table_has_column(conn, "team_connection_grants", "clearance_level")? {
         conn.execute("ALTER TABLE team_connection_grants ADD COLUMN clearance_level INTEGER NOT NULL DEFAULT 1", [])
             .map_err(|e| format!("Failed to migrate team_connection_grants.clearance_level: {e}"))?;
+    }
+    Ok(())
+}
+
+fn migrate_grants_object_scope(conn: &rusqlite::Connection) -> Result<(), String> {
+    if !table_has_column(conn, "team_connection_grants", "schema_scope_json")? {
+        conn.execute(
+            "ALTER TABLE team_connection_grants ADD COLUMN schema_scope_json TEXT NOT NULL DEFAULT '\"*\"'",
+            [],
+        )
+        .map_err(|e| format!("Failed to migrate team_connection_grants.schema_scope_json: {e}"))?;
+    }
+    if !table_has_column(conn, "team_connection_grants", "table_scope_json")? {
+        conn.execute(
+            "ALTER TABLE team_connection_grants ADD COLUMN table_scope_json TEXT NOT NULL DEFAULT '\"*\"'",
+            [],
+        )
+        .map_err(|e| format!("Failed to migrate team_connection_grants.table_scope_json: {e}"))?;
     }
     Ok(())
 }
